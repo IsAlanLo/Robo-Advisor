@@ -1122,7 +1122,8 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
     st.subheader("4️⃣ K 線圖（日K / 月K / 年K）")
     st.caption(
         "似富途牛牛嘅互動 K 線：升 = 紅色，跌 = 綠色。滑鼠移到邊支蠟燭，"
-        "就會自動顯示嗰日／嗰月／嗰年嘅開、高、低、收同成交量；下面嘅滑桿可以拖動睇唔同時間段。"
+        "就會自動顯示嗰日／嗰月／嗰年嘅開、高、低、收同成交量；X 軸只顯示交易日（跳過星期六／日同假期）。"
+        "用滑鼠拖曳可以放大睇某段時間，雙擊還原。"
         "OHLC 數據同收盤價一樣來自 yfinance（`auto_adjust=True`，已調整股息與拆股）。"
     )
     k_col1, k_col2 = st.columns([1, 1])

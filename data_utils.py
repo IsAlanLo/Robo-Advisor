@@ -121,6 +121,44 @@ def resample_ohlc(ohlc: pd.DataFrame, freq: str) -> pd.DataFrame:
     return ohlc.resample(rule).agg(agg).dropna(subset=["Close"])
 
 
+# 港交所價格檔位 (spread table)：成交價必須係檔位嘅倍數，唔可以任意小數。
+# 例如 $80 樓上嘅股，檔位係 $0.05，只可以買 $80.25 / $80.30，唔可以買 $80.28。
+# 資料來源：HKEX 證券交易價位表。
+TICK_TABLE = [
+    (0.01, 0.25, 0.001),
+    (0.25, 0.50, 0.005),
+    (0.50, 10.00, 0.01),
+    (10.00, 20.00, 0.02),
+    (20.00, 100.00, 0.05),
+    (100.00, 200.00, 0.10),
+    (200.00, 500.00, 0.20),
+    (500.00, 1000.00, 0.50),
+    (1000.00, 2000.00, 1.00),
+    (2000.00, 5000.00, 2.00),
+    (5000.00, 9995.00, 5.00),
+]
+
+
+def tick_size(price: float) -> float:
+    """某個價位嘅最小跳動單位（港交所檔位）。"""
+    price = float(price)
+    for lo, hi, tick in TICK_TABLE:
+        if lo <= price < hi:
+            return tick
+    return 0.001 if price < 0.01 else 5.00
+
+
+def round_to_tick(price: float) -> float:
+    """將價格捨入到最近嘅港交所檔位（half-up）。例如 80.2753 → 80.30（$20–$100 檔位 $0.05）。"""
+    import math
+
+    price = float(price)
+    if price <= 0:
+        return price
+    tick = tick_size(price)
+    return round(math.floor(price / tick + 0.5) * tick, 4)
+
+
 def lot_size(ticker: str) -> int:
     """某隻股票每手幾多股；資產池以外預設 1 股。"""
     return int(LOT_SIZES.get(str(ticker).strip().upper(), 1))

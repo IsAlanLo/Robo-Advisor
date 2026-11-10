@@ -140,6 +140,12 @@ def _rebalance_to_target(
         price = float(price_row[position])
         if price <= 0 or shares[ticker] <= 0:
             continue
+        # V2: 成交價必須跟港交所檔位（見 data_utils.round_to_tick）。
+        # yfinance 收市價有任意小數（例如 80.2753），顯示做 80.28，但 80.28 × 400 = 32,112
+        # 同實際金額 32,110.12 對唔上，亦唔係真實可成交嘅價（$20–$100 檔位係 $0.05，
+        # 只可以買 80.25 / 80.30）。所以成個 loop 一律用捨入後嘅 exec_price，
+        # 令「成交價 × 股數 = 成交金額」永遠準確。
+        price = du.round_to_tick(price)
         gap = target_value[ticker] - shares[ticker] * price
         if gap >= 0:
             continue
@@ -176,6 +182,8 @@ def _rebalance_to_target(
         price = float(price_row[position])
         if price <= 0:
             continue
+        # 同上：成交價捨入到港交所檔位先至計數、成交、記錄。
+        price = du.round_to_tick(price)
         gap = target_value[ticker] - shares[ticker] * price
         if gap <= 0 or cash <= 0:
             continue

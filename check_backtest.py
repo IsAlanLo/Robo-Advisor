@@ -152,6 +152,16 @@ def main() -> int:
                                             (trades["shares"] == trades["shares"].astype(int)).all())))
     checks.append(_check("成交金額 = 股數 × 價格",
                          bool(np.allclose(trades["amount"], trades["shares"] * trades["price"]))))
+    # V2: 成交價必須係港交所檔位嘅倍數（例如 $80 樓上檔位 $0.05，只可以買 80.25 / 80.30，
+    # 唔可以買 80.28）。之前 yfinance 收市價 80.2753 直接用嚟成交，顯示做 80.28，
+    # 但 80.28 × 400 = 32,112 同實際金額 32,110.12 對唔上。呢家成交價先捨入到檔位
+    #（見 data_utils.round_to_tick），所以價 × 股數 = 金額要準確到仙。
+    checks.append(_check("成交價符合港交所檔位",
+                         bool(all(abs(float(p) - du.round_to_tick(float(p))) < 1e-9
+                                  for p in trades["price"])),
+                         f"例如 80.2753 → {du.round_to_tick(80.2753):.2f}"))
+    checks.append(_check("成交價 × 股數 = 成交金額（準確到仙）",
+                         bool(((trades["amount"] - trades["shares"] * trades["price"]).abs() < 0.005).all())))
     checks.append(_check("手續費 = 成交金額 × 費率",
                          bool(np.allclose(trades["fee"], trades["amount"] * config.fee_rate))))
     checks.append(_check("交易日期都在回測區間內",

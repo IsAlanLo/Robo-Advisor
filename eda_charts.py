@@ -176,7 +176,8 @@ def kline_figure(
 ) -> "go.Figure":
     """富途式互動 K 線圖：蠟燭 + 成交量，滑鼠移到邊支蠟燭就會顯示嗰日／嗰月／
     嗰年嘅開／高／低／收／成交量。港股習慣：升 = 紅色，跌 = 綠色。
-    下面有 range slider 可以拖動睇唔同時間段。
+    X 軸只顯示交易日（跳過星期六／日同 2025 年港股假期，唔會留空位）。
+    成交量有數據先至顯示副圖，冇數據（例如 mock）就唔畫，唔會留空框。
     mas：要顯示嘅均線，例如 ("MA5", "MA10", "MA20")，用家喺 app 勾選。
     show_boll：BOLL (20, 2σ) 上／中／下三條線。show_macd：下面加 MACD (12,26,9) 副圖。
     trades：回測交易記錄（date / ticker / side / price / shares / amount），
@@ -199,8 +200,14 @@ def kline_figure(
     close = df["Close"]
     close_full = df_full["Close"]
     title = f"{ticker} {name} {freq_label}".strip()
-    n_rows = 3 if show_macd else 2
-    heights = [0.60, 0.12, 0.28] if show_macd else [0.72, 0.28]
+    # 成交量：有數據先至有副圖；冇數據（例如 mock 嘅 Volume 全部係 0）就成個副圖都唔畫。
+    has_vol = "Volume" in df.columns and bool((df["Volume"] > 0).any())
+    vol_row = 2 if has_vol else None
+    macd_row = (2 if has_vol else 1) + 1 if show_macd else None
+    n_rows = 1 + (1 if has_vol else 0) + (1 if show_macd else 0)
+    heights = [0.72] + ([0.28] if has_vol else []) + ([0.28] if show_macd else [])
+    if show_macd and has_vol:
+        heights = [0.60, 0.12, 0.28]
     fig = make_subplots(
         rows=n_rows, cols=1, shared_xaxes=True, vertical_spacing=0.06,
         row_heights=heights,
@@ -292,15 +299,15 @@ def kline_figure(
                     ),
                     row=1, col=1,
                 )
-    # --- 成交量 ---
-    if "Volume" in df.columns and (df["Volume"] > 0).any():
+    # --- 成交量（有數據先畫，yfinance 嘅 Volume 係股數）---
+    if has_vol:
         vol_color = ["#ef5350" if c >= o else "#26a69a" for c, o in zip(df["Close"], df["Open"])]
         fig.add_trace(
             go.Bar(
                 x=df.index, y=df["Volume"], name="成交量", marker_color=vol_color,
-                hovertemplate="日期：%{x|%Y-%m-%d}<br>成交量：%{y:,.0f}<extra></extra>",
+                hovertemplate="日期：%{x|%Y-%m-%d}<br>成交量：%{y:,.0f} 股<extra></extra>",
             ),
-            row=2, col=1,
+            row=vol_row, col=1,
         )
     # --- MACD (12, 26, 9) ---
     if show_macd:
@@ -315,19 +322,19 @@ def kline_figure(
             go.Bar(x=df.index, y=hist, name="MACD 柱",
                    marker_color=["#ef5350" if v >= 0 else "#26a69a" for v in hist],
                    hovertemplate="日期：%{x|%Y-%m-%d}<br>MACD 柱：%{y:.2f}<extra></extra>"),
-            row=3, col=1,
+            row=macd_row, col=1,
         )
         fig.add_trace(
             go.Scatter(x=df.index, y=dif, name="DIF", mode="lines",
                        line=dict(color="#42a5f5", width=1.2),
                        hovertemplate="日期：%{x|%Y-%m-%d}<br>DIF：%{y:.2f}<extra></extra>"),
-            row=3, col=1,
+            row=macd_row, col=1,
         )
         fig.add_trace(
             go.Scatter(x=df.index, y=dea, name="DEA", mode="lines",
                        line=dict(color="#ff9800", width=1.2),
                        hovertemplate="日期：%{x|%Y-%m-%d}<br>DEA：%{y:.2f}<extra></extra>"),
-            row=3, col=1,
+            row=macd_row, col=1,
         )
     fig.update_layout(
         title=title, xaxis_rangeslider_visible=False,
@@ -335,9 +342,26 @@ def kline_figure(
         margin=dict(l=50, r=20, t=50, b=40),
         legend=dict(orientation="h", y=1.02, x=0),
     )
-    fig.update_xaxes(rangeslider_visible=True, row=1, col=1)
+    # X 軸只顯示交易日：跳過星期六／日，同埋 2025 年港股假期（HKEX 休市日）。
+    # 唔加呢個的話，Plotly 會喺星期六／日留空位，支蠟燭之間有窿，B／S 標記都會好似移咗位。
+    # 2025 年假期：元旦 1/1、農曆新年 1/29-31、清明 4/4、耶穌受難節 4/18、復活節星期一 4/21、
+    # 勞動節 5/1、佛誕 5/5、香港特區成立紀念日 7/1、國慶 10/1、中秋節後翌日 10/7、重陽節 10/29、
+    # 聖誕節 12/25、聖誕節後第一個周日 12/26。2025 年之前嘅假期未列，EDA 長圖入面會有細窿。
+    fig.update_xaxes(
+        rangebreaks=[
+            dict(bounds=["sat", "mon"]),
+            dict(values=[
+                "2025-01-01", "2025-01-29", "2025-01-30", "2025-01-31",
+                "2025-04-04", "2025-04-18", "2025-04-21",
+                "2025-05-01", "2025-05-05", "2025-07-01",
+                "2025-10-01", "2025-10-07", "2025-10-29",
+                "2025-12-25", "2025-12-26",
+            ]),
+        ],
+    )
     fig.update_yaxes(title_text="價格 (HKD)", row=1, col=1)
-    fig.update_yaxes(title_text="成交量", row=2, col=1)
+    if has_vol:
+        fig.update_yaxes(title_text="成交量", row=vol_row, col=1)
     if show_macd:
-        fig.update_yaxes(title_text="MACD", row=3, col=1)
+        fig.update_yaxes(title_text="MACD", row=macd_row, col=1)
     return fig
