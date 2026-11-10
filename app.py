@@ -611,7 +611,7 @@ def render_2025_backtest(
         f"**{freq_label}再平衡**（側邊欄可以改每日／每月／每季），**用小時數據** "
         "（每交易日約 7 個小時 bar）。"
         "權重由訓練期日線 (2020-01-01 → 2024-12-31) 計出，成個 2025 年都唔變；"
-        "2025 年第一個小時 bar (2025-01-02 09:30) 用 HK$100,000 新資金按嗰個權重買入整股，"
+        "2025 年第一個小時 bar (2025-01-02 09:30) 用 HK$100,000 新資金按嗰個權重買入整手（唔可以買碎股），"
         "之後每個週期最後一個小時 bar (收市 15:30) 拉返去同一權重；"
         "2025 年數據絕對唔用嚟訓練，亦唔會用嚟重新計權重。"
         "小時線已用日線調整價校正股息，否則回報會低估約 6 個百分點。"
@@ -658,7 +658,7 @@ def render_2025_backtest(
         f"回測區間 {metrics['start_date']} → {metrics['end_date']}（{metrics['trading_days']} 個交易日），"
         f"{metrics['rebalance_count']} 次再平衡，交易 {metrics['trade_count']} 筆"
         f"（買 {metrics['buy_count']} / 賣 {metrics['sell_count']}），手續費 {metrics['total_fees']:,.2f} HKD。"
-        "數字係整股再平衡版本，同 `backtest_2025.py` 嘅分數權重版會有整股取整造成嘅小幅差異。"
+        "數字係整手再平衡版本：買賣以手為單位 (例如 1 手匯豐約 HK$47,000，佔組合約 47%)，所以實際權重同目標權重嘅偏差可以係幾個百分點，同 `backtest_2025.py` 嘅分數權重版會有明顯差異。"
     )
 
     st.markdown("#### 每日組合市值（2025 年）")
@@ -672,9 +672,11 @@ def render_2025_backtest(
     if trades.empty:
         st.info("2025 年回測期間沒有產生任何交易。")
     else:
+        freq_text = {"D": "每個交易日收市（15:30）", "M": "每月最後一個交易日",
+                     "Q": "每季最後一個交易日"}.get(config.rebalance_freq, "每個再平衡日")
         st.caption(
-            "每月最後一個交易日將持倉拉返去訓練期權重，所以每個月都有買賣記錄。"
-            "下面可以按日期、資產、方向篩選，預設就係成個 2025 年。"
+            f"{freq_text}將持倉拉返去訓練期權重。下面可以按日期、資產、方向篩選，預設就係成個 2025 年。"
+            "留意：整手交易下，差距細過半手唔會觸發買賣，所以唔係每個再平衡日都有交易記錄。"
         )
         start_default = pd.to_datetime(metrics["start_date"]).date()
         end_default = pd.to_datetime(metrics["end_date"]).date()
@@ -714,6 +716,61 @@ def render_2025_backtest(
             file_name="trade_records_2025.csv",
             mime="text/csv",
         )
+
+    # --- K 線圖 + 買賣點（只顯示 2025-01-01 → 2025-12-31）---
+    st.subheader("📈 K 線圖 + 買賣點（2025 年）")
+    st.caption(
+        "富途式互動 K 線，只顯示 **2025-01-01 → 2025-12-31**。升 = 紅色，跌 = 綠色；"
+        "買入嗰支蠟燭下面有綠色 **B**，賣出嗰支蠟燭上面有紅色 **S**，滑鼠移到 B／S 會顯示嗰單交易嘅股數同成交價。"
+        "均線、MACD、BOLL 可以喺下面逐條勾嚟睇。"
+    )
+    traded_tickers = list(dict.fromkeys(trades["ticker"])) if not trades.empty else []
+    k_options = traded_tickers + [c for c in test_prices.columns if c not in traded_tickers]
+    kc1, kc2 = st.columns([1, 1])
+    with kc1:
+        k25_ticker = st.selectbox(
+            "股票",
+            options=k_options,
+            index=0,
+            format_func=lambda c: f"{c} {du.ASSET_UNIVERSE.get(c, '')}",
+            key="kline2025_ticker",
+        )
+    with kc2:
+        k25_freq = st.radio(
+            "週期", options=["日K", "月K", "年K"], index=0, horizontal=True, key="kline2025_freq",
+        )
+    k25_mas = st.multiselect(
+        "均線（勾邊條睇邊條）",
+        options=["MA5", "MA10", "MA20", "MA30", "MA60", "MA120", "MA250"],
+        default=["MA5", "MA10", "MA20"],
+        key="kline2025_ma",
+    )
+    kb1, kb2 = st.columns(2)
+    with kb1:
+        k25_boll = st.checkbox("BOLL (20, 2σ)", value=False, key="kline2025_boll")
+    with kb2:
+        k25_macd = st.checkbox("MACD (12, 26, 9)", value=False, key="kline2025_macd")
+    try:
+        ohlc25 = _load_ohlc(k25_ticker, config.force_mock)
+        ohlc25_res = du.resample_ohlc(ohlc25, {"日K": "D", "月K": "ME", "年K": "YE"}[k25_freq])
+        st.plotly_chart(
+            eda.kline_figure(
+                ohlc25_res, k25_ticker, freq_label=k25_freq,
+                name=du.ASSET_UNIVERSE.get(k25_ticker, ""),
+                mas=tuple(k25_mas), show_boll=k25_boll, show_macd=k25_macd,
+                trades=trades, display_from="2025-01-01", display_to="2025-12-31",
+            ),
+            use_container_width=True,
+        )
+        n_candles = len(ohlc25_res[(ohlc25_res.index >= "2025-01-01") & (ohlc25_res.index <= "2025-12-31")])
+        n_bs = int((trades["ticker"] == k25_ticker).sum()) if not trades.empty else 0
+        st.caption(
+            f"{k25_freq}共 {n_candles} 支蠟燭（2025-01-01 → 2025-12-31），{k25_ticker} 喺 2025 年有 {n_bs} 單交易。"
+            "均線／BOLL／MACD 用 2020 年起嘅成段歷史計，日K 嘅 MA250 都出得到；圖本身只顯示 2025 年。"
+            "月K／年K 嘅長均線要多過現有數據先出得到（例如月K MA250 要 250 個月），出唔到唔係壞咗。"
+        )
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"讀取 {k25_ticker} 嘅 K 線數據失敗：{exc}。請檢查網絡後重試。")
 
 
 def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, config: SidebarConfig) -> None:
@@ -823,7 +880,7 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
         st.caption(
             f"現金 {metrics['final_cash']:,.2f} HKD（佔 {cash_weight:.2%}）；"
             f"持倉市值合計 {metrics['final_holdings_value']:,.0f} HKD。"
-            "持股為整股，因此實際權重與目標權重會有小幅偏差（另加手續費對總資產的影響，偏差量級 < 0.01%）。"
+            "持股為整手（唔可以買碎股），因此實際權重與目標權重嘅偏差可以係幾個百分點（例如 1 手匯豐約佔 HK$100,000 組合 47%）；手續費為 0。"
         )
 
     # --- 每日組合市值 ---
@@ -956,13 +1013,19 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
 
     st.warning(
         "⚠️ **這是簡化的模擬持倉**：以收盤價全額成交、無滑價、無最低佣金與印花稅，"
-        "整股交易會令權重偏離目標。數字僅用於課程示範，不代表真實交易結果，也不構成投資建議。"
+        "整手交易會令權重偏離目標（例如 1 手匯豐約 HK$47,000，佔 HK$100,000 組合約 47%）。數字僅用於課程示範，不代表真實交易結果，也不構成投資建議。"
     )
 
 
 # ---------------------------------------------------------------------------
 # 4) 數據與 EDA（階段 1 成果，保留在同一個 dashboard 內）
 # ---------------------------------------------------------------------------
+@st.cache_data(show_spinner=False)
+def _load_ohlc(ticker: str, force_mock: bool) -> pd.DataFrame:
+    """下載一隻股票 2020-01-01 → 2025-12-31 嘅 OHLCV（K 線用），有 cache，唔會每次撳都重新下載。"""
+    return du.fetch_ohlc(ticker, start=du.TRAIN_START, end=du.TEST_END, force_mock=force_mock)
+
+
 def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
     returns = du.daily_returns(prices)
     ann_return = du.annualized_mean_returns(returns)
@@ -1054,6 +1117,57 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
     fig = eda.return_distribution_chart(returns)
     st.pyplot(fig)
     plt.close(fig)
+
+    # --- K 線圖（富途式互動圖）：日K / 月K / 年K，滑鼠移到邊支蠟燭就顯示嗰個週期嘅開／高／低／收／成交量 ---
+    st.subheader("4️⃣ K 線圖（日K / 月K / 年K）")
+    st.caption(
+        "似富途牛牛嘅互動 K 線：升 = 紅色，跌 = 綠色。滑鼠移到邊支蠟燭，"
+        "就會自動顯示嗰日／嗰月／嗰年嘅開、高、低、收同成交量；下面嘅滑桿可以拖動睇唔同時間段。"
+        "OHLC 數據同收盤價一樣來自 yfinance（`auto_adjust=True`，已調整股息與拆股）。"
+    )
+    k_col1, k_col2 = st.columns([1, 1])
+    with k_col1:
+        k_ticker = st.selectbox(
+            "股票",
+            options=list(prices.columns),
+            index=list(prices.columns).index("0700.HK") if "0700.HK" in prices.columns else 0,
+            format_func=lambda c: f"{c} {du.ASSET_UNIVERSE.get(c, '')}",
+            key="kline_ticker",
+        )
+    with k_col2:
+        k_freq = st.radio(
+            "週期",
+            options=["日K", "月K", "年K"],
+            index=0, horizontal=True, key="kline_freq",
+        )
+    k_mas = st.multiselect(
+        "均線（勾邊條睇邊條）",
+        options=["MA5", "MA10", "MA20", "MA30", "MA60", "MA120", "MA250"],
+        default=["MA5", "MA10", "MA20"],
+        key="kline_ma",
+    )
+    kb1, kb2 = st.columns(2)
+    with kb1:
+        k_boll = st.checkbox("BOLL (20, 2σ)", value=False, key="kline_boll")
+    with kb2:
+        k_macd = st.checkbox("MACD (12, 26, 9)", value=False, key="kline_macd")
+    try:
+        ohlc = _load_ohlc(k_ticker, data.is_simulated)
+        ohlc_res = du.resample_ohlc(ohlc, {"日K": "D", "月K": "ME", "年K": "YE"}[k_freq])
+        st.plotly_chart(
+            eda.kline_figure(
+                ohlc_res, k_ticker, freq_label=k_freq,
+                name=du.ASSET_UNIVERSE.get(k_ticker, ""),
+                mas=tuple(k_mas), show_boll=k_boll, show_macd=k_macd,
+            ),
+            use_container_width=True,
+        )
+        st.caption(
+            f"{k_freq}共 {len(ohlc_res)} 支蠟燭，{ohlc_res.index[0].date()} → {ohlc_res.index[-1].date()}。"
+            "月K 由當月每日 K 線合成（開 = 月初第一個開市價，高／低 = 月內最高／最低，收 = 月底最後收市價）；年K 同理。"
+        )
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"讀取 {k_ticker} 嘅 K 線數據失敗：{exc}。請檢查網絡後重試。")
 
 
 # ---------------------------------------------------------------------------

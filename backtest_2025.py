@@ -138,7 +138,15 @@ def main() -> int:
     args = parser.parse_args()
 
     out_dir = Path(args.out)
-    data_dir = Path(args.data_dir)
+    # V2 修正：--mock 唔可以直接用 data/，因為 mock 數據 (1,305 行) 會同真實
+    # JSON (858 行) 撞形狀，令 JSON round-trip 檢查失敗；而且 mock 寫入
+    # data/ 會污染真實數據。mock 模式改用臨時目錄，跑完即棄。
+    if args.mock:
+        import tempfile
+        data_dir = Path(tempfile.mkdtemp(prefix="fintech_mock_data_"))
+        print(f"--mock：用臨時數據目錄 {data_dir}（唔會掂真實 data/ 檔案）")
+    else:
+        data_dir = Path(args.data_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     data_dir.mkdir(parents=True, exist_ok=True)
     checks: list[bool] = []
@@ -157,6 +165,11 @@ def main() -> int:
     train_data = du.load_locked_prices(force_mock=args.mock, data_dir=str(data_dir))
     test_data = du.load_test_prices(force_mock=args.mock, data_dir=str(data_dir))
     train_prices, test_prices = train_data.prices, test_data.prices
+    if args.mock:
+        # mock 模式唔會自動寫 JSON（見 data_utils.load_locked_prices），呢度手動
+        # 寫去臨時目錄，等下面嘅 JSON round-trip 檢查有檔讀。真實數據唔受影響。
+        train_path.write_text(du.prices_to_json(train_prices, source="mock"), encoding="utf-8")
+        test_path.write_text(du.prices_to_json(test_prices, source="mock"), encoding="utf-8")
     print(f"Train: {train_data.source} {train_prices.shape} {train_data.start} → {train_data.end} → {train_path}")
     print(f"Test : {test_data.source} {test_prices.shape} {test_data.start} → {test_data.end} → {test_path}")
     checks.append(_check("Train / test 日期無重疊", bool(train_prices.index.max() < test_prices.index.min()),

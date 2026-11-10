@@ -139,3 +139,205 @@ def return_distribution_chart(
     ax.grid(axis="x", alpha=0.28, linewidth=0.6)
     fig.tight_layout()
     return fig
+
+
+# ---------------------------------------------------------------------------
+# K 線圖（plotly，互動式，似富途牛牛）
+# ---------------------------------------------------------------------------
+_MA_COLORS = {
+    "MA5": "#f9d423", "MA10": "#ff6b9d", "MA20": "#26a69a", "MA30": "#ab47bc",
+    "MA60": "#42a5f5", "MA120": "#ef5350", "MA250": "#8d6e63",
+}
+_MA_PERIODS = {"MA5": 5, "MA10": 10, "MA20": 20, "MA30": 30, "MA60": 60, "MA120": 120, "MA250": 250}
+
+
+def _period_candle_index(resampled_index, trade_date):
+    """搵出 trade_date 屬於邊支週期蠟燭（日K = 當日，月K = 當月最後一支，年K = 當年最後一支）。"""
+    import pandas as pd
+
+    ts = pd.to_datetime(trade_date)
+    pos = resampled_index.searchsorted(ts, side="left")
+    if pos >= len(resampled_index):
+        return None
+    return resampled_index[pos]
+
+
+def kline_figure(
+    ohlc: pd.DataFrame,
+    ticker: str,
+    freq_label: str = "日K",
+    name: str = "",
+    mas: tuple[str, ...] = (),
+    show_boll: bool = False,
+    show_macd: bool = False,
+    trades: pd.DataFrame | None = None,
+    display_from: str | None = None,
+    display_to: str | None = None,
+) -> "go.Figure":
+    """富途式互動 K 線圖：蠟燭 + 成交量，滑鼠移到邊支蠟燭就會顯示嗰日／嗰月／
+    嗰年嘅開／高／低／收／成交量。港股習慣：升 = 紅色，跌 = 綠色。
+    下面有 range slider 可以拖動睇唔同時間段。
+    mas：要顯示嘅均線，例如 ("MA5", "MA10", "MA20")，用家喺 app 勾選。
+    show_boll：BOLL (20, 2σ) 上／中／下三條線。show_macd：下面加 MACD (12,26,9) 副圖。
+    trades：回測交易記錄（date / ticker / side / price / shares / amount），
+    會喺買入嗰支蠟燭下面畫綠色 B、賣出嗰支蠟燭上面畫紅色 S。
+    display_from / display_to：只顯示呢段日期嘅蠟燭（例如 2025 年回測 tab 只睇
+    2025-01-01 → 2025-12-31），技術指標仍然用成段歷史計，
+    唔會因為得 246 日就出唔到 MA250。"""
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    df_full = ohlc.dropna(subset=["Close"]).copy()
+    # display_from / display_to：只顯示呢段日期嘅蠟燭（例如 2025 年回測 tab 只睇
+    # 2025-01-01 → 2025-12-31），但均線／BOLL／MACD 用成段歷史計，
+    # 例如 2025 年 1 月嘅 MA250 要用 2024 年收市價先計得出，唔係得 246 日就永遠出唔到。
+    df = df_full
+    if display_from is not None:
+        df = df[df.index >= pd.to_datetime(display_from)]
+    if display_to is not None:
+        df = df[df.index <= pd.to_datetime(display_to)]
+    close = df["Close"]
+    close_full = df_full["Close"]
+    title = f"{ticker} {name} {freq_label}".strip()
+    n_rows = 3 if show_macd else 2
+    heights = [0.60, 0.12, 0.28] if show_macd else [0.72, 0.28]
+    fig = make_subplots(
+        rows=n_rows, cols=1, shared_xaxes=True, vertical_spacing=0.06,
+        row_heights=heights,
+    )
+    fig.add_trace(
+        go.Candlestick(
+            x=df.index, open=df["Open"], high=df["High"], low=df["Low"],
+            close=df["Close"], name="K 線",
+            increasing_line_color="#ef5350", increasing_fillcolor="#ef5350",
+            decreasing_line_color="#26a69a", decreasing_fillcolor="#26a69a",
+            hovertemplate=(
+                "日期：%{x|%Y-%m-%d}<br>開：%{open:.2f}<br>高：%{high:.2f}"
+                "<br>低：%{low:.2f}<br>收：%{close:.2f}<extra></extra>"
+            ),
+        ),
+        row=1, col=1,
+    )
+    # --- 均線 ---
+    for ma in mas:
+        period = _MA_PERIODS.get(ma)
+        if period is None:
+            continue
+        series = close_full.rolling(period).mean().reindex(df.index)
+        if series.dropna().empty:
+            continue
+        fig.add_trace(
+            go.Scatter(
+                x=df.index, y=series, name=ma, mode="lines",
+                line=dict(color=_MA_COLORS[ma], width=1.2),
+                hovertemplate=f"日期：%{{x|%Y-%m-%d}}<br>{ma}：%{{y:.2f}}<extra></extra>",
+            ),
+            row=1, col=1,
+        )
+    # --- BOLL (20, 2σ) ---
+    if show_boll:
+        mid = close_full.rolling(20).mean().reindex(df.index)
+        std = close_full.rolling(20).std().reindex(df.index)
+        upper = mid + 2 * std
+        lower = mid - 2 * std
+        if not mid.dropna().empty:
+            fig.add_trace(
+                go.Scatter(x=df.index, y=upper, name="BOLL 上軌", mode="lines",
+                           line=dict(color="#90a4ae", width=1.0),
+                           hovertemplate="日期：%{x|%Y-%m-%d}<br>BOLL 上軌：%{y:.2f}<extra></extra>"),
+                row=1, col=1,
+            )
+            fig.add_trace(
+                go.Scatter(x=df.index, y=mid, name="BOLL 中軌 (MA20)", mode="lines",
+                           line=dict(color="#78909c", width=1.0, dash="dot"),
+                           hovertemplate="日期：%{x|%Y-%m-%d}<br>BOLL 中軌：%{y:.2f}<extra></extra>"),
+                row=1, col=1,
+            )
+            fig.add_trace(
+                go.Scatter(x=df.index, y=lower, name="BOLL 下軌", mode="lines",
+                           line=dict(color="#90a4ae", width=1.0),
+                           hovertemplate="日期：%{x|%Y-%m-%d}<br>BOLL 下軌：%{y:.2f}<extra></extra>"),
+                row=1, col=1,
+            )
+    # --- 買賣點 B / S ---
+    if trades is not None and not trades.empty and "ticker" in trades.columns:
+        sub = trades[trades["ticker"] == ticker]
+        if not sub.empty:
+            price_range = float(df["High"].max() - df["Low"].min()) or 1.0
+            grouped: dict[tuple, list[str]] = {}
+            for row in sub.itertuples():
+                candle_date = _period_candle_index(df.index, row.date)
+                if candle_date is None or candle_date not in df.index:
+                    continue
+                side = str(row.side).upper()
+                key = (candle_date, side)
+                grouped.setdefault(key, []).append(
+                    f"{pd.to_datetime(row.date).strftime('%Y-%m-%d %H:%M')} "
+                    f"{'買入' if side == 'BUY' else '賣出'} {int(row.shares):,} 股 @ {float(row.price):.2f}"
+                    f"（HK${float(row.amount):,.2f}）"
+                )
+            for (candle_date, side), lines in grouped.items():
+                is_buy = side == "BUY"
+                y = float(df.loc[candle_date, "Low"]) - 0.02 * price_range if is_buy else \
+                    float(df.loc[candle_date, "High"]) + 0.02 * price_range
+                fig.add_trace(
+                    go.Scatter(
+                        x=[candle_date], y=[y], mode="markers+text",
+                        text=["B" if is_buy else "S"], textposition="middle center",
+                        textfont=dict(color="white", size=11),
+                        marker=dict(size=20, color="#43a047" if is_buy else "#e53935",
+                                    line=dict(color="white", width=1)),
+                        name="買入" if is_buy else "賣出", showlegend=False,
+                        hovertemplate="<br>".join(lines) + "<extra></extra>",
+                    ),
+                    row=1, col=1,
+                )
+    # --- 成交量 ---
+    if "Volume" in df.columns and (df["Volume"] > 0).any():
+        vol_color = ["#ef5350" if c >= o else "#26a69a" for c, o in zip(df["Close"], df["Open"])]
+        fig.add_trace(
+            go.Bar(
+                x=df.index, y=df["Volume"], name="成交量", marker_color=vol_color,
+                hovertemplate="日期：%{x|%Y-%m-%d}<br>成交量：%{y:,.0f}<extra></extra>",
+            ),
+            row=2, col=1,
+        )
+    # --- MACD (12, 26, 9) ---
+    if show_macd:
+        ema12 = close_full.ewm(span=12, adjust=False).mean()
+        ema26 = close_full.ewm(span=26, adjust=False).mean()
+        dif_full = ema12 - ema26
+        dea_full = dif_full.ewm(span=9, adjust=False).mean()
+        dif = dif_full.reindex(df.index)
+        dea = dea_full.reindex(df.index)
+        hist = 2 * (dif - dea)
+        fig.add_trace(
+            go.Bar(x=df.index, y=hist, name="MACD 柱",
+                   marker_color=["#ef5350" if v >= 0 else "#26a69a" for v in hist],
+                   hovertemplate="日期：%{x|%Y-%m-%d}<br>MACD 柱：%{y:.2f}<extra></extra>"),
+            row=3, col=1,
+        )
+        fig.add_trace(
+            go.Scatter(x=df.index, y=dif, name="DIF", mode="lines",
+                       line=dict(color="#42a5f5", width=1.2),
+                       hovertemplate="日期：%{x|%Y-%m-%d}<br>DIF：%{y:.2f}<extra></extra>"),
+            row=3, col=1,
+        )
+        fig.add_trace(
+            go.Scatter(x=df.index, y=dea, name="DEA", mode="lines",
+                       line=dict(color="#ff9800", width=1.2),
+                       hovertemplate="日期：%{x|%Y-%m-%d}<br>DEA：%{y:.2f}<extra></extra>"),
+            row=3, col=1,
+        )
+    fig.update_layout(
+        title=title, xaxis_rangeslider_visible=False,
+        hovermode="x unified", height=620 if show_macd else 560,
+        margin=dict(l=50, r=20, t=50, b=40),
+        legend=dict(orientation="h", y=1.02, x=0),
+    )
+    fig.update_xaxes(rangeslider_visible=True, row=1, col=1)
+    fig.update_yaxes(title_text="價格 (HKD)", row=1, col=1)
+    fig.update_yaxes(title_text="成交量", row=2, col=1)
+    if show_macd:
+        fig.update_yaxes(title_text="MACD", row=3, col=1)
+    return fig

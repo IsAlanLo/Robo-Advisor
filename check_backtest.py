@@ -42,7 +42,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="投資記錄模組自檢")
     parser.add_argument("--start", default=du.DEFAULT_START)
-    parser.add_argument("--end", default=None)
+    parser.add_argument("--end", default=du.DEFAULT_END)
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--out", default="reports")
     args = parser.parse_args()
@@ -51,7 +51,7 @@ def main() -> int:
     print(f"載入數據：start={args.start} end={args.end or 'today'} force_mock={args.mock}")
     print("=" * 78)
 
-    data = du.fetch_market_data(start=args.start, end=args.end, force_mock=args.mock)
+    data = du.load_locked_prices(force_mock=args.mock)
     prices = data.prices
     if prices.empty or prices.shape[1] < 2:
         print("數據不足，驗收失敗。")
@@ -214,8 +214,25 @@ def main() -> int:
     if not holds_on_rebalance.empty:
         max_weight_seen = float(holds_on_rebalance.groupby("date")["weight"].sum().max())
         per_asset_max = float(holds_on_rebalance["weight"].max())
-        checks.append(_check("單一資產權重不超過上限（容差 0.1 個百分點：手續費＋整股造成的模擬誤差）",
-                             per_asset_max <= profile.max_weight + 1e-3,
+        # V2 (整手交易): 實際持倉可以超過上限最多 1 手嘅權重，因為買賣
+        # 以手為單位，唔可以買碎股。例如 HK$100,000 本金下 1 手匯豐
+        # (400 股 x 約 HK$118) 約佔組合 47%，目標 45% 時買 1 手已經係
+        # 最接近嘅選擇 (0 手會低 45 個百分點)，實際權重 47.2% 超出上限
+        # 2.2 個百分點係整手取整造成，唔係優化器錯。優化器本身的權重
+        # 仍然嚴格滿足上限 (見 check_portfolio.py)。容差 = 再平衡日入面
+        # 最大嘅 1 手權重 (每手價值 / 當日組合總值)，由數據即時計出。
+        max_lot_weight = 0.0
+        for d in schedule:
+            if d in result.daily_portfolio.index and d in prices.index:
+                pv = float(result.daily_portfolio.loc[d, "total_value"])
+                if pv > 0:
+                    for tk in prices.columns:
+                        max_lot_weight = max(
+                            max_lot_weight,
+                            float(prices.loc[d, tk]) * du.lot_size(tk) / pv,
+                        )
+        checks.append(_check(f"單一資產權重不超過上限（容差 = 最大 1 手權重 {max_lot_weight:.2%}）",
+                             per_asset_max <= profile.max_weight + max_lot_weight,
                              f"max={per_asset_max:.6f} vs cap={profile.max_weight:.2f}"))
         checks.append(_check("再平衡日持倉權重合計 <= 1",
                              max_weight_seen <= 1.0 + 1e-9, f"{max_weight_seen:.6f}"))
@@ -257,6 +274,10 @@ def main() -> int:
                          f"{metrics['max_drawdown']:.4f}"))
     checks.append(_check("換手率為正的有限值", np.isfinite(metrics["turnover_ratio"]) and metrics["turnover_ratio"] > 0,
                          f"{metrics['turnover_ratio']:.4f}"))
+    checks.append(_check("回測 Sharpe 為有限值", np.isfinite(metrics.get("sharpe", float("nan"))),
+                         f"{metrics.get('sharpe')}"))
+    checks.append(_check("回測年化波動為正的有限值", np.isfinite(metrics.get("annualized_volatility", float("nan"))) and metrics["annualized_volatility"] > 0,
+                         f"{metrics.get('annualized_volatility')}"))
 
     # ------------------------------------------------------------------
     # 10) 最新持倉表

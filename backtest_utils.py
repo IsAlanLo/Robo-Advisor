@@ -143,13 +143,14 @@ def _rebalance_to_target(
         gap = target_value[ticker] - shares[ticker] * price
         if gap >= 0:
             continue
-        sellable = min(shares[ticker], int(math.floor(-gap / price)))
-        # V2: 整股取整會令權重偏離目標。原本 excess < 1 股就完全唔賣，
-        # 以 HK$100,000 本金計，1 股騰訊約 HK$500 = 0.5% 組合，權重可以
-        # 超出上限 0.34 個百分點 (mock 實測)。如果賣 1 股會更接近目標
-        # (即 excess > 半股價)，就賣 1 股；否則留住更接近。
-        if sellable <= 0 and -gap > price / 2.0:
-            sellable = 1
+        # V2: 必須按「手」交易（唔可以買碎股）。每手股數見 data_utils.LOT_SIZES，
+        # 例如騰訊每手 100 股、匯豐每手 400 股、中海油每手 1,000 股。賣出股數一定係手數嘅倍數。
+        lot = du.lot_size(ticker)
+        lot_value = price * lot
+        sellable = min(shares[ticker], int(math.floor(-gap / lot_value)) * lot)
+        # 如果賣 1 手會更接近目標 (excess > 半手價值)，就賣 1 手；否則留住更接近。
+        if sellable <= 0 and -gap > lot_value / 2.0 and shares[ticker] >= lot:
+            sellable = lot
         if sellable <= 0:
             continue
         amount = sellable * price
@@ -178,12 +179,15 @@ def _rebalance_to_target(
         gap = target_value[ticker] - shares[ticker] * price
         if gap <= 0 or cash <= 0:
             continue
-        unit_cost = price * (1.0 + fee_rate)
-        affordable = int(math.floor(cash / unit_cost)) if unit_cost > 0 else 0
-        buyable = min(int(math.floor(gap / price)), affordable)
-        # V2: 同理，shortfall > 半股價時買 1 股會更接近目標。
-        if buyable <= 0 and gap > price / 2.0 and affordable >= 1:
-            buyable = 1
+        # 買入股數一定係手數嘅倍數。
+        lot = du.lot_size(ticker)
+        lot_value = price * lot
+        lot_cost = lot_value * (1.0 + fee_rate)
+        affordable_lots = int(math.floor(cash / lot_cost)) if lot_cost > 0 else 0
+        buyable = min(int(math.floor(gap / lot_value)), affordable_lots) * lot
+        # 同理，shortfall > 半手價值時買 1 手會更接近目標。
+        if buyable <= 0 and gap > lot_value / 2.0 and affordable_lots >= 1:
+            buyable = lot
         if buyable <= 0:
             continue
         amount = buyable * price

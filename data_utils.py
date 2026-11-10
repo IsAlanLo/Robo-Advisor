@@ -50,6 +50,82 @@ ASSET_UNIVERSE: Dict[str, str] = {
 }
 
 # 固定列順序：清洗後 DataFrame 一律按此順序排列，避免下游優化器權重對錯位。
+# 每手股數 (board lot，港交所規定，資料來源：HKEX 期權／期貨合約表，
+# Contract Size ÷ Number of Board Lots；例如 1024 快手合約 500 股 = 5 手 → 每手 100 股)。
+# 買賣必須以「手」為單位，唔可以買碎股 (odd lot)。
+LOT_SIZES = {
+    "1024.HK": 100,   # 快手-W
+    "6823.HK": 1000,  # 香港電訊
+    "0002.HK": 500,   # 中電控股
+    "0941.HK": 500,   # 中國移動
+    "1299.HK": 200,   # 友邦保險
+    "0883.HK": 1000,  # 中國海洋石油
+    "9868.HK": 100,   # 小鵬汽車-W
+    "3690.HK": 100,   # 美團-W
+    "0005.HK": 400,   # 匯豐控股
+    "0700.HK": 100,   # 騰訊控股
+}
+
+
+def fetch_ohlc(
+    ticker: str,
+    start: str = TRAIN_START,
+    end: str = TEST_END,
+    force_mock: bool = False,
+) -> pd.DataFrame:
+    """下載一隻股票的 OHLCV（開／高／低／收／成交量），用嚟畫 K 線圖。
+    用 yfinance `auto_adjust=True`（已調整股息與拆股），同收盤價來源一致。
+    mock 模式用日線收盤價合成：開 = 上日收市，高／低 = 當日收市上下 0.5%，成交量 = 0。
+    回傳欄位：Open / High / Low / Close / Volume，index 為交易日。
+    """
+    ticker = str(ticker).strip().upper()
+    if force_mock:
+        close = _simulate_close([ticker], start=start, end=end)[ticker]
+        prev = close.shift(1).fillna(close.iloc[0])
+        return pd.DataFrame({
+            "Open": prev,
+            "High": close * 1.005,
+            "Low": close * 0.995,
+            "Close": close,
+            "Volume": 0,
+        }, index=close.index)
+    try:
+        import yfinance as yf
+    except ImportError:  # pragma: no cover - 無 yfinance 時退回 mock
+        return fetch_ohlc(ticker, start, end, force_mock=True)
+    raw = yf.download(
+        ticker, start=start, end=end, auto_adjust=True,
+        progress=False, threads=False,
+    )
+    if raw is None or raw.empty:
+        raise ValueError(f"yfinance 冇 {ticker} 喺 {start} → {end} 嘅 OHLC 數據")
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = raw.columns.get_level_values(0)
+    cols = [c for c in ("Open", "High", "Low", "Close", "Volume") if c in raw.columns]
+    out = raw[cols].copy()
+    out.index = pd.to_datetime(out.index).tz_localize(None)
+    out = out.sort_index()
+    out = out[~out.index.duplicated(keep="last")]
+    return out
+
+
+def resample_ohlc(ohlc: pd.DataFrame, freq: str) -> pd.DataFrame:
+    """將日線 OHLC 轉做週期 K 線：D=日K、ME=月K、YE=年K。
+    開 = 期內第一個開市價，高 = 最高，低 = 最低，收 = 最後一個收市價，成交量 = 總和。"""
+    if freq in ("D", "d"):
+        return ohlc
+    rule = {"ME": "ME", "M": "ME", "YE": "YE", "Y": "YE"}.get(freq, freq)
+    agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
+    if "Volume" in ohlc.columns:
+        agg["Volume"] = "sum"
+    return ohlc.resample(rule).agg(agg).dropna(subset=["Close"])
+
+
+def lot_size(ticker: str) -> int:
+    """某隻股票每手幾多股；資產池以外預設 1 股。"""
+    return int(LOT_SIZES.get(str(ticker).strip().upper(), 1))
+
+
 TICKERS: List[str] = list(ASSET_UNIVERSE)
 
 
