@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.reasonix/
+.venv/
+venv/
+reports/
+.streamlit/secrets.toml
+.DS_Store
