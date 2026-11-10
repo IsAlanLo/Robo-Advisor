@@ -58,7 +58,10 @@ st.set_page_config(
 # ---------------------------------------------------------------------------
 @st.cache_data(show_spinner="正在下載並清洗港股日線數據…", ttl=3600)
 def load_market_data(start: str, end: str, force_mock: bool) -> du.MarketData:
-    return du.fetch_market_data(start=start, end=end, force_mock=force_mock)
+    # V2: 數據唔係由 app.py 直接下載。先讀 data/train_prices_2020_2024.json
+    # (由 download_data.py 用 yfinance 下載)；檔案唔存在先至下載。
+    # start / end 已經鎖定 (2020-01-01 → 2024-12-31)，呢度只係保留參數名。
+    return du.load_locked_prices(force_mock=force_mock)
 
 
 @st.cache_data(show_spinner="正在為每隻股票訓練 RandomForest 模型…", ttl=3600)
@@ -98,7 +101,7 @@ class SidebarConfig:
     end: str
     force_mock: bool
     use_ml: bool
-    rebalance_freq: str        # "M" 或 "Q"
+    rebalance_freq: str        # "D" / "M" / "Q"
     fee_rate: float            # 小數，例如 0.001 = 0.1%
     initial_capital: float
 
@@ -121,18 +124,12 @@ def render_sidebar() -> SidebarConfig:
     with st.sidebar:
         st.header("⚙️ 數據設定")
 
-        start_date = st.date_input(
-            "起始日期",
-            value=dt.date(2021, 1, 1),
-            min_value=dt.date(2010, 1, 1),
-            max_value=dt.date.today(),
-            help="課程要求至少由 2021-01-01 開始。",
-        )
-        end_date = st.date_input(
-            "結束日期",
-            value=dt.date.today(),
-            min_value=dt.date(2010, 1, 4),
-            max_value=dt.date.today(),
+        # V2: 日期已鎖定，唔可以再改。訓練期 2020-01-01 → 2024-12-31，
+        # 2025 年只作測試（見 backtest_2025.py），唔可以用 2025 年數據訓練。
+        st.info(
+            "🔒 **日期已鎖定**\n\n"
+            f"起始日期：**{du.DEFAULT_START}**\n\n"
+            f"結束日期：**{du.DEFAULT_END}**"
         )
         force_mock = st.checkbox(
             "強制使用模擬數據（Mock）",
@@ -160,26 +157,19 @@ def render_sidebar() -> SidebarConfig:
         freq_label = st.radio(
             "再平衡頻率",
             options=list(bt.FREQ_LABELS.values()),
-            index=0,
+            index=1,  # 預設「每月」；「每日」會每日按同一套買賣規則再平衡，交易同手續費都會多好多
             horizontal=True,
-            help="回測會週期性地把持倉調回 Markowitz 目標權重，並記錄每次交易。",
-        )
-        fee_percent = st.number_input(
-            "單邊交易成本（%）",
-            min_value=0.0,
-            max_value=5.0,
-            value=0.1,
-            step=0.05,
-            format="%.2f",
-            help="按成交金額百分比計收，買入與賣出各自收取一次。",
+            help="回測會週期性地把持倉調回 Markowitz 目標權重，並記錄每次交易。"
+            "「每日」= 每個交易日都檢查一次，按同一套買賣規則落單；"
+            "「每月／每季」= 該週期最後一個交易日先至檢查一次。",
         )
         initial_capital = st.number_input(
             "初始資金（HKD）",
             min_value=10_000,
             max_value=100_000_000,
-            value=1_000_000,
-            step=100_000,
-            help="課程預設 1,000,000 HKD。",
+            value=100_000,
+            step=10_000,
+            help="V2 預設 100,000 HKD（使用者要求）。",
         )
 
         st.divider()
@@ -190,14 +180,14 @@ def render_sidebar() -> SidebarConfig:
 
         st.caption("📌 示範流程：先提交問卷 → 看推薦組合 → 切到「投資記錄」看模擬持倉與交易明細。")
 
-    freq_code = "M" if freq_label == bt.FREQ_LABELS["M"] else "Q"
+    freq_code = next(code for code, label in bt.FREQ_LABELS.items() if label == freq_label)
     return SidebarConfig(
-        start=start_date.isoformat(),
-        end=end_date.isoformat(),
+        start=du.DEFAULT_START,
+        end=du.DEFAULT_END,
         force_mock=force_mock,
         use_ml=use_ml,
         rebalance_freq=freq_code,
-        fee_rate=float(fee_percent) / 100.0,
+        fee_rate=0.0,  # V2: 使用者要求，唔計手續費
         initial_capital=float(initial_capital),
     )
 
@@ -211,6 +201,10 @@ def render_data_source_banner(data: du.MarketData) -> None:
             "⚠️ **目前顯示的是模擬數據（Simulated / Mock Data），不是真實市場價格。** "
             "所有圖表、權重與指標僅用於驗證程式邏輯，不能解讀為任何真實回報。"
         )
+    elif data.source == "json":
+        st.success("✅ 數據來源：`data/train_prices_2020_2024.json`"
+                   "（由 `download_data.py` 用 yfinance 下載，2020-01-01 → 2024-12-31，"
+                   "已調整股息與拆股）。")
     else:
         st.success("✅ 數據來源：yfinance 日線收盤價（`auto_adjust=True`，已調整股息與拆股）。")
 
@@ -245,17 +239,9 @@ def render_questionnaire() -> None:
 
         submitted = st.form_submit_button("提交問卷並生成推薦組合", type="primary")
 
-    with st.expander("📖 評分與分檔規則"):
-        low, high = rp.score_bounds()
-        st.dataframe(
-            pd.DataFrame(rp.band_table(), columns=["風險等級", "總分區間", "對應優化設定"]),
-            hide_index=True,
-        )
-        st.caption(
-            f"每題 1–4 分（分數越高代表越能承受風險），共 {len(rp.QUESTIONS)} 題，總分 {low}–{high} 分。"
-            "分檔後：保守 = min_variance（上限 20%）、平穩 = max_sharpe（上限 30%）、"
-            "激進 = max_return（上限 45%）。"
-        )
+    # V2: 唔顯示分數 / 分數區間。分數只係內部用嚟分檔，唔想用家由分數
+    # 反推邊個分數區間對應邊個風險等級。
+    st.caption("分檔由系統內部決定，只會顯示結果風險等級，唔會顯示分數或分數區間。")
 
     if not submitted:
         return
@@ -325,8 +311,9 @@ def render_ml_section(
     st.pyplot(fig)
     plt.close(fig)
     st.caption(
-        "「差異」= ML 年化預測 − 歷史年化收益。差異很大是正常的：把 5 日預測乘以 50 倍年化，"
-        "會同時把模型的估計誤差放大 50 倍。"
+        "「差異」= ML 年化預測 − 歷史年化收益。5 日預測已截尾到 ±1.2%"
+        "（年化 ±60%），原始預測見診斷表「ML 5 日預測（原始）」欄；"
+        "把 5 日預測乘以 50 倍年化，會同時把模型的估計誤差放大 50 倍。"
     )
 
     with st.expander("🔬 每隻股票的預測診斷（5 日收益尺度）"):
@@ -409,7 +396,7 @@ def render_result(
     cov_matrix: pd.DataFrame,
     ml_predictions: ml.MLPredictions | None = None,
 ) -> None:
-    score = int(st.session_state["risk_score"])
+    # V2: 分數只係內部用，唔顯示。用家只會見到風險等級、目標函數同單資產上限。
     profile = rp.profile_from_key(st.session_state["risk_profile_key"])
     using_ml = ml_predictions is not None
     expected_returns = ml_predictions.annual_returns if using_ml else mean_returns
@@ -422,11 +409,10 @@ def render_result(
             "協方差矩陣仍用歷史日收益率估計。取消側邊欄勾選即可切回歷史平均收益版本。"
         )
 
-    col1, col2, col3, col4 = st.columns(4)
+    col1, col2, col3 = st.columns(3)
     col1.metric("風險等級", profile.name.split("（")[0])
-    col2.metric("問卷總分", f"{score} / {rp.score_bounds()[1]}")
-    col3.metric("目標函數", po.OBJECTIVE_LABELS.get(profile.objective, profile.objective))
-    col4.metric("單資產上限", f"{profile.max_weight:.0%}")
+    col2.metric("目標函數", po.OBJECTIVE_LABELS.get(profile.objective, profile.objective))
+    col3.metric("單資產上限", f"{profile.max_weight:.0%}")
 
     st.success(f"**{profile.name}｜{profile.headline}**")
     st.markdown(profile.strategy)
@@ -500,6 +486,7 @@ def render_result(
         max_weight=result.effective_max_weight,
         recommended_objective=profile.objective,
         risk_free=du.RISK_FREE_RATE,
+        recommended_result=result,
     )
     fig = pcharts.efficient_frontier_chart(
         scatter,
@@ -601,9 +588,142 @@ def render_result(
 # ---------------------------------------------------------------------------
 # 3) 投資記錄：模擬持倉與交易明細
 # ---------------------------------------------------------------------------
+def render_2025_backtest(
+    mean_returns: pd.Series,
+    cov_matrix: pd.DataFrame,
+    ml_predictions: ml.MLPredictions | None,
+    config: SidebarConfig,
+) -> None:
+    """2025 年樣本外回測 tab：回測區間固定 2025-01-01 → 2025-12-31，每月再平衡。
+
+    點解要獨立一個 tab：舊版「投資記錄」tab 嘅回測只係用訓練期價格
+    (2020-01-01 → 2024-12-31，實際 2021-07-07 → 2024-12-31) 跑，
+    所以喺嗰度將交易記錄篩選日期改做 2025 年，一定係「沒有符合篩選條件
+    的交易記錄」—— 唔係篩選壞咗，係嗰個回測入面根本冇 2025 年嘅交易。
+    呢個 tab 先至係真正跑 2025 年：權重由訓練期計出，成個 2025 年都唔變，
+    每個月最後一個交易日將持倉拉返去嗰個權重；2025 年價格只用嚟成交、
+    計市值同決定買賣股數，唔會用嚟重新計權重。
+    """
+    st.subheader("📅 2025 年樣本外回測")
+    freq_label = bt.FREQ_LABELS.get(config.rebalance_freq, config.rebalance_freq)
+    st.caption(
+        "回測區間已鎖定 **2025-01-01 → 2025-12-31**，"
+        f"**{freq_label}再平衡**（側邊欄可以改每日／每月／每季），**用小時數據** "
+        "（每交易日約 7 個小時 bar）。"
+        "權重由訓練期日線 (2020-01-01 → 2024-12-31) 計出，成個 2025 年都唔變；"
+        "2025 年第一個小時 bar (2025-01-02 09:30) 用 HK$100,000 新資金按嗰個權重買入整股，"
+        "之後每個週期最後一個小時 bar (收市 15:30) 拉返去同一權重；"
+        "2025 年數據絕對唔用嚟訓練，亦唔會用嚟重新計權重。"
+        "小時線已用日線調整價校正股息，否則回報會低估約 6 個百分點。"
+    )
+    if not st.session_state.get("assessment_done"):
+        st.info("📋 請先在「🎯 風險問卷與推薦組合」提交風險問卷，系統會用你的風險等級跑 2025 年回測。")
+        return
+
+    profile = rp.profile_from_key(st.session_state["risk_profile_key"])
+    using_ml = ml_predictions is not None
+    expected_returns = ml_predictions.annual_returns if using_ml else mean_returns
+    result_opt = po.optimize_portfolio(
+        expected_returns, cov_matrix, objective=profile.objective,
+        max_weight=profile.max_weight, risk_free=du.RISK_FREE_RATE,
+    )
+    try:
+        # V2: 2025 年回測用小時線 (data/test_prices_2025_hourly.json，1,710 個小時 bar)，
+        # 訓練繼續用日線。小時線已用日線調整價校正股息 (見 data_utils.adjust_hourly_with_daily)。
+        test_data = du.load_test_hourly_prices(force_mock=config.force_mock)
+        test_prices = test_data.prices
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"讀取 2025 年小時數據失敗：{exc}。請先跑 `python download_data.py`。")
+        return
+    if test_prices.empty:
+        st.error("2025 年價格數據為空，請先跑 `python download_data.py`。")
+        return
+    st.caption(f"小時數據：{len(test_prices)} 個小時 bar，{test_data.start} → {test_data.end}。")
+
+    result = bt.run_fixed_weight_rebalance_backtest(
+        test_prices, result_opt.weights,
+        initial_capital=config.initial_capital, fee_rate=config.fee_rate,
+        rebalance_freq=config.rebalance_freq,
+    )
+    metrics = result.metrics
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("期初資金", f"{metrics['initial_capital']:,.0f} HKD")
+    c2.metric("期末總市值", f"{metrics['final_value']:,.0f} HKD")
+    c3.metric("2025 累計收益", f"{metrics['total_return']:+.2%}")
+    c4.metric("最大回撤", f"{metrics['max_drawdown']:.2%}")
+    c5, c6 = st.columns(2)
+    c5.metric("回測 Sharpe (rf=3%)", f"{metrics['sharpe']:.2f}" if metrics.get("sharpe") == metrics.get("sharpe") else "N/A")
+    c6.metric("回測年化波動", f"{metrics['annualized_volatility']:.2%}" if metrics.get("annualized_volatility") == metrics.get("annualized_volatility") else "N/A")
+    st.caption(
+        f"回測區間 {metrics['start_date']} → {metrics['end_date']}（{metrics['trading_days']} 個交易日），"
+        f"{metrics['rebalance_count']} 次再平衡，交易 {metrics['trade_count']} 筆"
+        f"（買 {metrics['buy_count']} / 賣 {metrics['sell_count']}），手續費 {metrics['total_fees']:,.2f} HKD。"
+        "數字係整股再平衡版本，同 `backtest_2025.py` 嘅分數權重版會有整股取整造成嘅小幅差異。"
+    )
+
+    st.markdown("#### 每日組合市值（2025 年）")
+    fig = pcharts.portfolio_value_chart(result.daily_portfolio)
+    st.pyplot(fig)
+    plt.close(fig)
+
+    # --- 2025 年交易記錄：篩選日期預設就係 2025 年，呢度一定有交易睇 ---
+    st.markdown("#### 交易記錄（2025 年）")
+    trades = result.trade_records
+    if trades.empty:
+        st.info("2025 年回測期間沒有產生任何交易。")
+    else:
+        st.caption(
+            "每月最後一個交易日將持倉拉返去訓練期權重，所以每個月都有買賣記錄。"
+            "下面可以按日期、資產、方向篩選，預設就係成個 2025 年。"
+        )
+        start_default = pd.to_datetime(metrics["start_date"]).date()
+        end_default = pd.to_datetime(metrics["end_date"]).date()
+        f1, f2, f3, f4 = st.columns([1.0, 1.0, 1.5, 1.0])
+        with f1:
+            start_filter = st.date_input("開始日期", value=start_default, key="trade2025_start_filter")
+        with f2:
+            end_filter = st.date_input("結束日期", value=end_default, key="trade2025_end_filter")
+        with f3:
+            ticker_filter = st.multiselect(
+                "資產", options=list(test_prices.columns), default=[],
+                key="trade2025_ticker_filter",
+                format_func=lambda x: f"{x} {du.ASSET_UNIVERSE.get(x, '')}".strip(),
+                placeholder="全部資產",
+            )
+        with f4:
+            side_filter = st.multiselect(
+                "方向", options=["BUY", "SELL"], default=[],
+                key="trade2025_side_filter", placeholder="全部方向",
+            )
+        filtered = bt.filter_trades(
+            trades, start=start_filter.isoformat(), end=end_filter.isoformat(),
+            tickers=ticker_filter or None, sides=side_filter or None,
+        )
+        if filtered.empty:
+            st.info("沒有符合篩選條件的交易記錄。")
+        else:
+            st.dataframe(
+                filtered.rename(columns=bt.trade_display_columns()).style.format(
+                    {"價格": "{:,.2f}", "股數": "{:,.0f}", "成交金額": "{:,.2f}", "手續費": "{:,.2f}"}
+                ),
+                hide_index=True,
+            )
+        st.download_button(
+            "⬇️ 2025 年交易記錄 CSV（trade_records_2025.csv）",
+            data=trades.to_csv(index=False).encode("utf-8-sig"),
+            file_name="trade_records_2025.csv",
+            mime="text/csv",
+        )
+
+
 def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, config: SidebarConfig) -> None:
     """滾動再平衡回測的持倉、交易明細與每日市值。"""
     st.subheader("📋 模擬持倉與交易明細")
+    st.caption(
+        "⚠️ 呢個 tab 嘅回測只覆蓋訓練期（2020-01-01 → 2024-12-31，實際由 2021-07-07 開始），"
+        "所以喺下面將交易記錄篩選到 2025 年會顯示「沒有符合篩選條件的交易記錄」—— 唔係壞咗，"
+        "係呢個回測入面根本冇 2025 年交易。想睇 2025 年回測，請去「📅 2025 年樣本外回測」tab。"
+    )
     st.caption(
         f"以 {config.initial_capital:,.0f} HKD 起始資金、**{bt.FREQ_LABELS[config.rebalance_freq]}再平衡**、"
         f"單邊交易成本 **{config.fee_rate:.2%}** 模擬你的風險等級（{profile.name}）組合。"
@@ -640,6 +760,19 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
     c6.metric("交易次數", f"{metrics['trade_count']}（買 {metrics['buy_count']} / 賣 {metrics['sell_count']}）")
     c7.metric("累計手續費", f"{metrics['total_fees']:,.2f} HKD")
     c8.metric("累計換手率（單邊）", f"{metrics['turnover_ratio']:.2%}")
+
+    # IMPROVED: 回測摘要加風險調整後指標 (原版只有收益 / 回撤)。
+    _sh = metrics.get("sharpe")
+    _vo = metrics.get("annualized_volatility")
+    c9, c10 = st.columns(2)
+    c9.metric(
+        "回測 Sharpe (rf=3%)",
+        f"{_sh:.2f}" if _sh is not None and _sh == _sh else "N/A",
+    )
+    c10.metric(
+        "回測年化波動",
+        f"{_vo:.2%}" if _vo is not None and _vo == _vo else "N/A",
+    )
 
     st.caption(
         f"回測區間 {metrics['start_date']} → {metrics['end_date']}（{metrics['trading_days']} 個交易日），"
@@ -855,6 +988,13 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
             file_name=f"hk_prices_clean_{overview['start']}_{overview['end']}.csv",
             mime="text/csv",
         )
+        st.download_button(
+            "⬇️ 下載清洗後價格 JSON",
+            data=du.prices_to_json(prices, source=data.source).encode("utf-8"),
+            file_name=f"hk_prices_clean_{overview['start']}_{overview['end']}.json",
+            mime="application/json",
+            help="同一份清洗後價格，JSON 格式，方便離線重用 / 交功課時話俾老師知數據來源。",
+        )
 
     st.subheader("1️⃣ 歸一化價格走勢")
     st.caption("把每隻股票的首個交易日都設為 100，用同一把尺比較不同價位股票的相對表現。")
@@ -945,10 +1085,16 @@ def main() -> None:
     mean_returns = du.annualized_mean_returns(returns)
     cov_matrix = du.annualized_covariance(returns)
 
-    ml_predictions = load_ml_predictions(prices) if cfg.use_ml else None
+    # IMPROVED: 原版一開頁、未填問卷就已經訓練 10 個 RandomForest
+    # (每隻 120 棵樹)，每次改側邊欄都要重跑。改為只在已提交問卷後先訓練。
+    ml_predictions = (
+        load_ml_predictions(prices)
+        if cfg.use_ml and st.session_state.get("assessment_done")
+        else None
+    )
 
-    tab_portfolio, tab_records, tab_eda = st.tabs(
-        ["🎯 風險問卷與推薦組合", "📋 投資記錄", "📊 數據與 EDA"]
+    tab_portfolio, tab_records, tab_2025, tab_eda = st.tabs(
+        ["🎯 風險問卷與推薦組合", "📋 投資記錄", "📅 2025 年樣本外回測", "📊 數據與 EDA"]
     )
 
     with tab_portfolio:
@@ -968,6 +1114,9 @@ def main() -> None:
         else:
             profile = rp.profile_from_key(st.session_state["risk_profile_key"])
             render_investment_records(prices, profile, cfg)
+
+    with tab_2025:
+        render_2025_backtest(mean_returns, cov_matrix, ml_predictions, cfg)
 
     with tab_eda:
         render_eda(prices, data)

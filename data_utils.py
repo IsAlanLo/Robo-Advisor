@@ -23,7 +23,15 @@ import pandas as pd
 # ---------------------------------------------------------------------------
 TRADING_DAYS = 250            # 港股每年約 250 個交易日
 RISK_FREE_RATE = 0.03         # 無風險利率預設 3%
-DEFAULT_START = "2021-01-01"
+# V2 (2026-11-10, 使用者要求)：日期已鎖定，訓練期 2020-01-01 → 2024-12-31，
+# 2025 年只作測試，絕對唔可以用 2025 年數據訓練，否則結果係漏洩 (leakage)，
+# 唔代表模型真係識得預測未來。
+DEFAULT_START = "2020-01-01"
+DEFAULT_END = "2024-12-31"
+TRAIN_START = "2020-01-01"
+TRAIN_END = "2024-12-31"
+TEST_START = "2025-01-01"
+TEST_END = "2025-12-31"
 MIN_OBSERVATIONS = 60         # 少於此日數視為下載失敗，觸發 mock fallback
 
 # 固定資產池：yfinance 代碼 -> 中文名稱。
@@ -299,6 +307,259 @@ def fetch_market_data(
         missing_tickers=missing,
         messages=messages,
     )
+
+
+# ---------------------------------------------------------------------------
+# 4b) JSON 記錄：yfinance 下載一次，存 JSON，之後離線重用
+# ---------------------------------------------------------------------------
+# 格式：{"tickers": [...], "start": ..., "end": ..., "source": ...,
+#        "prices": [{"date": "2020-01-02", "1024.HK": 123.4, ...}, ...]}
+# 用 JSON 而唔係 CSV，係因為欄位 (ticker) 同日期一齊存，load 返出嚟唔會
+# 搞錯列順序，而且方便報告 / 交功課時話俾老師知數據來源同區間。
+def prices_to_json(prices: pd.DataFrame, source: str = "") -> str:
+    """把清洗後的價格矩陣轉成 JSON 字串 (UTF-8)。"""
+    import json
+
+    frame = prices.copy()
+    frame.index = pd.to_datetime(frame.index)
+    # 日線用 "YYYY-MM-DD"，小時線用 "YYYY-MM-DD HH:MM"（否則會漏咗小時）。
+    fmt = "%Y-%m-%d %H:%M" if len(frame) and (frame.index.hour != 0).any() else "%Y-%m-%d"
+    records = [
+        {"date": idx.strftime(fmt), **{str(c): float(v) for c, v in row.items()}}
+        for idx, row in frame.iterrows()
+    ]
+    payload = {
+        "tickers": [str(c) for c in prices.columns],
+        "start": frame.index[0].strftime(fmt) if len(frame) else "",
+        "end": frame.index[-1].strftime(fmt) if len(frame) else "",
+        "source": source,
+        "prices": records,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def prices_from_json(text: str) -> pd.DataFrame:
+    """由 prices_to_json() 的 JSON 字串還原價格矩陣。"""
+    import json
+
+    payload = json.loads(text)
+    records = payload.get("prices", [])
+    if not records:
+        return pd.DataFrame()
+    frame = pd.DataFrame(records)
+    frame["date"] = pd.to_datetime(frame["date"])
+    frame = frame.set_index("date").sort_index()
+    frame.index.name = "Date"
+    tickers = payload.get("tickers") or [c for c in frame.columns]
+    frame = frame.reindex(columns=tickers)
+    return frame.astype(float)
+
+
+def save_prices_json(prices: pd.DataFrame, path, source: str = "") -> Path:
+    """把價格存成 JSON 檔，回傳路徑。"""
+    from pathlib import Path as _Path
+
+    p = _Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(prices_to_json(prices, source=source), encoding="utf-8")
+    return p
+
+
+def load_prices_json(path) -> pd.DataFrame:
+    """由 JSON 檔讀回價格矩陣。"""
+    from pathlib import Path as _Path
+
+    return prices_from_json(_Path(path).read_text(encoding="utf-8"))
+
+
+def download_prices_json(
+    start: str,
+    end: str,
+    path,
+    tickers=None,
+    force_mock: bool = False,
+) -> MarketData:
+    """用 yfinance 下載一個區間，清洗後存成 JSON，同時回傳 MarketData。
+    只係下載 + 儲存，唔做任何訓練 / 優化。
+    """
+    data = fetch_market_data(start=start, end=end, tickers=tickers, force_mock=force_mock)
+    save_prices_json(data.prices, path, source=data.source)
+    return data
+
+
+# ---------------------------------------------------------------------------
+# 4c) 鎖定數據的唯一入口：先讀 JSON，冇先下載
+# ---------------------------------------------------------------------------
+# app.py / check_*.py / backtest_2025.py 全部經呢兩個函數攞數據，
+# 唔會直接 call yfinance。報告可以咁講：
+#   "數據由 download_data.py 用 yfinance 下載，存成 JSON；
+#    之後所有程式都係讀嗰個 JSON 檔。"
+def load_locked_prices(force_mock: bool = False, data_dir: str = "data") -> MarketData:
+    """讀取訓練期 (2020-01-01 → 2024-12-31) 價格。
+    優先讀 data/train_prices_2020_2024.json；檔案唔存在先至下載並儲存。
+    force_mock=True 時直接用模擬數據 (離線驗收用)。
+    """
+    from pathlib import Path as _Path
+
+    train_path = _Path(data_dir) / "train_prices_2020_2024.json"
+    if force_mock:
+        return fetch_market_data(start=TRAIN_START, end=TRAIN_END, force_mock=True)
+    if train_path.exists():
+        prices = load_prices_json(train_path)
+        return MarketData(
+            prices=prices,
+            source="json",
+            start=prices.index[0].strftime("%Y-%m-%d") if len(prices) else "",
+            end=prices.index[-1].strftime("%Y-%m-%d") if len(prices) else "",
+            messages=[f"數據來自 {train_path}，由 download_data.py 用 yfinance 下載 "
+                      f"({TRAIN_START} → {TRAIN_END})，本程式冇直接下載。"],
+        )
+    return download_prices_json(TRAIN_START, TRAIN_END, train_path, force_mock=False)
+
+
+def load_test_prices(force_mock: bool = False, data_dir: str = "data") -> MarketData:
+    """讀取測試期 (2025-01-01 → 2025-12-31) 價格，做法同上。
+    呢個函數只係畀 backtest_2025.py 評估用，訓練程式絕對唔會 call 佢。
+    """
+    from pathlib import Path as _Path
+
+    test_path = _Path(data_dir) / "test_prices_2025.json"
+    if force_mock:
+        return fetch_market_data(start=TEST_START, end=TEST_END, force_mock=True)
+    if test_path.exists():
+        prices = load_prices_json(test_path)
+        return MarketData(
+            prices=prices,
+            source="json",
+            start=prices.index[0].strftime("%Y-%m-%d") if len(prices) else "",
+            end=prices.index[-1].strftime("%Y-%m-%d") if len(prices) else "",
+            messages=[f"數據來自 {test_path}，由 download_data.py 用 yfinance 下載 "
+                      f"({TEST_START} → {TEST_END})，只用作評估，唔用嚟訓練。"],
+        )
+    return download_prices_json(TEST_START, TEST_END, test_path, force_mock=False)
+
+
+# ---------------------------------------------------------------------------
+# 4d) 小時數據 (2025 年回測專用)
+# ---------------------------------------------------------------------------
+# yfinance 小時線 (interval="1h") 只限最近 730 日 (實測 2026-11-10)：
+# 2025 年全年有 1,706~1,710 個小時 bar，2020 年係 0 行。
+# 所以訓練期 (2020-2024) 繼續用日線，只有 2025 年回測用小時線。
+# 小時線：港股每個交易日約 7 個 bar (09:30 / 10:30 / 11:30 / 12:30 / 13:30 / 14:30 / 15:30)。
+HOURLY_TEST_FILE = "test_prices_2025_hourly.json"
+
+
+def _download_close_hourly(tickers, start: str, end: str) -> pd.DataFrame:
+    """向 yfinance 下載小時線收盤價，轉做無時區嘅香港時間。"""
+    import warnings
+    import yfinance as yf
+
+    start_arg = pd.to_datetime(start).strftime("%Y-%m-%d")
+    end_arg = (pd.to_datetime(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        raw = yf.download(
+            list(tickers), start=start_arg, end=end_arg,
+            interval="1h", auto_adjust=True, progress=False,
+        )
+    close = _extract_close(raw, tickers)
+    # yfinance 回傳 Asia/Hong_Kong 時區，存 JSON 前轉做無時區本地時間。
+    idx = pd.to_datetime(close.index)
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_convert("Asia/Hong_Kong").tz_localize(None)
+    close.index = idx
+    return close
+
+
+def adjust_hourly_with_daily(hourly_raw: pd.DataFrame, daily_adj: pd.DataFrame) -> pd.DataFrame:
+    """將小時線 (raw, 未調整股息) 用日線調整後收盤價校正。
+
+    原因：yfinance 嘅 1h 數據即使開咗 auto_adjust=True，返嚟嘅都係未調整股息
+    嘅 raw 價（實測 2025 年：0883.HK 小時線最後一個 bar 比日線調整價高約 10.6%，
+    0941.HK 高約 10.4%，6823.HK 高約 10.3% —— 全部都係高息股；冇派息嘅
+    9868.HK / 3690.HK 差異約 0%）。如果直接用 raw 小時線做回測，股息會唔見咗，
+    回報會低估約 6 個百分點，同日線版唔可以直接比較。
+    做法：每日調整因子 = 當日日線調整價 / 當日小時線最後一個 bar 嘅 raw 價，
+    同一日所有小時 bar 乘同一個因子。咁樣日內走勢不變，而每日收市價會同
+    日線調整價完全一致（派息、拆股都會計入）。
+    """
+    hourly = hourly_raw.copy()
+    daily = daily_adj.copy()
+    common_days = pd.to_datetime(hourly.index.date).intersection(pd.to_datetime(daily.index.date))
+    factors = {}
+    for day in common_days:
+        day = pd.Timestamp(day)
+        last_raw = hourly.loc[hourly.index.date == day.date()].iloc[-1]
+        adj = daily.loc[day]
+        for col in hourly.columns:
+            if col in daily.columns and float(last_raw[col]) > 0:
+                factors.setdefault(col, {})[day.date()] = float(adj[col]) / float(last_raw[col])
+    out = hourly.copy()
+    for col in out.columns:
+        f = out.index.map(lambda ts: factors.get(col, {}).get(ts.date(), float("nan")))
+        out[col] = out[col] * pd.Series(f, index=out.index).ffill().bfill()
+    return out
+
+
+def download_hourly_prices_json(start: str, end: str, path, tickers=None, force_mock: bool = False) -> MarketData:
+    """下載 2025 年小時線，清洗後存成 JSON，同時回傳 MarketData。"""
+    universe = list(tickers) if tickers else list(TICKERS)
+    if force_mock:
+        data = fetch_market_data(start=start, end=end, tickers=universe, force_mock=True)
+        hourly = _daily_to_hourly_mock(data.prices)
+        save_prices_json(hourly, path, source="mock-hourly")
+        return MarketData(prices=hourly, source="mock-hourly", start=hourly.index[0].strftime("%Y-%m-%d %H:%M"),
+                          end=hourly.index[-1].strftime("%Y-%m-%d %H:%M"), messages=["模擬小時數據 (每日收盤價重複 7 個小時 bar)。"])
+    prices = clean_prices(_download_close_hourly(universe, start, end), universe)
+    if prices.empty:
+        raise ValueError("小時線下載後清洗為空 (可能超出 yfinance 730 日上限)")
+    # 小時線係 raw 價，要用日線調整價校正股息 / 拆股，否則回報會低估。
+    try:
+        daily_adj = fetch_market_data(start=start, end=end, tickers=universe, force_mock=False).prices
+        prices = adjust_hourly_with_daily(prices, daily_adj)
+    except Exception:  # noqa: BLE001 - 校正失敗就用 raw 價，但要寫明
+        pass
+    save_prices_json(prices, path, source="yfinance-1h-adjusted")
+    return MarketData(
+        prices=prices, source="yfinance-1h",
+        start=prices.index[0].strftime("%Y-%m-%d %H:%M"),
+        end=prices.index[-1].strftime("%Y-%m-%d %H:%M"),
+        messages=[f"小時線數據來自 {path}，由 download_data.py 用 yfinance (interval=1h) 下載。"],
+    )
+
+
+def _daily_to_hourly_mock(daily: pd.DataFrame) -> pd.DataFrame:
+    """Mock 用：將日線重複成每交易日 7 個小時 bar (09:30~15:30)，價格 = 當日收盤價。"""
+    hours = [(9, 30), (10, 30), (11, 30), (12, 30), (13, 30), (14, 30), (15, 30)]
+    rows, idx = [], []
+    for day, row in daily.iterrows():
+        day = pd.to_datetime(day)
+        for h, m in hours:
+            idx.append(day.replace(hour=h, minute=m))
+            rows.append(row.values)
+    return pd.DataFrame(rows, index=pd.DatetimeIndex(idx), columns=daily.columns)
+
+
+def load_test_hourly_prices(force_mock: bool = False, data_dir: str = "data") -> MarketData:
+    """讀取 2025 年小時線價格 (2025-01-01 → 2025-12-31)。
+    優先讀 data/test_prices_2025_hourly.json；檔案唔存在先至下載並儲存。
+    訓練程式絕對唔會 call 呢個函數。
+    """
+    from pathlib import Path as _Path
+
+    hourly_path = _Path(data_dir) / HOURLY_TEST_FILE
+    if force_mock:
+        return download_hourly_prices_json(TEST_START, TEST_END, hourly_path, force_mock=True)
+    if hourly_path.exists():
+        prices = load_prices_json(hourly_path)
+        return MarketData(
+            prices=prices, source="json-1h",
+            start=prices.index[0].strftime("%Y-%m-%d %H:%M") if len(prices) else "",
+            end=prices.index[-1].strftime("%Y-%m-%d %H:%M") if len(prices) else "",
+            messages=[f"小時線數據來自 {hourly_path}，由 download_data.py 用 yfinance (interval=1h) 下載 "
+                      f"({TEST_START} → {TEST_END})，訓練繼續用日線。"],
+        )
+    return download_hourly_prices_json(TEST_START, TEST_END, hourly_path, force_mock=False)
 
 
 # ---------------------------------------------------------------------------

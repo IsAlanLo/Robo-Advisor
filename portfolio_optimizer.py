@@ -157,13 +157,24 @@ def cap_and_normalise(
         space = cap - w[room]
         w[room] = w[room] + excess * space / space.sum()
 
+    # IMPROVED: 原版最後 clip 再除以總和，會令權重再次輕微超出上限
+    # (clip 後總和 < 1，除法會把所有權重放大)。改為 clip 後若仍越界，
+    # 再做一次按剩餘空間的再分配，確保回傳值真正滿足 w <= cap。
+    w = np.clip(w, 0.0, cap)
     total = w.sum()
     if total > 0:
         w = w / total
-    # 最後再夾一次，處理浮點誤差造成的微量越界
-    w = np.clip(w, 0.0, cap)
-    total = w.sum()
-    return w / total if total > 0 else np.full(n, 1.0 / n)
+    if np.any(w > cap + tol):
+        excess = float((w[w > cap] - cap).sum())
+        w[w > cap] = cap
+        room = np.where(w < cap - tol)[0]
+        if room.size:
+            space = cap - w[room]
+            w[room] = w[room] + excess * space / space.sum()
+            w = w / w.sum()
+            w = np.clip(w, 0.0, cap)
+            w = w / w.sum()
+    return w if w.sum() > 0 else np.full(n, 1.0 / n)
 
 
 # ---------------------------------------------------------------------------
@@ -417,7 +428,10 @@ def frontier_markers(
     max_weight: float,
     recommended_objective: str,
     risk_free: float = du.RISK_FREE_RATE,
+    recommended_result: Optional["OptimizationResult"] = None,
 ) -> List[Dict[str, object]]:
+    """IMPROVED: 傳入 recommended_result 可避免為同一個推薦組合重複求解
+    SLSQP (原版 render_result 每次要解 3 次：推薦組合 + 2 個標記點中的推薦點)。"""
     """在有效前沿圖上標出的三個點：最小方差點、最大 Sharpe 點、當前推薦點。"""
     markers: List[Dict[str, object]] = []
 
@@ -442,10 +456,13 @@ def frontier_markers(
             }
         )
 
-    recommended = optimize_portfolio(
-        mean_returns, cov_matrix, objective=recommended_objective,
-        max_weight=max_weight, risk_free=risk_free,
-    )
+    if recommended_result is not None and recommended_result.objective == recommended_objective:
+        recommended = recommended_result
+    else:
+        recommended = optimize_portfolio(
+            mean_returns, cov_matrix, objective=recommended_objective,
+            max_weight=max_weight, risk_free=risk_free,
+        )
     markers.append(
         {
             "label": f"Recommended ({OBJECTIVE_LABELS_EN.get(recommended_objective, recommended_objective)})",

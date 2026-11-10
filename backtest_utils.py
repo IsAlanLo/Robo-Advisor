@@ -2,7 +2,7 @@
 
 設計重點
 --------
-* 初始資金 1,000,000 HKD，按「每月／每季」最後一個交易日再平衡。
+* 初始資金 1,000,000 HKD，按「每日／每月／每季」再平衡（每日 = 每個交易日；每月／每季 = 該週期最後一個交易日）。
 * **避免未來函數**：再平衡日 t 的權重只用 `prices.loc[:t]`（t 及之前）估計 μ 與 Σ。
 * 成交價用 t 日 Close，成交後即時扣手續費，持倉以整股計算（不允許碎股）。
 * 每日記錄現金、各資產持倉市值／權重與組合總市值。
@@ -27,7 +27,7 @@ import pandas as pd
 import data_utils as du
 import portfolio_optimizer as po
 
-FREQ_LABELS: Dict[str, str] = {"M": "每月", "Q": "每季"}
+FREQ_LABELS: Dict[str, str] = {"D": "每日", "M": "每月", "Q": "每季"}
 VALID_FREQS = tuple(FREQ_LABELS)
 
 TRADE_REASON = "REBALANCE"
@@ -40,9 +40,9 @@ TRADE_REASON = "REBALANCE"
 class BacktestConfig:
     """回測設定（frozen 以便作為 Streamlit 快取 key）。"""
 
-    initial_capital: float = 1_000_000.0
+    initial_capital: float = 100_000.0  # V2: 使用者要求，原始資金改為 HK$100,000
     rebalance_freq: str = "M"          # "M" = 每月，"Q" = 每季
-    fee_rate: float = 0.001            # 單邊交易成本，預設 0.1%
+    fee_rate: float = 0.0              # V2: 使用者要求，唔計手續費（預設 0）
     min_history: int = 60              # 首次再平衡前所需的最少歷史交易日
     risk_free: float = du.RISK_FREE_RATE
 
@@ -95,6 +95,12 @@ def rebalance_schedule(
     if len(index) == 0:
         return []
 
+    if freq == "D":
+        # 每日：每個交易日都係再平衡日（跟返同一套買賣規則）。
+        # 唔係每日一定有交易 —— 如果權重偏離少過 1 股，嗰日就唔會落單。
+        position = {ts: i for i, ts in enumerate(index)}
+        return [ts for ts in index.tolist() if position.get(ts, -1) >= min_history]
+
     period_freq = "M" if freq == "M" else "Q"
     frame = pd.DataFrame({"date": index}, index=index)
     last_days = frame.groupby(index.to_period(period_freq))["date"].last().sort_values()
@@ -138,6 +144,12 @@ def _rebalance_to_target(
         if gap >= 0:
             continue
         sellable = min(shares[ticker], int(math.floor(-gap / price)))
+        # V2: 整股取整會令權重偏離目標。原本 excess < 1 股就完全唔賣，
+        # 以 HK$100,000 本金計，1 股騰訊約 HK$500 = 0.5% 組合，權重可以
+        # 超出上限 0.34 個百分點 (mock 實測)。如果賣 1 股會更接近目標
+        # (即 excess > 半股價)，就賣 1 股；否則留住更接近。
+        if sellable <= 0 and -gap > price / 2.0:
+            sellable = 1
         if sellable <= 0:
             continue
         amount = sellable * price
@@ -169,6 +181,9 @@ def _rebalance_to_target(
         unit_cost = price * (1.0 + fee_rate)
         affordable = int(math.floor(cash / unit_cost)) if unit_cost > 0 else 0
         buyable = min(int(math.floor(gap / price)), affordable)
+        # V2: 同理，shortfall > 半股價時買 1 股會更接近目標。
+        if buyable <= 0 and gap > price / 2.0 and affordable >= 1:
+            buyable = 1
         if buyable <= 0:
             continue
         amount = buyable * price
@@ -353,6 +368,232 @@ def run_rebalance_backtest(
     )
 
 
+def run_fixed_weight_backtest(
+    prices: pd.DataFrame,
+    target_weights: "pd.Series",
+    initial_capital: float = 100_000.0,
+    fee_rate: float = 0.001,
+) -> BacktestResult:
+    """固定權重買入並持有 (buy-and-hold)：第一個交易日按目標權重建倉，之後唔再交易。
+
+    用途：2025 年樣本外回測。目標權重必須由訓練期 (2020-2024) 計出，
+    傳入呢個函數嘅 `prices` 係 2025 年價格，所以成個回測入面，
+    2025 年價格只用嚟評估，唔會用嚟重新計權重 —— 唔會有 look-ahead。
+
+    回傳同 run_rebalance_backtest 一樣嘅 BacktestResult，app.py 可以用同一套
+    圖表 / 交易記錄顯示。交易記錄只會有建倉嗰日嘅 BUY (每隻持倉一筆)。
+    """
+    if prices is None or prices.empty:
+        raise ValueError("價格數據為空，無法執行回測")
+    tickers = list(prices.columns)
+    index = pd.DatetimeIndex(prices.index)
+    prices_array = prices.to_numpy(dtype=float)
+    weights = target_weights.reindex(tickers).fillna(0.0)
+
+    config = BacktestConfig(initial_capital=float(initial_capital), fee_rate=float(fee_rate))
+    cash = float(initial_capital)
+    shares: Dict[str, int] = {ticker: 0 for ticker in tickers}
+    trade_rows: List[Dict[str, object]] = []
+    daily_rows: List[Dict[str, object]] = []
+    holding_rows: List[Dict[str, object]] = []
+    rebalance_rows: List[Dict[str, object]] = []
+
+    for position, date in enumerate(index):
+        price_row = prices_array[position]
+        if position == 0:
+            # 建倉日：用 _rebalance_to_target 買入整股 (同滾動回測同一套下單邏輯)
+            trades, cash, shares = _rebalance_to_target(
+                date, price_row, tickers, weights, cash, cash, shares, config.fee_rate
+            )
+            trade_rows.extend(trades)
+            rebalance_rows.append(
+                {
+                    "date": date,
+                    "objective": "fixed_weight",
+                    "max_weight": float(weights.max()) if len(weights) else 0.0,
+                    "portfolio_value_before": float(initial_capital),
+                    "traded_amount": float(sum(tr["amount"] for tr in trades)),
+                    "fee": float(sum(tr["fee"] for tr in trades)),
+                    "turnover": float(sum(tr["amount"] for tr in trades)) / (2.0 * float(initial_capital)),
+                    "trade_count": len(trades),
+                    "cash_after": cash,
+                    "holdings_count": int(sum(1 for tk in tickers if shares[tk] > 0)),
+                    "solver_success": True,
+                }
+            )
+        market_values = {ticker: shares[ticker] * price_row[j] for j, ticker in enumerate(tickers)}
+        holdings_value = float(sum(market_values.values()))
+        total_value = cash + holdings_value
+        row: Dict[str, object] = {"cash": cash, "holdings_value": holdings_value, "total_value": total_value}
+        for ticker in tickers:
+            row[ticker] = market_values[ticker]
+            row[f"{ticker}_weight"] = market_values[ticker] / total_value if total_value > 0 else 0.0
+        daily_rows.append(row)
+        for j, ticker in enumerate(tickers):
+            if shares[ticker] > 0:
+                holding_rows.append(
+                    {
+                        "date": date, "ticker": ticker, "name": du.ASSET_UNIVERSE.get(ticker, ""),
+                        "shares": shares[ticker], "price": float(price_row[j]),
+                        "market_value": market_values[ticker],
+                        "weight": market_values[ticker] / total_value if total_value > 0 else 0.0,
+                        "cash": cash,
+                    }
+                )
+
+    daily_portfolio = pd.DataFrame(daily_rows, index=index)
+    daily_portfolio.index.name = "date"
+    trade_records = pd.DataFrame(
+        trade_rows, columns=["date", "ticker", "name", "side", "price", "shares", "amount", "fee", "reason"]
+    )
+    if not trade_records.empty:
+        trade_records["shares"] = trade_records["shares"].astype(int)
+    daily_holdings = pd.DataFrame(
+        holding_rows, columns=["date", "ticker", "name", "shares", "price", "market_value", "weight", "cash"]
+    )
+    if not daily_holdings.empty:
+        daily_holdings["shares"] = daily_holdings["shares"].astype(int)
+    rebalance_log = pd.DataFrame(rebalance_rows)
+    holdings = build_latest_holdings(daily_portfolio, daily_holdings, trade_records, prices)
+    metrics = compute_backtest_metrics(daily_portfolio, trade_records, rebalance_log, config)
+    return BacktestResult(
+        daily_portfolio=daily_portfolio, trade_records=trade_records, holdings=holdings,
+        rebalance_log=rebalance_log, daily_holdings=daily_holdings, metrics=metrics, config=config,
+    )
+
+
+def _fixed_weight_schedule(index: pd.DatetimeIndex, freq: str) -> List[pd.Timestamp]:
+    """固定權重再平衡嘅日程：日線同小時線都啱用。
+    - "D"：每個交易日最後一個 bar（日線 = 嗰日收市；小時線 = 嗰日 15:30 嗰個 bar）
+    - "M"：每個月最後一個交易日最後一個 bar
+    - "Q"：每季最後一個交易日最後一個 bar
+    第一個 bar 一定係建倉日。
+    """
+    frame = pd.DataFrame({"ts": index}, index=index)
+    if freq == "D":
+        key = frame.index.date
+    elif freq == "M":
+        key = frame.index.to_period("M")
+    else:
+        key = frame.index.to_period("Q")
+    last_bars = frame.groupby(key)["ts"].last().sort_values().tolist()
+    schedule = [index[0]] + [d for d in last_bars if d != index[0]]
+    return schedule
+
+
+def run_fixed_weight_rebalance_backtest(
+    prices: pd.DataFrame,
+    target_weights: "pd.Series",
+    initial_capital: float = 100_000.0,
+    fee_rate: float = 0.001,
+    rebalance_freq: str = "M",
+) -> BacktestResult:
+    """固定權重 + 定期再平衡：權重永遠唔變，只係定期將持倉拉返去目標權重。
+
+    用途：2025 年樣本外回測（每月再平衡版）。
+    - 目標權重由訓練期 (2020-2024) 計出，成個 2025 年都唔會變，
+      2025 年價格**唔會**用嚟重新計權重 —— 唔會有 look-ahead，
+      亦唔違反「2025 年數據唔用嚟訓練」。
+    - 2025 年價格只係用嚟 (a) 成交、(b) 計組合市值、(c) 決定每個月要買賣幾多股
+      先至可以拉返去目標權重。
+    - 第一個交易日建倉，之後每個週期最後一個交易日再平衡
+      （每月 = 每月最後一個交易日；每季 = 每季最後一個交易日）。
+    - 回傳同 run_rebalance_backtest 一樣嘅 BacktestResult。
+    """
+    if prices is None or prices.empty:
+        raise ValueError("價格數據為空，無法執行回測")
+    if rebalance_freq not in VALID_FREQS:
+        raise ValueError(f"rebalance_freq 必須是 {VALID_FREQS} 之一，收到 {rebalance_freq!r}")
+    tickers = list(prices.columns)
+    index = pd.DatetimeIndex(prices.index)
+    prices_array = prices.to_numpy(dtype=float)
+    weights = target_weights.reindex(tickers).fillna(0.0)
+
+    config = BacktestConfig(initial_capital=float(initial_capital), fee_rate=float(fee_rate),
+                            rebalance_freq=rebalance_freq)
+    cash = float(initial_capital)
+    shares: Dict[str, int] = {ticker: 0 for ticker in tickers}
+    trade_rows: List[Dict[str, object]] = []
+    daily_rows: List[Dict[str, object]] = []
+    holding_rows: List[Dict[str, object]] = []
+    rebalance_rows: List[Dict[str, object]] = []
+
+    # 建倉日 + 每個週期最後一個 bar（小時線：每日最後一個 bar = 15:30 收市價）
+    schedule = _fixed_weight_schedule(index, rebalance_freq)
+    schedule_set = set(schedule)
+
+    for position, date in enumerate(index):
+        price_row = prices_array[position]
+        if date in schedule_set:
+            holdings_value_before = sum(shares[tk] * price_row[j] for j, tk in enumerate(tickers))
+            portfolio_value = cash + holdings_value_before
+            shares_before = dict(shares)
+            # 兩階段下單：先試算手續費，再以「總值 − 預估手續費」為基數真正下單
+            trial_trades, _tc, _ts = _rebalance_to_target(
+                date, price_row, tickers, weights, portfolio_value, cash, shares_before, config.fee_rate
+            )
+            estimated_fees = float(sum(tr["fee"] for tr in trial_trades))
+            trades, cash, shares = _rebalance_to_target(
+                date, price_row, tickers, weights, max(portfolio_value - estimated_fees, 0.0),
+                cash, shares_before, config.fee_rate,
+            )
+            trade_rows.extend(trades)
+            rebalance_rows.append(
+                {
+                    "date": date, "objective": "fixed_weight", "max_weight": float(weights.max()) if len(weights) else 0.0,
+                    "portfolio_value_before": portfolio_value,
+                    "traded_amount": float(sum(tr["amount"] for tr in trades)),
+                    "fee": float(sum(tr["fee"] for tr in trades)),
+                    "turnover": float(sum(tr["amount"] for tr in trades)) / (2.0 * portfolio_value) if portfolio_value > 0 else np.nan,
+                    "trade_count": len(trades), "cash_after": cash,
+                    "holdings_count": int(sum(1 for tk in tickers if shares[tk] > 0)),
+                    "solver_success": True,
+                }
+            )
+        market_values = {ticker: shares[ticker] * price_row[j] for j, ticker in enumerate(tickers)}
+        holdings_value = float(sum(market_values.values()))
+        total_value = cash + holdings_value
+        row: Dict[str, object] = {"cash": cash, "holdings_value": holdings_value, "total_value": total_value}
+        for ticker in tickers:
+            row[ticker] = market_values[ticker]
+            row[f"{ticker}_weight"] = market_values[ticker] / total_value if total_value > 0 else 0.0
+        daily_rows.append(row)
+        for j, ticker in enumerate(tickers):
+            if shares[ticker] > 0:
+                holding_rows.append(
+                    {"date": date, "ticker": ticker, "name": du.ASSET_UNIVERSE.get(ticker, ""),
+                     "shares": shares[ticker], "price": float(price_row[j]),
+                     "market_value": market_values[ticker],
+                     "weight": market_values[ticker] / total_value if total_value > 0 else 0.0, "cash": cash}
+                )
+
+    daily_portfolio = pd.DataFrame(daily_rows, index=index)
+    daily_portfolio.index.name = "date"
+    trade_records = pd.DataFrame(
+        trade_rows, columns=["date", "ticker", "name", "side", "price", "shares", "amount", "fee", "reason"]
+    )
+    if not trade_records.empty:
+        trade_records["shares"] = trade_records["shares"].astype(int)
+    daily_holdings = pd.DataFrame(
+        holding_rows, columns=["date", "ticker", "name", "shares", "price", "market_value", "weight", "cash"]
+    )
+    if not daily_holdings.empty:
+        daily_holdings["shares"] = daily_holdings["shares"].astype(int)
+    rebalance_log = pd.DataFrame(rebalance_rows)
+    holdings = build_latest_holdings(daily_portfolio, daily_holdings, trade_records, prices)
+    # 小時線：Sharpe / 波動 / 年化收益要用「每日收市市值」計，唔可以用每小時計
+    # （每小時回報細好多，std × sqrt(250) 會錯）。所以指標用每日最後一個 bar
+    # 重抽樣出嚟嘅每日組合嚟計；圖表同交易記錄繼續用返小時線。
+    _is_intraday = len(index) > 0 and bool((index.hour != 0).any() or (index.minute != 0).any())
+    _metrics_frame = daily_portfolio.groupby(daily_portfolio.index.date).last() if _is_intraday else daily_portfolio
+    _metrics_frame.index = pd.to_datetime(_metrics_frame.index)
+    metrics = compute_backtest_metrics(_metrics_frame, trade_records, rebalance_log, config)
+    return BacktestResult(
+        daily_portfolio=daily_portfolio, trade_records=trade_records, holdings=holdings,
+        rebalance_log=rebalance_log, daily_holdings=daily_holdings, metrics=metrics, config=config,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 最新持倉與統計指標
 # ---------------------------------------------------------------------------
@@ -389,6 +630,12 @@ def compute_backtest_metrics(
     n_days = len(total_value)
     years = max(n_days / du.TRADING_DAYS, 1e-9)
 
+    # IMPROVED: 風險調整後指標。原版回測摘要只有收益 / 回撤 / 換手，
+    # 冇 Sharpe / 波動，評分時無法判斷回報係咪用過高風險換返嚟。
+    daily_ret = total_value.pct_change().dropna()
+    _vol = float(daily_ret.std(ddof=1) * np.sqrt(du.TRADING_DAYS)) if len(daily_ret) > 1 else float("nan")
+    _sharpe = float((daily_ret.mean() * du.TRADING_DAYS - config.risk_free) / _vol) if _vol and _vol > 0 else float("nan")
+
     traded_total = float(trade_records["amount"].sum()) if not trade_records.empty else 0.0
     fee_total = float(trade_records["fee"].sum()) if not trade_records.empty else 0.0
     buy_total = float(trade_records.loc[trade_records["side"] == "BUY", "amount"].sum()) if not trade_records.empty else 0.0
@@ -402,6 +649,8 @@ def compute_backtest_metrics(
         "final_holdings_value": float(daily_portfolio["holdings_value"].iloc[-1]),
         "total_return": final_value / initial - 1.0 if initial > 0 else float("nan"),
         "annualized_return": (final_value / initial) ** (1.0 / years) - 1.0 if initial > 0 else float("nan"),
+        "annualized_volatility": _vol,
+        "sharpe": _sharpe,
         "max_drawdown": po.max_drawdown(total_value),
         "trade_count": int(len(trade_records)),
         "buy_count": int((trade_records["side"] == "BUY").sum()) if not trade_records.empty else 0,
