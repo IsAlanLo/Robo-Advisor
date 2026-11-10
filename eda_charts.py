@@ -152,10 +152,20 @@ _MA_PERIODS = {"MA5": 5, "MA10": 10, "MA20": 20, "MA30": 30, "MA60": 60, "MA120"
 
 
 def _period_candle_index(resampled_index, trade_date):
-    """搵出 trade_date 屬於邊支週期蠟燭（日K = 當日，月K = 當月最後一支，年K = 當年最後一支）。"""
+    """搵出 trade_date 屬於邊支週期蠟燭（日K = 當日，月K = 當月最後一支，年K = 當年最後一支）。
+
+    Bug 修正 (2026-11-11)：trade 嘅時間戳帶住鐘數（例如 2025-04-07 15:30），
+    而蠟燭 index 係午夜 00:00。直接用帶鐘數嘅時間去 searchsorted，會排喺當日
+    00:00 之後，結果成支 marker 移後一日（4 月 7 號買入畫咗喺 4 月 8 號支蠟燭）。
+    所以先將 trade 時間 normalize 返做當日 00:00，再搵第一支 >= 嗰日嘅蠟燭：
+    日K 係返當日，月K／季K／年K 係嗰段期嘅最後一支，周K 係嗰個星期嘅星期五。
+    """
     import pandas as pd
 
     ts = pd.to_datetime(trade_date)
+    if getattr(ts, "tz", None) is not None:
+        ts = ts.tz_localize(None)
+    ts = ts.normalize()
     pos = resampled_index.searchsorted(ts, side="left")
     if pos >= len(resampled_index):
         return None
@@ -225,7 +235,7 @@ def kline_figure(
         ),
         row=1, col=1,
     )
-    # --- 均線 ---
+    # --- 均線（圖例顯示最新數值，似富途頂部嘅 "MA5 16.72"）---
     for ma in mas:
         period = _MA_PERIODS.get(ma)
         if period is None:
@@ -233,9 +243,10 @@ def kline_figure(
         series = close_full.rolling(period).mean().reindex(df.index)
         if series.dropna().empty:
             continue
+        last_ma = float(series.dropna().iloc[-1])
         fig.add_trace(
             go.Scatter(
-                x=df.index, y=series, name=ma, mode="lines",
+                x=df.index, y=series, name=f"{ma} {last_ma:.2f}", mode="lines",
                 line=dict(color=_MA_COLORS[ma], width=1.2),
                 hovertemplate=f"日期：%{{x|%Y-%m-%d}}<br>{ma}：%{{y:.2f}}<extra></extra>",
             ),
@@ -336,12 +347,31 @@ def kline_figure(
                        hovertemplate="日期：%{x|%Y-%m-%d}<br>DEA：%{y:.2f}<extra></extra>"),
             row=macd_row, col=1,
         )
+    # --- 富途式外觀：深色底、價格軸喺右邊、最新價虛線、十字光標 ---
+    last_close = float(df["Close"].iloc[-1])
+    prev_close = float(df["Close"].iloc[-2]) if len(df) > 1 else last_close
+    change = (last_close - prev_close) / prev_close if prev_close else 0.0
+    change_color = "#ef5350" if change >= 0 else "#26a69a"
+    title = f"{title}  {last_close:.2f}  {change:+.2%}"
     fig.update_layout(
-        title=title, xaxis_rangeslider_visible=False,
-        hovermode="x unified", height=620 if show_macd else 560,
-        margin=dict(l=50, r=20, t=50, b=40),
-        legend=dict(orientation="h", y=1.02, x=0),
+        title=dict(text=title, font=dict(color="#e0e0e0", size=15)),
+        template="plotly_dark",
+        paper_bgcolor="#171717", plot_bgcolor="#171717",
+        font=dict(color="#c8c8c8"),
+        xaxis_rangeslider_visible=False,
+        hovermode="x unified",
+        hoverlabel=dict(bgcolor="#262626", bordercolor="#444444", font=dict(color="#ffffff")),
+        height=620 if show_macd else 560,
+        margin=dict(l=20, r=60, t=50, b=40),
+        legend=dict(orientation="h", y=1.02, x=0, font=dict(color="#c8c8c8")),
     )
+    # 最新價虛線（似富途右邊嗰條現價線）
+    fig.add_hline(y=last_close, line_dash="dash", line_color=change_color, line_width=1,
+                  row=1, col=1)
+    fig.add_annotation(x=df.index[-1], y=last_close, text=f"{last_close:.2f}",
+                       xref="x", yref="y", showarrow=False, xanchor="left",
+                       bgcolor=change_color, font=dict(color="white", size=11),
+                       row=1, col=1)
     # X 軸只顯示交易日：跳過星期六／日，同埋 2025 年港股假期（HKEX 休市日）。
     # 唔加呢個的話，Plotly 會喺星期六／日留空位，支蠟燭之間有窿，B／S 標記都會好似移咗位。
     # 2025 年假期：元旦 1/1、農曆新年 1/29-31、清明 4/4、耶穌受難節 4/18、復活節星期一 4/21、
@@ -359,9 +389,18 @@ def kline_figure(
             ]),
         ],
     )
-    fig.update_yaxes(title_text="價格 (HKD)", row=1, col=1)
+    # 價格／成交量／MACD 軸放右邊（富途做法），十字光標（spike）跟住滑鼠
+    fig.update_xaxes(showspikes=True, spikemode="across", spikesnap="cursor",
+                     spikethickness=1, spikecolor="#888888",
+                     gridcolor="rgba(255,255,255,0.07)", zeroline=False)
+    fig.update_yaxes(title_text="價格 (HKD)", row=1, col=1, side="right",
+                     showspikes=True, spikemode="across", spikesnap="cursor",
+                     spikethickness=1, spikecolor="#888888",
+                     gridcolor="rgba(255,255,255,0.07)", zeroline=False)
     if has_vol:
-        fig.update_yaxes(title_text="成交量", row=vol_row, col=1)
+        fig.update_yaxes(title_text="成交量", row=vol_row, col=1, side="right",
+                         gridcolor="rgba(255,255,255,0.07)", zeroline=False)
     if show_macd:
-        fig.update_yaxes(title_text="MACD", row=macd_row, col=1)
+        fig.update_yaxes(title_text="MACD", row=macd_row, col=1, side="right",
+                         gridcolor="rgba(255,255,255,0.07)", zeroline=False)
     return fig

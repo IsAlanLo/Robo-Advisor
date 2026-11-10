@@ -74,11 +74,11 @@ def _check(name: str, ok: bool, detail: str = "") -> bool:
 def fixed_weight_2025(weights: pd.Series, test_prices: pd.DataFrame, initial: float) -> dict:
     """固定權重 (train 計出) 套落 2025 年價格，計累計表現。只用 test 價格做評估。"""
     test_returns = du.daily_returns(test_prices)
-    nav = po.cumulative_curve(test_returns, weights.reindex(test_returns.columns), base=initial)
+    daily_ret = test_returns.to_numpy(dtype=float) @ weights.reindex(test_returns.columns).to_numpy(dtype=float)
+    nav = pd.Series(initial * np.cumprod(1.0 + daily_ret), index=test_returns.index)
     total_ret = float(nav.iloc[-1] / initial - 1.0)
     years = max(len(test_returns) / du.TRADING_DAYS, 1e-9)
     ann_ret = float((nav.iloc[-1] / initial) ** (1.0 / years) - 1.0)
-    daily_ret = test_returns.to_numpy(dtype=float) @ weights.reindex(test_returns.columns).to_numpy(dtype=float)
     vol = float(np.std(daily_ret, ddof=1) * np.sqrt(du.TRADING_DAYS)) if len(daily_ret) > 1 else float("nan")
     sharpe = float((np.mean(daily_ret) * du.TRADING_DAYS - du.RISK_FREE_RATE) / vol) if vol and vol > 0 else float("nan")
     return {
@@ -133,7 +133,7 @@ def main() -> int:
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--out", default="reports_2025")
     parser.add_argument("--data-dir", default="data")
-    parser.add_argument("--initial-capital", type=float, default=100_000.0)
+    parser.add_argument("--initial-capital", type=float, default=1_000_000.0)  # 2026-11-11 使用者鎖定
     parser.add_argument("--fee-rate", type=float, default=0.0)  # V2: 使用者要求，唔計手續費
     args = parser.parse_args()
 
@@ -253,7 +253,7 @@ def main() -> int:
     rolling_rows = []
     for profile in rp.RISK_PROFILES.values():
         config = bt.BacktestConfig(initial_capital=args.initial_capital,
-                                   rebalance_freq="M", fee_rate=args.fee_rate)
+                                   rebalance_freq="D", fee_rate=args.fee_rate)
         result = bt.run_rebalance_backtest(combined, profile, config)
         daily = result.daily_portfolio
         start_value = float(daily.loc[daily.index <= train_prices.index.max(), "total_value"].iloc[-1])

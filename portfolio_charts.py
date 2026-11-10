@@ -263,6 +263,57 @@ def portfolio_value_chart(
     return fig
 
 
+def portfolio_vs_hsi_chart(
+    daily_portfolio: pd.DataFrame,
+    hsi_prices: pd.Series,
+    title: str = "Daily portfolio cumulative return vs Hang Seng Index (2025)",
+    figsize: tuple[float, float] = (11.5, 4.8),
+) -> plt.Figure:
+    """組合 vs 恆指：兩條線都係累計回報 %，由 2025 年第一個交易日 0% 起計。
+
+    圖內文字用英文（同 repo 其他 matplotlib 圖一樣），因為 matplotlib
+    預設字體 DejaVu Sans 冇中文字，中文標題喺 Windows 都會變成方格；
+    中文結論放喺 Streamlit caption（瀏覽器識得顯示中文）。
+
+    Y 軸下限唔係死板噉鎖死 0%：2025 年 4 月組合同恆指都跌穿過 0%
+    （組合約 -9%、恆指約 -4%），鎖死 0% 會將嗰段跌幅裁走，所以下限
+    係 min(0%, 兩條線最低點) 再留少少位，成段走勢先睇得晒。
+    """
+    total_value = daily_portfolio["total_value"].to_numpy(dtype=float)
+    dates = pd.to_datetime(daily_portfolio.index)
+    port_ret = total_value / total_value[0] - 1.0
+
+    hsi = pd.Series(hsi_prices, dtype=float).sort_index()
+    hsi_aligned = hsi.reindex(dates, method="ffill")
+    hsi_aligned = hsi_aligned.fillna(hsi.iloc[0])
+    hsi_ret = (hsi_aligned.to_numpy(dtype=float) / float(hsi_aligned.iloc[0]) - 1.0)
+
+    port_final, hsi_final = float(port_ret[-1]), float(hsi_ret[-1])
+    diff = port_final - hsi_final
+    if diff >= 0:
+        verdict = f"Portfolio beats HSI by {diff * 100:.1f}pp"
+    else:
+        verdict = f"HSI beats Portfolio by {abs(diff) * 100:.1f}pp"
+
+    fig, ax = plt.subplots(figsize=figsize, dpi=120)
+    ax.plot(dates, port_ret, color="#1f77b4", linewidth=1.6, label=f"Portfolio (Bot suggestion) {port_final:+.1%}")
+    ax.plot(dates, hsi_ret, color="#ff7f0e", linewidth=1.6, linestyle="--",
+            label=f"Hang Seng Index (HSI) {hsi_final:+.1%}")
+    ax.axhline(0.0, color="black", linewidth=0.8)
+
+    ax.set_title(f"{title} — Portfolio {port_final:+.1%} vs HSI {hsi_final:+.1%}, {verdict}", fontsize=11)
+    ax.set_ylabel("Cumulative return")
+    ax.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+    lo = min(0.0, float(port_ret.min()), float(hsi_ret.min())) - 0.02
+    hi = max(float(port_ret.max()), float(hsi_ret.max())) + 0.02
+    ax.set_ylim(lo, hi)
+    ax.grid(alpha=0.28, linewidth=0.6)
+    ax.legend(fontsize=9, frameon=False, loc="upper left")
+    fig.autofmt_xdate()
+    fig.tight_layout()
+    return fig
+
+
 def allocation_area_chart(
     daily_portfolio: pd.DataFrame,
     title: str = "Asset allocation over time (weights drift between rebalances)",

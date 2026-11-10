@@ -58,7 +58,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="階段 2 Markowitz 優化自檢")
     parser.add_argument("--start", default=du.DEFAULT_START)
-    parser.add_argument("--end", default=None)
+    parser.add_argument("--end", default=du.DEFAULT_END)
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--out", default="reports")
     args = parser.parse_args()
@@ -67,7 +67,7 @@ def main() -> int:
     print(f"載入數據：start={args.start} end={args.end or 'today'} force_mock={args.mock}")
     print("=" * 78)
 
-    data = du.fetch_market_data(start=args.start, end=args.end, force_mock=args.mock)
+    data = du.load_locked_prices(force_mock=args.mock)
     prices = data.prices
     if prices.empty or prices.shape[1] < 2:
         print("數據不足，驗收失敗。")

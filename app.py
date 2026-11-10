@@ -154,23 +154,8 @@ def render_sidebar() -> SidebarConfig:
 
         st.divider()
         st.subheader("📋 投資記錄設定")
-        freq_label = st.radio(
-            "再平衡頻率",
-            options=list(bt.FREQ_LABELS.values()),
-            index=1,  # 預設「每月」；「每日」會每日按同一套買賣規則再平衡，交易同手續費都會多好多
-            horizontal=True,
-            help="回測會週期性地把持倉調回 Markowitz 目標權重，並記錄每次交易。"
-            "「每日」= 每個交易日都檢查一次，按同一套買賣規則落單；"
-            "「每月／每季」= 該週期最後一個交易日先至檢查一次。",
-        )
-        initial_capital = st.number_input(
-            "初始資金（HKD）",
-            min_value=10_000,
-            max_value=100_000_000,
-            value=100_000,
-            step=10_000,
-            help="V2 預設 100,000 HKD（使用者要求）。",
-        )
+        # 2026-11-11 使用者鎖定：初始資金 HK$1,000,000、每日再平衡，側邊欄唔可以再改。
+        st.info("🔒 已鎖定：初始資金 **HK$1,000,000**｜**每日**再平衡（每個交易日收市檢查一次）。")
 
         st.divider()
         if st.session_state.get("assessment_done"):
@@ -180,15 +165,14 @@ def render_sidebar() -> SidebarConfig:
 
         st.caption("📌 示範流程：先提交問卷 → 看推薦組合 → 切到「投資記錄」看模擬持倉與交易明細。")
 
-    freq_code = next(code for code, label in bt.FREQ_LABELS.items() if label == freq_label)
     return SidebarConfig(
         start=du.DEFAULT_START,
         end=du.DEFAULT_END,
         force_mock=force_mock,
         use_ml=use_ml,
-        rebalance_freq=freq_code,
+        rebalance_freq="D",  # 2026-11-11 使用者鎖定：每日再平衡
         fee_rate=0.0,  # V2: 使用者要求，唔計手續費
-        initial_capital=float(initial_capital),
+        initial_capital=1_000_000.0,  # 2026-11-11 使用者鎖定：HK$1,000,000
     )
 
 
@@ -601,20 +585,19 @@ def render_2025_backtest(
     所以喺嗰度將交易記錄篩選日期改做 2025 年，一定係「沒有符合篩選條件
     的交易記錄」—— 唔係篩選壞咗，係嗰個回測入面根本冇 2025 年嘅交易。
     呢個 tab 先至係真正跑 2025 年：權重由訓練期計出，成個 2025 年都唔變，
-    每個月最後一個交易日將持倉拉返去嗰個權重；2025 年價格只用嚟成交、
+    每個交易日收市將持倉拉返去嗰個權重；2025 年價格只用嚟成交、
     計市值同決定買賣股數，唔會用嚟重新計權重。
     """
     st.subheader("📅 2025 年樣本外回測")
-    freq_label = bt.FREQ_LABELS.get(config.rebalance_freq, config.rebalance_freq)
     st.caption(
-        "回測區間已鎖定 **2025-01-01 → 2025-12-31**，"
-        f"**{freq_label}再平衡**（側邊欄可以改每日／每月／每季），**用小時數據** "
+        "回測區間已鎖定 **2025-01-01 → 2025-12-31**，**每日再平衡**（已鎖定），**用小時數據** "
         "（每交易日約 7 個小時 bar）。"
         "權重由訓練期日線 (2020-01-01 → 2024-12-31) 計出，成個 2025 年都唔變；"
-        "2025 年第一個小時 bar (2025-01-02 09:30) 用 HK$100,000 新資金按嗰個權重買入整手（唔可以買碎股），"
-        "之後每個週期最後一個小時 bar (收市 15:30) 拉返去同一權重；"
+        "2025 年第一個小時 bar (2025-01-02 09:30) 用 HK$1,000,000 新資金按嗰個權重買入整手（唔可以買碎股），"
+        "之後每個交易日收市 (15:30) 拉返去同一權重；"
         "2025 年數據絕對唔用嚟訓練，亦唔會用嚟重新計權重。"
         "小時線已用日線調整價校正股息，否則回報會低估約 6 個百分點。"
+        "假設全部資金買股票（唔主動揸現金）。"
     )
     if not st.session_state.get("assessment_done"):
         st.info("📋 請先在「🎯 風險問卷與推薦組合」提交風險問卷，系統會用你的風險等級跑 2025 年回測。")
@@ -661,10 +644,29 @@ def render_2025_backtest(
         "數字係整手再平衡版本：買賣以手為單位 (例如 1 手匯豐約 HK$47,000，佔組合約 47%)，所以實際權重同目標權重嘅偏差可以係幾個百分點，同 `backtest_2025.py` 嘅分數權重版會有明顯差異。"
     )
 
-    st.markdown("#### 每日組合市值（2025 年）")
-    fig = pcharts.portfolio_value_chart(result.daily_portfolio)
-    st.pyplot(fig)
-    plt.close(fig)
+    st.markdown("#### 每日組合累計回報 vs 恆生指數（2025 年）")
+    try:
+        hsi = du.load_hsi_prices()
+        fig = pcharts.portfolio_vs_hsi_chart(result.daily_portfolio, hsi)
+        st.pyplot(fig)
+        plt.close(fig)
+        port_ret = metrics["total_return"]
+        hsi_ret = float(hsi.iloc[-1] / hsi.iloc[0] - 1.0)
+        diff_pp = (port_ret - hsi_ret) * 100
+        if diff_pp >= 0:
+            verdict = f"2025 年全年：組合 {port_ret:+.2%}，恆指 {hsi_ret:+.2%}，**組合跑贏恆指 {diff_pp:.1f} 個百分點**。"
+        else:
+            verdict = f"2025 年全年：組合 {port_ret:+.2%}，恆指 {hsi_ret:+.2%}，**恆指跑贏組合 {abs(diff_pp):.1f} 個百分點**。"
+        st.caption(
+            verdict + "兩條線都由 2025 年 1 月 2 日 0% 起計。Y 軸唔係死板噉由 0% 開始，"
+            "因為 2025 年 4 月組合同恆指都跌穿過 0%，鎖死 0% 會將嗰段跌幅裁走。恆指數據嚟自 yfinance ^HSI"
+            "（2025-01-02 收 19,623.32 → 2025-12-31 收 25,630.54），已存喺 data/hsi_2025.json。"
+        )
+    except Exception as exc:  # noqa: BLE001 - 恆指攞唔到就退返舊嘅 HKD 圖
+        st.warning(f"恆指數據載入失敗（{type(exc).__name__}: {exc}），暫時只顯示組合市值。")
+        fig = pcharts.portfolio_value_chart(result.daily_portfolio)
+        st.pyplot(fig)
+        plt.close(fig)
 
     # --- 2025 年交易記錄：篩選日期預設就係 2025 年，呢度一定有交易睇 ---
     st.markdown("#### 交易記錄（2025 年）")
@@ -737,7 +739,7 @@ def render_2025_backtest(
         )
     with kc2:
         k25_freq = st.radio(
-            "週期", options=["日K", "月K", "年K"], index=0, horizontal=True, key="kline2025_freq",
+            "週期", options=["日K", "周K", "月K", "季K", "年K"], index=0, horizontal=True, key="kline2025_freq",
         )
     k25_mas = st.multiselect(
         "均線（勾邊條睇邊條）",
@@ -752,7 +754,7 @@ def render_2025_backtest(
         k25_macd = st.checkbox("MACD (12, 26, 9)", value=False, key="kline2025_macd")
     try:
         ohlc25 = _load_ohlc(k25_ticker, config.force_mock)
-        ohlc25_res = du.resample_ohlc(ohlc25, {"日K": "D", "月K": "ME", "年K": "YE"}[k25_freq])
+        ohlc25_res = du.resample_ohlc(ohlc25, {"日K": "D", "周K": "W", "月K": "ME", "季K": "QE", "年K": "YE"}[k25_freq])
         st.plotly_chart(
             eda.kline_figure(
                 ohlc25_res, k25_ticker, freq_label=k25_freq,
@@ -1119,7 +1121,7 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
     plt.close(fig)
 
     # --- K 線圖（富途式互動圖）：日K / 月K / 年K，滑鼠移到邊支蠟燭就顯示嗰個週期嘅開／高／低／收／成交量 ---
-    st.subheader("4️⃣ K 線圖（日K / 月K / 年K）")
+    st.subheader("4️⃣ K 線圖（日K / 周K / 月K / 季K / 年K）")
     st.caption(
         "似富途牛牛嘅互動 K 線：升 = 紅色，跌 = 綠色。滑鼠移到邊支蠟燭，"
         "就會自動顯示嗰日／嗰月／嗰年嘅開、高、低、收同成交量；X 軸只顯示交易日（跳過星期六／日同假期）。"
@@ -1138,7 +1140,7 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
     with k_col2:
         k_freq = st.radio(
             "週期",
-            options=["日K", "月K", "年K"],
+            options=["日K", "周K", "月K", "季K", "年K"],
             index=0, horizontal=True, key="kline_freq",
         )
     k_mas = st.multiselect(
@@ -1154,7 +1156,7 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
         k_macd = st.checkbox("MACD (12, 26, 9)", value=False, key="kline_macd")
     try:
         ohlc = _load_ohlc(k_ticker, data.is_simulated)
-        ohlc_res = du.resample_ohlc(ohlc, {"日K": "D", "月K": "ME", "年K": "YE"}[k_freq])
+        ohlc_res = du.resample_ohlc(ohlc, {"日K": "D", "周K": "W", "月K": "ME", "季K": "QE", "年K": "YE"}[k_freq])
         st.plotly_chart(
             eda.kline_figure(
                 ohlc_res, k_ticker, freq_label=k_freq,

@@ -110,11 +110,12 @@ def fetch_ohlc(
 
 
 def resample_ohlc(ohlc: pd.DataFrame, freq: str) -> pd.DataFrame:
-    """將日線 OHLC 轉做週期 K 線：D=日K、ME=月K、YE=年K。
+    """將日線 OHLC 轉做週期 K 線：D=日K、W=周K（星期五收週）、ME=月K、QE=季K、YE=年K。
     開 = 期內第一個開市價，高 = 最高，低 = 最低，收 = 最後一個收市價，成交量 = 總和。"""
     if freq in ("D", "d"):
         return ohlc
-    rule = {"ME": "ME", "M": "ME", "YE": "YE", "Y": "YE"}.get(freq, freq)
+    rule = {"ME": "ME", "M": "ME", "YE": "YE", "Y": "YE",
+            "W": "W-FRI", "QE": "QE", "Q": "QE"}.get(freq, freq)
     agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
     if "Volume" in ohlc.columns:
         agg["Volume"] = "sum"
@@ -652,6 +653,63 @@ def _daily_to_hourly_mock(daily: pd.DataFrame) -> pd.DataFrame:
             idx.append(day.replace(hour=h, minute=m))
             rows.append(row.values)
     return pd.DataFrame(rows, index=pd.DatetimeIndex(idx), columns=daily.columns)
+
+
+# ---------------------------------------------------------------------------
+# 4d) 恆生指數 (^HSI)：2025 年回測嘅比較基準
+# ---------------------------------------------------------------------------
+# 來源同樣係 yfinance，`download_data.py` 會將佢存成 data/hsi_2025.json，
+# app 優先讀 JSON，冇檔先即時下載。2025 年全年回報（2025-01-02 收市
+# 19,623.32 → 2025-12-31 收市 25,630.54）係 +30.61%。
+HSI_TICKER = "^HSI"
+HSI_FILE = "hsi_2025.json"
+HSI_START = TEST_START
+# yfinance 的 end 係 exclusive，TEST_END (2025-12-31) 會漏咗除夕半日市，
+# 所以用 2026-01-01 先包埋 2025-12-31（恆指嗰日收 25,630.54）。
+HSI_END = "2026-01-01"
+
+
+def fetch_hsi_prices(start: str = HSI_START, end: str = HSI_END) -> pd.Series:
+    """由 yfinance 下載恆生指數日線調整收市價（Series，index 為日期）。"""
+    import yfinance as yf
+
+    frame = yf.download(HSI_TICKER, start=start, end=end, auto_adjust=True, progress=False)
+    close = frame["Close"]
+    if hasattr(close, "columns"):  # 新版 yfinance 會回傳單欄 DataFrame
+        close = close.iloc[:, 0]
+    series = pd.Series(close, dtype=float).dropna()
+    series.index = pd.to_datetime(series.index)
+    series.name = "HSI"
+    return series.sort_index()
+
+
+def download_hsi_json(path, force_mock: bool = False) -> pd.Series:
+    """下載恆指 2025 年日線並存成 JSON（用 prices_to_json 嘅同一格式）。"""
+    if force_mock:
+        series = _simulate_close([HSI_TICKER], start=HSI_START, end=HSI_END, seed=42)[HSI_TICKER]
+        series = series / float(series.iloc[0]) * 19623.32
+        series.name = "HSI"
+        source = "mock"
+    else:
+        series = fetch_hsi_prices()
+        source = "yfinance"
+    frame = series.to_frame(HSI_TICKER)
+    save_prices_json(frame, path, source=f"{source}-hsi")
+    return series
+
+
+def load_hsi_prices(data_dir: str = "data") -> pd.Series:
+    """讀恆指 2025 年日線：優先讀 data/hsi_2025.json，冇檔先即時下載。"""
+    from pathlib import Path as _Path
+
+    hsi_path = _Path(data_dir) / HSI_FILE
+    if hsi_path.exists():
+        frame = prices_from_json(hsi_path.read_text(encoding="utf-8"))
+        if not frame.empty:
+            series = frame.iloc[:, 0].astype(float)
+            series.name = "HSI"
+            return series.sort_index()
+    return fetch_hsi_prices()
 
 
 def load_test_hourly_prices(force_mock: bool = False, data_dir: str = "data") -> MarketData:

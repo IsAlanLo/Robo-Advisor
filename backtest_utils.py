@@ -40,12 +40,11 @@ TRADE_REASON = "REBALANCE"
 class BacktestConfig:
     """回測設定（frozen 以便作為 Streamlit 快取 key）。"""
 
-    initial_capital: float = 100_000.0  # V2: 使用者要求，原始資金改為 HK$100,000
-    rebalance_freq: str = "M"          # "M" = 每月，"Q" = 每季
+    initial_capital: float = 1_000_000.0  # 2026-11-11 使用者鎖定：HK$1,000,000，側邊欄唔可以再改
+    rebalance_freq: str = "D"          # 2026-11-11 使用者鎖定：每個交易日再平衡
     fee_rate: float = 0.0              # V2: 使用者要求，唔計手續費（預設 0）
     min_history: int = 60              # 首次再平衡前所需的最少歷史交易日
     risk_free: float = du.RISK_FREE_RATE
-
     def validate(self) -> None:
         if self.rebalance_freq not in VALID_FREQS:
             raise ValueError(f"rebalance_freq 必須是 {VALID_FREQS} 之一")
@@ -273,7 +272,6 @@ def run_rebalance_backtest(
             history_returns = du.daily_returns(history)
             mean_returns = du.annualized_mean_returns(history_returns)
             cov_matrix = du.annualized_covariance(history_returns)
-
             optimized = po.optimize_portfolio(
                 mean_returns,
                 cov_matrix,
@@ -496,13 +494,14 @@ def _fixed_weight_schedule(index: pd.DatetimeIndex, freq: str) -> List[pd.Timest
 def run_fixed_weight_rebalance_backtest(
     prices: pd.DataFrame,
     target_weights: "pd.Series",
-    initial_capital: float = 100_000.0,
+    initial_capital: float = 1_000_000.0,
     fee_rate: float = 0.001,
-    rebalance_freq: str = "M",
+    rebalance_freq: str = "D",
 ) -> BacktestResult:
     """固定權重 + 定期再平衡：權重永遠唔變，只係定期將持倉拉返去目標權重。
 
-    用途：2025 年樣本外回測（每月再平衡版）。
+    用途：2025 年樣本外回測（2026-11-11 使用者鎖定：HK$1,000,000 本金、每日再平衡）。
+    假設全部資金買股票（唔主動揸現金）；整手交易買唔到一手而剩低嘅零頭現金唔計息。
     - 目標權重由訓練期 (2020-2024) 計出，成個 2025 年都唔會變，
       2025 年價格**唔會**用嚟重新計權重 —— 唔會有 look-ahead，
       亦唔違反「2025 年數據唔用嚟訓練」。

@@ -90,17 +90,20 @@ def main() -> int:
     # ------------------------------------------------------------------
     print("\n--- 再平衡日期 ---")
     index = pd.DatetimeIndex(prices.index)
-    schedule = bt.rebalance_schedule(index, "M", config.min_history)
+    # 2026-11-11 使用者鎖定每日再平衡：log / 交易日期對返 config 嘅頻率，
+    # 每月先至係一種頻率嘅專有檢查（用明確 "M" 排程驗）。
+    schedule = bt.rebalance_schedule(index, config.rebalance_freq, config.min_history)
+    schedule_m = bt.rebalance_schedule(index, "M", config.min_history)
     positions = {ts: i for i, ts in enumerate(index)}
-    checks.append(_check("每月再平衡次數 > 每季", len(schedule) >= 2 * len(bt.rebalance_schedule(index, "Q", 60)),
-                         f"{len(schedule)} vs {len(bt.rebalance_schedule(index, 'Q', 60))}"))
+    checks.append(_check("每月再平衡次數 > 每季", len(schedule_m) >= 2 * len(bt.rebalance_schedule(index, "Q", 60)),
+                         f"{len(schedule_m)} vs {len(bt.rebalance_schedule(index, 'Q', 60))}"))
     checks.append(_check("所有再平衡日都在交易日索引內", all(d in positions for d in schedule)))
     checks.append(_check("首次再平衡前已累積 >= min_history 日",
                          all(positions[d] >= config.min_history for d in schedule)))
     month_end_ok = all(
-        d == index[index.to_period("M") == d.to_period("M")][-1] for d in schedule
+        d == index[index.to_period("M") == d.to_period("M")][-1] for d in schedule_m
     )
-    checks.append(_check("每個再平衡日都是該月最後一個交易日", month_end_ok))
+    checks.append(_check("每月排程每個再平衡日都是該月最後一個交易日", month_end_ok))
     checks.append(_check("回測的 log 與排程一致", len(log) == len(schedule), f"{len(log)} vs {len(schedule)}"))
 
     # ------------------------------------------------------------------

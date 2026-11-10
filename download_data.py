@@ -78,6 +78,14 @@ def main() -> int:
         print(f"[OK] Test  2025 (hourly): {hourly.source} | {hourly.prices.shape[0]} bars x "
               f"{hourly.prices.shape[1]} tickers | {hourly.start} -> {hourly.end} | saved to {hourly_path}")
 
+    # 恆生指數 (2025 年比較基準)：app 2025 tab 會優先讀呢個檔。
+    hsi_path = data_dir / du.HSI_FILE
+    if hsi_path.exists() and not args.force:
+        print(f"[SKIP] HSI 2025: {hsi_path} already exists (use --force to re-download)")
+    else:
+        hsi = du.download_hsi_json(hsi_path, force_mock=args.mock)
+        print(f"[OK] HSI 2025: {hsi.shape[0]} days | {hsi.index[0].date()} -> {hsi.index[-1].date()} | saved to {hsi_path}")
+
     print("\nDone. Other scripts now read these JSON files (they do not call yfinance):")
     print(f"  - app.py, check_data.py, check_portfolio.py, check_ml.py, check_backtest.py")
     print(f"      → data_utils.load_locked_prices() → {train_path}")
@@ -85,6 +93,7 @@ def main() -> int:
     print(f"      → train: {train_path}  (training only, daily)")
     print(f"      → test:  {test_path}  (evaluation only, never for training, daily)")
     print(f"  - app.py 2025 tab: {hourly_path} (hourly, 2025 backtest only)")
+    print(f"  - app.py 2025 tab: {hsi_path} (HSI benchmark, 2025 only)")
     return 0
 
 
