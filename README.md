@@ -359,9 +359,6 @@ python download_data.py     # 第一次先下載數據做 JSON（之後唔使再
 python -m streamlit run app.py
 ```
 
-> 原版 README 寫死咗 Alan 本機路徑 `C:\Users\alan8\...`，已改為通用指令，
-> 任何組員 clone 落嚟都跑得起。
-
 瀏覽器會打開 http://localhost:8501 。
 
 **成套 `.py` 檔要一齊換。** `app.py`、`data_utils.py`、`backtest_utils.py`、
