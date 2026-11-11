@@ -423,7 +423,7 @@ def render_result(
             "協方差矩陣仍用歷史日收益率估計。取消側邊欄勾選即可切回歷史平均收益版本。"
         )
 
-    col1, col2, col3 = st.columns(3)
+    col1, col2, col3 = st.columns([1, 2.5, 1])
     col1.metric("風險等級", profile.name.split("（")[0])
     col2.metric("目標函數", po.OBJECTIVE_LABELS.get(profile.objective, profile.objective))
     col3.metric("單資產上限", f"{profile.max_weight:.0%}")
