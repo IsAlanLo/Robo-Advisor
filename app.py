@@ -35,6 +35,7 @@ import regime as rg
 import risk_profile as rp
 import signals as sg
 import trade_rules as tr
+import ui_theme as ui
 
 DISCLAIMER = (
     "⚠️ **免責聲明**：本應用程式為課程原型（course prototype），僅用於技術示範與學術討論，"
@@ -54,6 +55,9 @@ st.set_page_config(
     page_icon="📊",
     layout="wide",
 )
+
+# 全域主題：金融科技藍 + 淺灰白卡片（CSS 集中在 ui_theme.py，見該檔註解）
+ui.inject_css()
 
 
 # ---------------------------------------------------------------------------
@@ -155,10 +159,14 @@ def render_sidebar() -> SidebarConfig:
 
         # V2: 日期已鎖定，唔可以再改。訓練期 2020-01-01 → 2024-12-31，
         # 2025 年只作測試（見 backtest_2025.py），唔可以用 2025 年數據訓練。
-        st.info(
-            "🔒 **日期已鎖定**\n\n"
-            f"起始日期：**{du.DEFAULT_START}**\n\n"
-            f"結束日期：**{du.DEFAULT_END}**"
+        # UI：用輕量資訊卡取代大面積高亮的 st.info。
+        ui.info_card(
+            "🔒 日期已鎖定",
+            [
+                ("起始日期", du.DEFAULT_START),
+                ("結束日期", du.DEFAULT_END),
+                ("2025 年數據", "只作樣本外測試"),
+            ],
         )
         force_mock = st.checkbox(
             "強制使用模擬數據（Mock）",
@@ -184,7 +192,16 @@ def render_sidebar() -> SidebarConfig:
         st.divider()
         st.subheader("📋 投資記錄設定")
         # 2026-11-11 使用者鎖定：初始資金 HK$1,000,000、每日再平衡，側邊欄唔可以再改。
-        st.info("🔒 已鎖定：初始資金 **HK$1,000,000**｜**每日**再平衡（每個交易日收市檢查一次）；2025 年回測可以喺嗰個 tab 改做**每小時**，買賣由 **BOLL + 葛蘭碧** 訊號觸發（半手規則已經刪除）。")
+        ui.info_card(
+            "🔒 模擬設定（已鎖定）",
+            [
+                ("初始資金", "HK$1,000,000"),
+                ("再平衡", "每日（收市檢查）"),
+                ("手續費", "0%（不計交易成本）"),
+                ("交易觸發", "BOLL + 葛蘭碧訊號"),
+                ("2025 回測頻率", "可改為每小時"),
+            ],
+        )
 
         st.divider()
         if st.session_state.get("assessment_done"):
@@ -228,6 +245,54 @@ def render_data_source_banner(data: du.MarketData) -> None:
 # ---------------------------------------------------------------------------
 # 1) 問卷
 # ---------------------------------------------------------------------------
+# 橫向 radio 用短標籤，避免 8 題長選項佔滿版面；完整選項文字仍保留在
+# risk_profile.QUESTIONS（分數與驗收腳本都依賴它），這裡只做顯示層映射。
+QUESTION_SHORT_LABELS: dict[str, str] = {
+    "資本保障：旨在保障本金，爭取穩定但較低的回報": "資本保障",
+    "收益：旨在收取定期收益（利息／股息），本金輕微波動可接受": "定期收益",
+    "平衡增長：旨在平衡收益與增長，中等波動可接受": "平衡增長",
+    "進取型增長：旨在透過投資以爭取最高總回報，投資可能包括槓桿及複雜／非傳統產品": "進取增長",
+    "少於 1 年": "<1 年",
+    "1 – 3 年": "1–3 年",
+    "3 – 5 年": "3–5 年",
+    "5 年以上": "5 年以上",
+    "1 年或以下": "≤1 年",
+    "3 年或以下": "≤3 年",
+    "5 年或以下": "≤5 年",
+    "10 年或以下": "≤10 年",
+    "10% 或以下": "≤10%",
+    "10% 至 20%": "10–20%",
+    "20% 至 30%": "20–30%",
+    "超過 30%": ">30%",
+    "少於 3 個月": "<3 月",
+    "3 至 <6 個月": "3–6 月",
+    "6 至 <12 個月": "6–12 月",
+    "12 個月或以上": "≥12 月",
+    "完全沒有投資經驗": "無經驗",
+    "少於 2 年，主要買過基金或定期存款": "<2 年",
+    "2 – 5 年，自己選股或買賣 ETF": "2–5 年",
+    "5 年以上，熟悉股票、ETF、債券等多種資產": "5 年以上經驗",
+    "最多只能接受 5% 的下跌": "≤5%",
+    "最多能接受 15% 的下跌": "≤15%",
+    "最多能接受 30% 的下跌": "≤30%",
+    "30% 以上的下跌也可以接受": ">30%",
+    "立即全部賣出，避免繼續虧損": "全部賣出",
+    "賣出一部分，降低風險": "部分賣出",
+    "繼續持有，觀察一段時間": "繼續持有",
+    "趁低加碼買入": "加碼買入",
+}
+
+
+def _question_short_options(question: rp.Question) -> list[str]:
+    """把完整選項文字轉成橫向 radio 用的短標籤。"""
+    return [QUESTION_SHORT_LABELS.get(label, label) for label, _ in question.options]
+
+
+def _question_score_map(question: rp.Question) -> dict[str, int]:
+    """短標籤 -> 分數（分數仍以 risk_profile.QUESTIONS 為唯一真實來源）。"""
+    return {QUESTION_SHORT_LABELS.get(label, label): score for label, score in question.options}
+
+
 def render_questionnaire() -> None:
     st.subheader("🧭 風險承受能力問卷")
     st.markdown(
@@ -238,18 +303,23 @@ def render_questionnaire() -> None:
     st.caption("未提交問卷前，不會顯示任何推薦組合結果。")
 
     with st.form("risk_questionnaire"):
-        selections: dict[str, int | None] = {}
-        for index, question in enumerate(rp.QUESTIONS, start=1):
-            labels = [label for label, _ in question.options]
-            score_map = dict(question.options)
-            choice = st.radio(
-                f"Q{index}. {question.text}",
-                options=labels,
-                index=None,
-                key=f"q_{question.key}",
-                help=question.help,
-            )
-            selections[question.key] = None if choice is None else score_map[choice]
+        # 兩題一行 + 橫向 radio + 問題卡片：把原本 8 條長垂直表單壓縮成 4 行。
+        for row_start in range(0, len(rp.QUESTIONS), 2):
+            columns = st.columns(2, gap="medium")
+            row = range(row_start, min(row_start + 2, len(rp.QUESTIONS)))
+            for column, question_index in zip(columns, row):
+                question = rp.QUESTIONS[question_index]
+                with column, st.container(border=True):
+                    ui.question_label(question_index + 1, question.text)
+                    st.radio(
+                        f"Q{question_index + 1}",
+                        options=_question_short_options(question),
+                        index=None,
+                        key=f"q_{question.key}",
+                        horizontal=True,
+                        label_visibility="collapsed",
+                        help=question.help,
+                    )
 
         submitted = st.form_submit_button("提交問卷並生成推薦組合", type="primary")
 
@@ -259,6 +329,13 @@ def render_questionnaire() -> None:
 
     if not submitted:
         return
+
+    selections: dict[str, int | None] = {}
+    for question in rp.QUESTIONS:
+        selected = st.session_state.get(f"q_{question.key}")
+        selections[question.key] = (
+            None if selected is None else _question_score_map(question).get(selected)
+        )
 
     unanswered = [
         index
@@ -447,72 +524,76 @@ def render_result(
     sharpe_text = f"{performance['sharpe']:.2f}" if np.isfinite(performance["sharpe"]) else "N/A"
 
     st.markdown("#### 組合指標")
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("預期年化收益", f"{performance['annual_return']:.2%}")
-    m2.metric("年化波動", f"{performance['annual_volatility']:.2%}")
-    m3.metric("Sharpe", sharpe_text)
-    m4.metric("樣本內最大回撤", f"{mdd:.2%}")
-    st.caption(
-        ("「預期年化收益」= 各資產 **ML 預測年化收益** × 推薦權重；" if using_ml
-         else "「預期年化收益」= 各資產歷史年化平均收益 × 推薦權重；")
-        + f"Sharpe = (預期收益 − 無風險利率 {du.RISK_FREE_RATE:.0%}) ÷ 年化波動；"
-        "「樣本內最大回撤」= 以固定權重回溯同一段歷史價格的最大淨值跌幅，屬樣本內數字。"
-    )
+    with st.container(border=True):
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("預期年化收益", f"{performance['annual_return']:.2%}")
+        m2.metric("年化波動", f"{performance['annual_volatility']:.2%}")
+        m3.metric("Sharpe", sharpe_text)
+        m4.metric("樣本內最大回撤", f"{mdd:.2%}")
+        st.caption(
+            ("「預期年化收益」= 各資產 **ML 預測年化收益** × 推薦權重；" if using_ml
+             else "「預期年化收益」= 各資產歷史年化平均收益 × 推薦權重；")
+            + f"Sharpe = (預期收益 − 無風險利率 {du.RISK_FREE_RATE:.0%}) ÷ 年化波動；"
+            "「樣本內最大回撤」= 以固定權重回溯同一段歷史價格的最大淨值跌幅，屬樣本內數字。"
+        )
 
     st.divider()
     left, right = st.columns([1.15, 1.0])
     with left:
-        st.markdown("#### 推薦權重表")
-        table = po.weights_table(result.weights, expected_returns, cov_matrix)
-        st.dataframe(
-            table.style.format({"權重": "{:.2%}", "年化預期收益": "{:.2%}", "年化波動": "{:.2%}"}),
-            height=360,
-        )
-        st.caption(
-            f"權重合計 = {result.weights.sum():.6f}（約束：和 = 1、不做空、單資產 ≤ "
-            f"{result.effective_max_weight:.0%}）；表中只列出權重 > 0.01% 的標的。"
-        )
+        with st.container(border=True):
+            st.markdown("#### 推薦權重表")
+            table = po.weights_table(result.weights, expected_returns, cov_matrix)
+            st.dataframe(
+                table.style.format({"權重": "{:.2%}", "年化預期收益": "{:.2%}", "年化波動": "{:.2%}"}),
+                height=360,
+            )
+            st.caption(
+                f"權重合計 = {result.weights.sum():.6f}（約束：和 = 1、不做空、單資產 ≤ "
+                f"{result.effective_max_weight:.0%}）；表中只列出權重 > 0.01% 的標的。"
+            )
     with right:
-        st.markdown("#### 權重分佈")
-        fig = pcharts.weight_pie_chart(
-            result.weights, title=f"Recommended weights — {profile.key} profile"
-        )
-        st.pyplot(fig)
-        plt.close(fig)
+        with st.container(border=True):
+            st.markdown("#### 權重分佈")
+            fig = pcharts.weight_pie_chart(
+                result.weights, title=f"Recommended weights — {profile.key} profile"
+            )
+            st.pyplot(fig)
+            plt.close(fig)
 
     if using_ml:
         st.divider()
         render_ml_section(ml_predictions, mean_returns, cov_matrix, profile)
 
     st.divider()
-    st.markdown("#### 有效前沿（Efficient Frontier）")
-    scatter = po.random_portfolios(
-        expected_returns,
-        cov_matrix,
-        n_samples=4000,
-        max_weight=result.effective_max_weight,
-        risk_free=du.RISK_FREE_RATE,
-    )
-    envelope = po.efficient_frontier_envelope(scatter)
-    markers = po.frontier_markers(
-        expected_returns,
-        cov_matrix,
-        max_weight=result.effective_max_weight,
-        recommended_objective=profile.objective,
-        risk_free=du.RISK_FREE_RATE,
-        recommended_result=result,
-    )
-    fig = pcharts.efficient_frontier_chart(
-        scatter,
-        markers,
-        envelope,
-        title=(
-            "Efficient frontier approximation — "
-            f"{len(scatter)} random portfolios, single-asset cap {result.effective_max_weight:.0%}"
-        ),
-    )
-    st.pyplot(fig)
-    plt.close(fig)
+    with st.container(border=True):
+        st.markdown("#### 有效前沿（Efficient Frontier）")
+        scatter = po.random_portfolios(
+            expected_returns,
+            cov_matrix,
+            n_samples=4000,
+            max_weight=result.effective_max_weight,
+            risk_free=du.RISK_FREE_RATE,
+        )
+        envelope = po.efficient_frontier_envelope(scatter)
+        markers = po.frontier_markers(
+            expected_returns,
+            cov_matrix,
+            max_weight=result.effective_max_weight,
+            recommended_objective=profile.objective,
+            risk_free=du.RISK_FREE_RATE,
+            recommended_result=result,
+        )
+        fig = pcharts.efficient_frontier_chart(
+            scatter,
+            markers,
+            envelope,
+            title=(
+                "Efficient frontier approximation — "
+                f"{len(scatter)} random portfolios, single-asset cap {result.effective_max_weight:.0%}"
+            ),
+        )
+        st.pyplot(fig)
+        plt.close(fig)
     st.caption(
         "散點 = 用 Dirichlet 抽樣生成的隨機權重組合（全部滿足權重和 = 1、不做空、單資產上限）；"
         "虛線 = 每個波動分箱中收益最高的組合連成的近似有效前沿；"
@@ -547,32 +628,33 @@ def render_result(
         )
 
     st.divider()
-    st.markdown("#### 樣本內固定權重組合累計曲線")
-    curves = po.comparison_curve_set(returns, result.weights)
-    nav = po.cumulative_curve(returns, result.weights)
-    fig = pcharts.cumulative_curve_chart(
-        curves,
-        title="In-sample cumulative value — recommended vs equal weight (start = 100)",
-        note="Fixed weights over the whole sample; NOT a walk-forward backtest",
-    )
-    st.pyplot(fig)
-    plt.close(fig)
-    st.warning(BACKTEST_NOTE)
+    with st.container(border=True):
+        st.markdown("#### 樣本內固定權重組合累計曲線")
+        curves = po.comparison_curve_set(returns, result.weights)
+        nav = po.cumulative_curve(returns, result.weights)
+        fig = pcharts.cumulative_curve_chart(
+            curves,
+            title="In-sample cumulative value — recommended vs equal weight (start = 100)",
+            note="Fixed weights over the whole sample; NOT a walk-forward backtest",
+        )
+        st.pyplot(fig)
+        plt.close(fig)
+        st.warning(BACKTEST_NOTE)
 
-    fig = pcharts.drawdown_chart(nav)
-    st.pyplot(fig)
-    plt.close(fig)
+        fig = pcharts.drawdown_chart(nav)
+        st.pyplot(fig)
+        plt.close(fig)
 
-    equal_weights = np.full(returns.shape[1], 1.0 / returns.shape[1])
-    equal_mdd = po.portfolio_max_drawdown(returns, equal_weights)
-    final_nav = float(nav.iloc[-1])
-    equal_nav = float(curves["Equal weight 1/N"].iloc[-1])
-    st.caption(
-        f"回撤曲線的最低點即為「樣本內最大回撤」：{mdd:.2%}；同期等權重基準為 {equal_mdd:.2%}。"
-        f" 期末淨值：推薦組合 {final_nav:.1f}（累計 {final_nav / 100 - 1:+.1%}）、"
-        f"等權重基準 {equal_nav:.1f}（累計 {equal_nav / 100 - 1:+.1%}）；"
-        f"樣本 {len(returns)} 個交易日（約 {len(returns) / du.TRADING_DAYS:.1f} 年）。"
-    )
+        equal_weights = np.full(returns.shape[1], 1.0 / returns.shape[1])
+        equal_mdd = po.portfolio_max_drawdown(returns, equal_weights)
+        final_nav = float(nav.iloc[-1])
+        equal_nav = float(curves["Equal weight 1/N"].iloc[-1])
+        st.caption(
+            f"回撤曲線的最低點即為「樣本內最大回撤」：{mdd:.2%}；同期等權重基準為 {equal_mdd:.2%}。"
+            f" 期末淨值：推薦組合 {final_nav:.1f}（累計 {final_nav / 100 - 1:+.1%}）、"
+            f"等權重基準 {equal_nav:.1f}（累計 {equal_nav / 100 - 1:+.1%}）；"
+            f"樣本 {len(returns)} 個交易日（約 {len(returns) / du.TRADING_DAYS:.1f} 年）。"
+        )
 
     with st.expander("🔍 優化細節與約束檢查"):
         checks = po.validate_weights(result.weights.to_numpy(dtype=float), profile.max_weight)
@@ -694,7 +776,7 @@ def render_2025_backtest(
         "數字係整手再平衡版本：買賣以手為單位 (例如 1 手匯豐約 HK$47,000，佔組合約 47%)，所以實際權重同目標權重嘅偏差可以係幾個百分點，同 `backtest_2025.py` 嘅分數權重版會有明顯差異。"
     )
 
-    st.markdown("#### 每日組合累計回報 vs 恆生指數（2025 年）")
+    ui.section("每日組合累計回報 vs 恆生指數（2025 年）", "樣本外區間")
     try:
         hsi = du.load_hsi_prices()
         fig = pcharts.portfolio_vs_hsi_chart(result.daily_portfolio, hsi)
@@ -746,7 +828,7 @@ def render_2025_backtest(
         plt.close(fig)
 
     # --- 2025 年交易記錄：篩選日期預設就係 2025 年，呢度一定有交易睇 ---
-    st.markdown("#### 交易記錄（2025 年）")
+    ui.section("交易記錄（2025 年）", "可按日期 / 資產 / 方向篩選")
     trades = result.trade_records
     if trades.empty:
         st.info("2025 年回測期間沒有產生任何交易。")
@@ -1005,19 +1087,21 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
         )
 
     # --- 每日組合市值 ---
-    st.markdown("#### 每日組合市值")
-    fig = pcharts.portfolio_value_chart(result.daily_portfolio)
-    st.pyplot(fig)
-    plt.close(fig)
+    with st.container(border=True):
+        st.markdown("#### 每日組合市值")
+        fig = pcharts.portfolio_value_chart(result.daily_portfolio)
+        st.pyplot(fig)
+        plt.close(fig)
 
-    st.markdown("#### 資產配置變化（每日權重）")
-    fig = pcharts.allocation_area_chart(result.daily_portfolio)
-    st.pyplot(fig)
-    plt.close(fig)
-    st.caption("權重在相鄰兩次再平衡之間會隨價格漂移，再平衡日會被拉回目標權重——鋸齒狀就是再平衡的痕跡。")
+    with st.container(border=True):
+        st.markdown("#### 資產配置變化（每日權重）")
+        fig = pcharts.allocation_area_chart(result.daily_portfolio)
+        st.pyplot(fig)
+        plt.close(fig)
+        st.caption("權重在相鄰兩次再平衡之間會隨價格漂移，再平衡日會被拉回目標權重——鋸齒狀就是再平衡的痕跡。")
 
     # --- 交易記錄 ---
-    st.markdown("#### 交易記錄")
+    ui.section("交易記錄", "可按日期 / 資產 / 方向篩選")
     trades = result.trade_records
     if trades.empty:
         st.info("回測期間沒有產生任何交易。")
@@ -1186,64 +1270,67 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
             help="同一份清洗後價格，JSON 格式，方便離線重用 / 交功課時話俾老師知數據來源。",
         )
 
-    st.subheader("1️⃣ 歸一化價格走勢")
-    st.caption("把每隻股票的首個交易日都設為 100，用同一把尺比較不同價位股票的相對表現。")
-    fig = eda.normalized_price_chart(prices, simulated=data.is_simulated)
-    st.pyplot(fig)
-    plt.close(fig)
+    with st.container(border=True):
+        st.subheader("1️⃣ 歸一化價格走勢")
+        st.caption("把每隻股票的首個交易日都設為 100，用同一把尺比較不同價位股票的相對表現。")
+        fig = eda.normalized_price_chart(prices, simulated=data.is_simulated)
+        st.pyplot(fig)
+        plt.close(fig)
 
-    st.subheader("2️⃣ 年化收益與年化波動")
-    st.caption(
-        f"年化收益 = 日收益率算術平均 × {du.TRADING_DAYS}；年化波動 = 日收益率標準差 × √{du.TRADING_DAYS}；"
-        f"年化協方差矩陣 = 日協方差矩陣 × {du.TRADING_DAYS}（Markowitz 的輸入）。"
-    )
-    table = du.summary_table(prices, risk_free=du.RISK_FREE_RATE)
-    sharpe_col = f"Sharpe (rf={du.RISK_FREE_RATE:.0%})"
-    st.dataframe(
-        table.style.format(
-            {
-                "年化平均收益": "{:.2%}",
-                "年化波動": "{:.2%}",
-                sharpe_col: "{:.2f}",
-                "樣本內累計收益": "{:.2%}",
-                "樣本內 CAGR": "{:.2%}",
-                "樣本內最大回撤": "{:.2%}",
-            }
-        ).background_gradient(subset=["年化波動"], cmap="Oranges"),
-        height=420,
-    )
-    fig = eda.risk_return_chart(ann_return, ann_vol, simulated=data.is_simulated)
-    st.pyplot(fig)
-    plt.close(fig)
+    with st.container(border=True):
+        st.subheader("2️⃣ 年化收益與年化波動")
+        st.caption(
+            f"年化收益 = 日收益率算術平均 × {du.TRADING_DAYS}；年化波動 = 日收益率標準差 × √{du.TRADING_DAYS}；"
+            f"年化協方差矩陣 = 日協方差矩陣 × {du.TRADING_DAYS}（Markowitz 的輸入）。"
+        )
+        table = du.summary_table(prices, risk_free=du.RISK_FREE_RATE)
+        sharpe_col = f"Sharpe (rf={du.RISK_FREE_RATE:.0%})"
+        st.dataframe(
+            table.style.format(
+                {
+                    "年化平均收益": "{:.2%}",
+                    "年化波動": "{:.2%}",
+                    sharpe_col: "{:.2f}",
+                    "樣本內累計收益": "{:.2%}",
+                    "樣本內 CAGR": "{:.2%}",
+                    "樣本內最大回撤": "{:.2%}",
+                }
+            ).background_gradient(subset=["年化波動"], cmap="Oranges"),
+            height=420,
+        )
+        fig = eda.risk_return_chart(ann_return, ann_vol, simulated=data.is_simulated)
+        st.pyplot(fig)
+        plt.close(fig)
 
-    with st.expander("🔢 查看年化協方差矩陣（Markowitz 輸入）"):
-        st.dataframe(ann_cov.round(6), height=340)
-        st.caption("協方差矩陣為對稱矩陣，對角線為各股票的年化變異數。")
+        with st.expander("🔢 查看年化協方差矩陣（Markowitz 輸入）"):
+            st.dataframe(ann_cov.round(6), height=340)
+            st.caption("協方差矩陣為對稱矩陣，對角線為各股票的年化變異數。")
 
-    st.subheader("3️⃣ 日收益率相關性熱力圖")
-    st.caption(
-        "相關性越接近 1（深綠）代表兩隻股票同漲同跌，分散效果越弱；"
-        "越接近 0 或負值（偏紅）代表分散效果越好。"
-    )
-    fig = eda.correlation_heatmap(returns, simulated=data.is_simulated)
-    st.pyplot(fig)
-    plt.close(fig)
+    with st.container(border=True):
+        st.subheader("3️⃣ 日收益率相關性熱力圖")
+        st.caption(
+            "相關性越接近 1（深綠）代表兩隻股票同漲同跌，分散效果越弱；"
+            "越接近 0 或負值（偏紅）代表分散效果越好。"
+        )
+        fig = eda.correlation_heatmap(returns, simulated=data.is_simulated)
+        st.pyplot(fig)
+        plt.close(fig)
 
-    corr = du.correlation_matrix(returns)
-    mask = np.triu(np.ones(corr.shape), k=1).astype(bool)
-    pairs = corr.where(mask).stack().sort_values()
-    col_left, col_right = st.columns(2)
-    with col_left:
-        st.markdown("**相關性最高的 3 對（分散效果最差）**")
-        st.dataframe(pairs.tail(3)[::-1].rename("相關係數").to_frame().style.format("{:.3f}"))
-    with col_right:
-        st.markdown("**相關性最低的 3 對（分散效果最好）**")
-        st.dataframe(pairs.head(3).rename("相關係數").to_frame().style.format("{:.3f}"))
+        corr = du.correlation_matrix(returns)
+        mask = np.triu(np.ones(corr.shape), k=1).astype(bool)
+        pairs = corr.where(mask).stack().sort_values()
+        col_left, col_right = st.columns(2)
+        with col_left:
+            st.markdown("**相關性最高的 3 對（分散效果最差）**")
+            st.dataframe(pairs.tail(3)[::-1].rename("相關係數").to_frame().style.format("{:.3f}"))
+        with col_right:
+            st.markdown("**相關性最低的 3 對（分散效果最好）**")
+            st.dataframe(pairs.head(3).rename("相關係數").to_frame().style.format("{:.3f}"))
 
-    st.markdown("**附加：日收益率分佈（檢查極端值／厚尾）**")
-    fig = eda.return_distribution_chart(returns)
-    st.pyplot(fig)
-    plt.close(fig)
+        st.markdown("**附加：日收益率分佈（檢查極端值／厚尾）**")
+        fig = eda.return_distribution_chart(returns)
+        st.pyplot(fig)
+        plt.close(fig)
 
     # --- K 線圖（富途式互動圖）：日K / 月K / 年K，滑鼠移到邊支蠟燭就顯示嗰個週期嘅開／高／低／收／成交量 ---
     st.subheader("4️⃣ K 線圖（日K / 周K / 月K / 季K / 年K）")
@@ -1331,52 +1418,59 @@ def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
     st.caption(f"日線數據：{len(full)} 行，{full.index[0].date()} → {full.index[-1].date()}。")
     st.markdown("**買賣規則：最新 BOLL + 葛蘭碧動作（2025 年回測用呢套）**")
     trade_latest = tr.latest_trade_rules(full)
-    st.dataframe(
-        trade_latest.style.format({"close": "{:.2f}", "BOLL_upper": "{:.2f}", "BOLL_mid": "{:.2f}", "BOLL_lower": "{:.2f}", "%B": "{:.2f}", "MA20": "{:.2f}", "DIF": "{:.2f}", "DEA": "{:.2f}"}),
-        width="stretch",
-    )
-    st.caption(
-        "BOLL：收市價穿越上軌 + MACD 低位金叉 = BUY（突破買入）；穿越下軌 = BUY（超賣）；"
-        "由下向上穿越中線 = ADD；由上向下穿越中線 = SELL。"
-        "葛蘭碧（多條 MA 版）：MA5／MA10／MA20／MA60／MA120／MA250 各自用八大法則出訊號，"
-        "再多數票合併——買入票（BUY + ADD）多過賣出票而且 >= 3 張就 BUY（ADD 票多過純 BUY 票就 ADD），"
-        "賣出票多過買入票而且 >= 3 張就 SELL，其他情況 HOLD。"
-        "趨勢閘：隻股票處於多頭模式（bull）嗰日，SELL 訊號改為 HOLD（唔好同趨勢對抗）。"
-        "兩邊衝突就 HOLD；有 MACD 金叉確認嘅突破買入優先，壓過葛蘭碧賣出。"
-    )
+    with st.container(border=True):
+        st.dataframe(
+            trade_latest.style.format({"close": "{:.2f}", "BOLL_upper": "{:.2f}", "BOLL_mid": "{:.2f}", "BOLL_lower": "{:.2f}", "%B": "{:.2f}", "MA20": "{:.2f}", "DIF": "{:.2f}", "DEA": "{:.2f}"}),
+            width="stretch",
+        )
+        st.caption(
+            "BOLL：收市價穿越上軌 + MACD 低位金叉 = BUY（突破買入）；穿越下軌 = BUY（超賣）；"
+            "由下向上穿越中線 = ADD；由上向下穿越中線 = SELL。"
+            "葛蘭碧（多條 MA 版）：MA5／MA10／MA20／MA60／MA120／MA250 各自用八大法則出訊號，"
+            "再多數票合併——買入票（BUY + ADD）多過賣出票而且 >= 3 張就 BUY（ADD 票多過純 BUY 票就 ADD），"
+            "賣出票多過買入票而且 >= 3 張就 SELL，其他情況 HOLD。"
+            "趨勢閘：隻股票處於多頭模式（bull）嗰日，SELL 訊號改為 HOLD（唔好同趨勢對抗）。"
+            "兩邊衝突就 HOLD；有 MACD 金叉確認嘅突破買入優先，壓過葛蘭碧賣出。"
+        )
+
     st.markdown("**三層跟蹤框架：最新模式與動作（只供參考）**")
     regime_latest = rg.latest_regime(full)
-    st.dataframe(
-        regime_latest.style.format({"收市價": "{:.2f}", "BOLL %B": "{:.2f}", "MACD DIF": "{:.2f}"}),
-        width="stretch",
-    )
-    st.caption(
-        "框架驗證（HK$1,000,000、每日再平衡、整手、$0 手續費；無過濾 vs 有框架）："
-        "2025 年保守 +31.13% → +45.34%、平穩 +34.91% → +41.84%、進取 +41.04% → +42.91%；"
-        "2022 年保守 +6.19% → +8.18%、平穩 -25.33% → -11.41%、進取 -44.72% → +0.60%。"
-        "6 個組合全部改善，但手續費 0.1% 之下進取型 2025 年（+1.87pp → -3.61pp）"
-        "同保守型 2022 年（+1.98pp → -1.76pp）會轉負——升市改善對手續費敏感，"
-        "跌市保護就穩陣（進取型 2022 年 0.1% 手續費下仍然 +41.83pp）。"
-    )
+    with st.container(border=True):
+        st.dataframe(
+            regime_latest.style.format({"收市價": "{:.2f}", "BOLL %B": "{:.2f}", "MACD DIF": "{:.2f}"}),
+            width="stretch",
+        )
+        st.caption(
+            "框架驗證（HK$1,000,000、每日再平衡、整手、$0 手續費；無過濾 vs 有框架）："
+            "2025 年保守 +31.13% → +45.34%、平穩 +34.91% → +41.84%、進取 +41.04% → +42.91%；"
+            "2022 年保守 +6.19% → +8.18%、平穩 -25.33% → -11.41%、進取 -44.72% → +0.60%。"
+            "6 個組合全部改善，但手續費 0.1% 之下進取型 2025 年（+1.87pp → -3.61pp）"
+            "同保守型 2022 年（+1.98pp → -1.76pp）會轉負——升市改善對手續費敏感，"
+            "跌市保護就穩陣（進取型 2022 年 0.1% 手續費下仍然 +41.83pp）。"
+        )
+
     st.markdown("**舊評分制（總分 -3 至 +3，僅供對照）**")
     latest = sg.latest_signals(full)
-    st.dataframe(
-        latest.style.format({"收市價": "{:.2f}", "%B": "{:.2f}"}),
-        width="stretch",
-    )
+    with st.container(border=True):
+        st.dataframe(
+            latest.style.format({"收市價": "{:.2f}", "%B": "{:.2f}"}),
+            width="stretch",
+        )
+
     st.markdown("**每日總分走勢（-3 至 +3）**")
     scores = sg.panel_scores(full)
-    tickers = st.multiselect(
-        "選擇股票", list(scores.columns), default=list(scores.columns), key="signal_tickers",
-    )
-    if tickers:
-        st.line_chart(scores[tickers])
-    st.caption(
-        "驗證結果（HK$1,000,000、每日再平衡、整手、$0 手續費；無過濾 vs 有趨勢過濾）："
-        "2025 年保守 +31.13% → +26.35%、平穩 +34.91% → +19.91%、進取 +41.04% → +9.37%；"
-        "2022 年保守 +6.19% → +10.19%、平穩 -25.33% → -42.63%、進取 -44.72% → -48.29%。"
-        "6 個組合入面過濾只幫到 1 個（2022 年保守型），其餘 5 個全部變差，交易單數多 5–8 倍。"
-    )
+    with st.container(border=True):
+        tickers = st.multiselect(
+            "選擇股票", list(scores.columns), default=list(scores.columns), key="signal_tickers",
+        )
+        if tickers:
+            st.line_chart(scores[tickers])
+        st.caption(
+            "驗證結果（HK$1,000,000、每日再平衡、整手、$0 手續費；無過濾 vs 有趨勢過濾）："
+            "2025 年保守 +31.13% → +26.35%、平穩 +34.91% → +19.91%、進取 +41.04% → +9.37%；"
+            "2022 年保守 +6.19% → +10.19%、平穩 -25.33% → -42.63%、進取 -44.72% → -48.29%。"
+            "6 個組合入面過濾只幫到 1 個（2022 年保守型），其餘 5 個全部變差，交易單數多 5–8 倍。"
+        )
 
 
 def main() -> None:

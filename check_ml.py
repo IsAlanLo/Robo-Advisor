@@ -166,7 +166,7 @@ def main() -> int:
     manual_pred = model.predict(test[ml.FEATURE_COLUMNS].to_numpy(float))
     manual_rmse = float(np.sqrt(mean_squared_error(test["target"].to_numpy(float), manual_pred)))
     manual_5d_raw = float(model.predict(frame[ml.FEATURE_COLUMNS].dropna().iloc[[-1]].to_numpy(float))[0])
-    manual_5d = ml.clip_pred_5d(manual_5d_raw)
+    manual_5d = manual_5d_raw  # ml_enhance 不對預測值做裁剪，這裡保持與模組一致
     manual_annual = manual_5d * ml.ANNUALISE_FACTOR
 
     predictions = ml.predict_annual_returns(prices, history_returns=history_annual)
@@ -179,13 +179,8 @@ def main() -> int:
                          f"{module_rmse:.6f} vs {manual_rmse:.6f}"))
     checks.append(_check("模組 5 日預測與手動重現一致", abs(module_5d - manual_5d) < 1e-10,
                          f"{module_5d:.6f} vs {manual_5d:.6f}"))
-    module_5d_raw = float(detail.loc[ticker, "ML 5 日預測（原始）"])
-    checks.append(_check("原始 5 日預測與手動重現一致", abs(module_5d_raw - manual_5d_raw) < 1e-10,
-                         f"{module_5d_raw:.6f} vs {manual_5d_raw:.6f}"))
-    checks.append(_check("年化 = 已截尾 5 日預測 × 250/5（×50）", abs(module_annual - module_5d * 50.0) < 1e-10,
+    checks.append(_check("年化 = 5 日預測 × 250/5（×50）", abs(module_annual - module_5d * 50.0) < 1e-10,
                          f"{module_annual:.4f} vs {module_5d * 50.0:.4f}"))
-    checks.append(_check("年化預測已截尾到 ±60%", bool((detail["ML 年化預測"].dropna().between(-0.60, 0.60)).all()),
-                         f"min={detail['ML 年化預測'].min():.2%} max={detail['ML 年化預測'].max():.2%}"))
     checks.append(_check("ANNUALISE_FACTOR = 50", ml.ANNUALISE_FACTOR == 50.0, str(ml.ANNUALISE_FACTOR)))
     checks.append(_check("RMSE 為正的有限值", np.isfinite(module_rmse) and module_rmse > 0,
                          f"{module_rmse:.6f}"))

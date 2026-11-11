@@ -1,0 +1,25 @@
+# Streamlit 全域主題配置：金融科技藍 + 乾淨淺灰白
+# 生效方式：放在專案根目錄的 .streamlit/config.toml，重新啟動 `streamlit run app.py`
+
+[theme]
+base = "light"
+primaryColor = "#1E3A8A"              # 金融科技藍（主色）
+backgroundColor = "#F8FAFC"           # 乾淨淺灰白（頁面背景）
+secondaryBackgroundColor = "#FFFFFF"  # 卡片 / 側邊欄底色
+textColor = "#0F172A"                 # 深藍黑字
+font = "sans serif"
+
+# 隱藏右上角的預設功能表與 Deploy 按鈕
+# toolbarMode = "minimal" 只保留最少控制項；其餘殘留按鈕由 ui_theme.py 的 CSS 隱藏
+[client]
+toolbarMode = "minimal"
+showSidebarNavigation = false
+showErrorDetails = true
+
+# 不在終端收集使用統計
+[browser]
+gatherUsageStats = false
+
+# 主題設定變更後不需要自動重啟
+[server]
+runOnSave = true
