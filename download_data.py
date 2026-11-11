@@ -89,6 +89,21 @@ def main() -> int:
         print(f"[OK] {label}: {data.source} | {data.prices.shape[0]} days x "
               f"{data.prices.shape[1]} tickers | {data.start} → {data.end} | saved to {path}")
 
+    # 成交量 (2026-11-12)：BOLL 突破上軌的量價確認用。
+    # 覆蓋 TRAIN_START → TEST_END，因為計 20 日均量要用到訓練期歷史。
+    # 下載失敗唔會阻住成個流程（量能過濾會自動關閉）。
+    volume_path = data_dir / du.VOLUME_FILE
+    if volume_path.exists() and not args.force:
+        print(f"[SKIP] Volume 2020-2025: {volume_path} already exists (use --force to re-download)")
+    else:
+        _backup(volume_path)
+        try:
+            vol = du.download_volume_json(du.VOLUME_START, du.VOLUME_END, volume_path, force_mock=args.mock)
+            print(f"[OK] Volume 2020-2025: {vol.shape[0]} days x {vol.shape[1]} tickers | "
+                  f"{vol.index[0].date()} -> {vol.index[-1].date()} | saved to {volume_path}")
+        except Exception as exc:  # noqa: BLE001 - 成交量失敗唔阻下載
+            print(f"[WARN] 成交量下載失敗：{exc}（量能過濾會自動關閉，其他功能照跑）")
+
     # 小時線 (2025 年回測專用)：yfinance 1h 每日 7 枝，最後一枝（15:30，覆蓋 15:30–16:00）
     # 嘅收市價即係 16:00 收市價；用日線調整價逐日校正股息（見 data_utils.adjust_hourly_with_daily）。
     # 訓練繼續用日線，只有 2025 年回測用小時線。

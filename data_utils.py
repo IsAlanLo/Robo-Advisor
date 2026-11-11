@@ -711,6 +711,18 @@ def load_prices_json(path) -> pd.DataFrame:
     return prices_from_json(_Path(path).read_text(encoding="utf-8"))
 
 
+def json_metadata(path) -> dict:
+    """讀 JSON 的 metadata（tickers / start / end / source），唔載入 prices。"""
+    import json
+    from pathlib import Path as _Path
+
+    try:
+        payload = json.loads(_Path(path).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - 檔案壞掉當作冇 metadata
+        return {}
+    return {key: payload.get(key) for key in ("tickers", "start", "end", "source")}
+
+
 def download_prices_json(
     start: str,
     end: str,
@@ -936,6 +948,147 @@ def load_hsi_prices(data_dir: str = "data") -> pd.Series:
     return fetch_hsi_prices()
 
 
+# ---------------------------------------------------------------------------
+# 4g) 成交量數據（2026-11-12 新增：BOLL 突破買入的量價確認）
+# ---------------------------------------------------------------------------
+# 價格 JSON 只存收市價，冇成交量；但「突破上軌要量能配合」需要 Volume。
+# 呢條係獨立嘅數據流（同樣由 download_data.py 下載、存 JSON），
+# 覆蓋 TRAIN_START → TEST_END，因為計 20 日均量要用到訓練期歷史，
+# 只存 2025 年會令年頭幾十個交易日冇均量、過濾失效。
+VOLUME_FILE = "volume_2020_2025.json"
+VOLUME_START = TRAIN_START
+VOLUME_END = TEST_END
+
+
+def _extract_volume(raw: pd.DataFrame, tickers: Sequence[str]) -> pd.DataFrame:
+    """由 yfinance 回傳值抽出成交量矩陣（欄位結構同 `_extract_close`，只係欄位名改做 Volume）。"""
+    if raw is None or len(raw) == 0:
+        raise ValueError("yfinance 回傳空 DataFrame")
+
+    if isinstance(raw.columns, pd.MultiIndex):
+        level0 = set(map(str, raw.columns.get_level_values(0)))
+        level1 = set(map(str, raw.columns.get_level_values(1)))
+        if "Volume" in level0:
+            volume = raw.xs("Volume", axis=1, level=0)
+        elif "Volume" in level1:
+            volume = raw.xs("Volume", axis=1, level=1)
+        else:
+            raise ValueError("yfinance 回傳欄位缺少 Volume")
+    else:
+        if "Volume" not in raw.columns:
+            raise ValueError("yfinance 回傳欄位缺少 Volume")
+        volume = raw["Volume"]
+
+    if isinstance(volume, pd.Series):
+        volume = volume.to_frame()
+    volume = volume.copy()
+    volume.columns = [str(c).strip().upper() for c in volume.columns]
+    if volume.shape[1] == 1 and len(tickers) == 1:
+        volume.columns = [str(tickers[0]).strip().upper()]
+    return volume
+
+
+def clean_volume(volume: pd.DataFrame, tickers: Sequence[str]) -> pd.DataFrame:
+    """成交量清洗：對齊資產池順序、日期去重升序、缺失填 0（唔 dropna，保留完整交易日曆）。
+
+    同價格唔同：成交量 0 係有意義嘅（停牌／全日冇成交），唔當缺失處理。
+    """
+    if volume is None or len(volume) == 0:
+        return pd.DataFrame()
+
+    df = volume.copy()
+    df.columns = [str(c).strip().upper() for c in df.columns]
+    wanted = [str(t).strip().upper() for t in tickers]
+    keep = [t for t in wanted if t in df.columns]
+    if not keep:
+        return pd.DataFrame()
+    df = df.loc[:, keep]
+    df = df.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    df.index = pd.to_datetime(df.index)
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    df.index.name = "Date"
+    return df.ffill().fillna(0.0).astype(float)
+
+
+def fetch_volume(
+    tickers: Optional[Sequence[str]] = None,
+    start: str = VOLUME_START,
+    end: str = VOLUME_END,
+    force_mock: bool = False,
+) -> pd.DataFrame:
+    """下載日線成交量（股數）。mock 模式用固定種子生成對數常態成交量。"""
+    universe = list(tickers) if tickers else list(TICKERS)
+
+    if force_mock:
+        prices = _simulate_close(universe, start=start, end=end)
+        rng = np.random.default_rng(2026)
+        volume = pd.DataFrame(
+            rng.lognormal(mean=15.0, sigma=0.45, size=prices.shape),
+            index=prices.index,
+            columns=prices.columns,
+        )
+        return clean_volume(volume, universe)
+
+    import yfinance as yf
+
+    start_arg = pd.to_datetime(start).strftime("%Y-%m-%d")
+    end_arg = (pd.to_datetime(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        raw = yf.download(
+            universe,
+            start=start_arg,
+            end=end_arg,
+            auto_adjust=True,
+            progress=False,
+        )
+    return clean_volume(_extract_volume(raw, universe), universe)
+
+
+def download_volume_json(
+    start: str,
+    end: str,
+    path,
+    tickers=None,
+    force_mock: bool = False,
+) -> pd.DataFrame:
+    """下載成交量並存成 JSON（同價格 JSON 一個格式），回傳清洗後矩陣。
+
+    同 download_prices_json 一樣：非 force_mock 之下失敗會拋錯，唔會用 mock 覆蓋真數據。
+    """
+    volume = fetch_volume(tickers=tickers, start=start, end=end, force_mock=force_mock)
+    if volume.empty:
+        raise RuntimeError(f"下載 {start} → {end} 成交量失敗（空矩陣），唔會寫入 {path}。")
+    if not force_mock:
+        # 全 0 代表下載失敗（真股票唔會全部日期都冇成交）
+        if float(volume.to_numpy().sum()) <= 0:
+            raise RuntimeError(f"下載 {start} → {end} 成交量全部係 0，唔會寫入 {path}。")
+    save_prices_json(volume, path, source="mock" if force_mock else "yfinance-volume")
+    return volume
+
+
+def load_locked_volume(force_mock: bool = False, data_dir: str = "data") -> pd.DataFrame:
+    """讀成交量（2020-01-01 → 2025-12-31）：優先讀 JSON，冇檔先下載並儲存。
+
+    回傳 index = 交易日、columns = 股票代碼 的成交量矩陣。
+    檔案唔存在而且下載失敗時，回傳空 DataFrame（呼叫方會自動退化成「唔做量能過濾」）。
+    """
+    from pathlib import Path as _Path
+
+    if force_mock:
+        return fetch_volume(force_mock=True)
+
+    volume_path = _Path(data_dir) / VOLUME_FILE
+    if volume_path.exists():
+        frame = load_prices_json(volume_path)
+        if not frame.empty:
+            return frame.reindex(columns=[t for t in TICKERS if t in frame.columns])
+    try:
+        return download_volume_json(VOLUME_START, VOLUME_END, volume_path, force_mock=False)
+    except Exception:  # noqa: BLE001 - 冇成交量仍然可以行（量能過濾自動關閉）
+        return pd.DataFrame()
+
+
 def load_test_hourly_prices(force_mock: bool = False, data_dir: str = "data") -> MarketData:
     """讀取 2025 年小時線價格 (2025-01-01 → 2025-12-31)。
     優先讀 data/test_prices_2025_hourly.json；檔案唔存在先至下載並儲存。
@@ -947,6 +1100,15 @@ def load_test_hourly_prices(force_mock: bool = False, data_dir: str = "data") ->
     if force_mock:
         return download_hourly_prices_json(TEST_START, TEST_END, hourly_path, force_mock=True)
     if hourly_path.exists():
+        # 防靜默用錯數據（2026-11-12 修）：如果 JSON 係 mock-hourly（把日收盤價重複 7 次），
+        # 價格同真實日線完全脫節（實測差 40–93%），用佢跑回測等於用假價交易。
+        # 一旦發現就自動重新下載真實小時線，唔會靜默回傳。
+        source = str(json_metadata(hourly_path).get("source") or "")
+        if "mock" in source.lower():
+            import sys as _sys
+            print(f"[WARN] {hourly_path} 係模擬數據（source={source}），自動重新下載真實小時線…",
+                  file=_sys.stderr)
+            return download_hourly_prices_json(TEST_START, TEST_END, hourly_path, force_mock=False)
         prices = load_prices_json(hourly_path)
         return MarketData(
             prices=prices, source="json-1h",

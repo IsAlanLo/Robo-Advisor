@@ -14,8 +14,10 @@
 BOLL 規則（3.1–3.4，用家原文；3.1 已按用家確認改為突破買入）：
 - 突破買入（取代 3.1「穿上軌 = 賣出」；用家 2026-11-11 確認行 4.1/4.2）：
   收市價由下向上穿越上軌，而且 MACD 喺低位（DIF < 0）金叉（5 日內），
-  視為進入中長期上升通道 → BUY。
-  註：成交量確認做唔到——回測價錢序列只有收市價，冇成交量；用 MACD 金叉做確認。
+  **而且當日成交量 > 20 日均量**（2026-11-12 新增：量價配合，冇量嘅突破當假突破忽略），
+  視為進入中長期上升通道 → **STRONG_BUY**（回測可以超配 1.15 倍目標權重）。
+  註：成交量來自 `data/volume_2020_2025.json`（由 `download_data.py` 下載）；
+  冇成交量數據時（檔案缺失／離線 mock）自動跳過量能條件，退化成舊行為。
 - 3.2 超賣買入：收市價由上向下穿越下軌 → BUY（乖離過大，預期彈升）。
 - 3.3 加碼：收市價由下向上穿越中線 → ADD（可能轉多）。
 - 3.4 賣出：收市價由上向下穿越中線 → SELL（可能轉空）。
@@ -48,16 +50,31 @@ MA5、MA10、MA20、MA60、MA120、MA250 各自用同一套八大法則出一個
      冇確認嘅純超買先至用 G3.8 賣出。）
 
 合併規則（boll_action + granville_action → combined）：
-- BOLL 突破買入（有 MACD 金叉確認）優先，壓過葛蘭碧賣出（包括 G3.8）。
+- BOLL 突破買入（有 MACD 金叉 + 量能確認）優先，壓過葛蘭碧賣出（包括 G3.8）。
 - 其餘：兩邊一致就跟；兩邊衝突（一個 BUY、一個 SELL）就 HOLD（唔落單）；
   得一邊有訊號就跟嗰邊；兩邊都冇就 HOLD。
-- ADD 當 BUY 計（加碼即係買入）；回測執行嗰陣 ADD 同 BUY 一樣，都係買到目標權重。
+- ADD 當 BUY 計（加碼即係買入）。
+
+市場狀態路由（2026-11-12 新增，`panel_trade_actions(regime_gate=True)` 預設開啟）：
+- **bull（多頭／單邊升市）**：SELL 訊號改為 HOLD——升勢確認咗就唔好同趨勢對抗。
+- **range（震盪市）**：**忽略葛蘭碧 MA 穿越訊號**（震盪市周圍穿越 MA，最易被雙巴），
+  只保留 BOLL 的低買高賣訊號（突破上軌 STRONG_BUY／跌穿下軌 BUY／穿中線 ADD／穿中線 SELL）。
+- **bear（空頭）**：照舊正常合併（葛蘭碧同 BOLL 都要睇）。
+
+執行層（`backtest_utils._trade_on_signal`，2026-11-12 更新）：
+- **STRONG_BUY** → 買到 `目標權重 × 1.15`（容許短暫超配強勢股）。
+- **BUY / ADD** → 買到目標權重。
+- **SELL** → **減碼 50%**（唔再一次清倉；整手向下取整，唔夠一手就賣一手），
+  保留一半倉位應對洗盤。
+- **HOLD** → 唔郁。
 
 注意：全部指標都係 trailing window（只用當日及之前嘅數據），
 所以訊號唔會有 look-ahead。
 """
 
 from __future__ import annotations
+
+from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -81,9 +98,12 @@ DEVIATION_THRESHOLD = 0.05
 NEAR_MA_THRESHOLD = 0.01
 
 BUY = "BUY"
+STRONG_BUY = "STRONG_BUY"   # BOLL 突破上軌 + MACD 低位金叉 + 量能確認（強買，可超配）
 SELL = "SELL"
 ADD = "ADD"
 HOLD = "HOLD"
+# 量能確認：突破當日成交量要大過 20 日均量
+VOLUME_MA_WINDOW = 20
 
 
 def compute_trade_indicators(close: pd.Series) -> pd.DataFrame:
@@ -119,11 +139,49 @@ def _cross_down(series: pd.Series, level: pd.Series) -> pd.Series:
     return (series.shift(1) >= level.shift(1)) & (series < level)
 
 
-def boll_action(close: pd.Series) -> pd.Series:
+def _volume_confirmed(volume: "pd.Series | None", index: pd.Index) -> "pd.Series | None":
+    """量能確認：當日成交量 > 20 日均量（同日及之前計，唔含未來）。
+
+    冇成交量數據（None／空／全 NaN）就回傳 None，代表「唔做量能過濾」，
+    呼叫方要當成「全部通過」，令舊數據／離線情境可以照跑。
+    """
+    if volume is None:
+        return None
+    vol = pd.Series(volume).astype(float).reindex(index)
+    if vol.notna().sum() < VOLUME_MA_WINDOW:
+        return None
+    vol = vol.ffill()
+    vol_ma = vol.rolling(VOLUME_MA_WINDOW, min_periods=VOLUME_MA_WINDOW).mean()
+    return (vol > vol_ma).fillna(False)
+
+
+def _breakout_buy_mask(
+    close: pd.Series,
+    ind: pd.DataFrame,
+    volume: "pd.Series | None" = None,
+) -> pd.Series:
+    """BOLL 突破買入（強買）的判定 mask：穿越上軌 + MACD 低位金叉 + 量能確認。
+
+    量能條件（2026-11-12 新增）：突破當日成交量必須大過 20 日均量；
+    冇量能配合就當成「假突破」，唔出訊號（原本會當普通 BUY）。
+    冇成交量數據時自動跳過量能條件，維持舊行為。
+    """
+    mask = (
+        _cross_up(close.astype(float), ind["BOLL_upper"])
+        & ind["golden_cross_recent"]
+        & (ind["DIF"] < 0)
+    )
+    confirmed = _volume_confirmed(volume, close.index)
+    if confirmed is not None:
+        mask = mask & confirmed
+    return mask
+
+
+def boll_action(close: pd.Series, volume: "pd.Series | None" = None) -> pd.Series:
     """BOLL 規則：每隻股票每日一個動作（BUY / SELL / ADD / HOLD）。
 
     按收市價最後落喺邊個區域 + 穿越邊條線嚟定，唔會有衝突：
-    - 收市價 > 上軌（穿越上軌 + MACD 低位金叉確認）→ BUY（突破買入，取代舊 3.1）
+    - 收市價 > 上軌（穿越上軌 + MACD 低位金叉確認 + 量能確認）→ BUY（突破買入，取代舊 3.1）
     - 收市價 < 下軌（穿越下軌）→ BUY（3.2 超賣買入）
     - 下軌 <= 收市價 < 中線（穿越中線向下）→ SELL（3.4）
     - 中線 < 收市價 <= 上軌（穿越中線向上）→ ADD（3.3）
@@ -134,12 +192,8 @@ def boll_action(close: pd.Series) -> pd.Series:
     upper = ind["BOLL_upper"]
     mid = ind["BOLL_mid"]
     lower = ind["BOLL_lower"]
-    # 突破買入：穿越上軌 + MACD 低位金叉確認（5 日內有金叉，而且 DIF < 0）
-    breakout_buy = (
-        _cross_up(close, upper)
-        & ind["golden_cross_recent"]
-        & (ind["DIF"] < 0)
-    )
+    # 突破買入：穿越上軌 + MACD 低位金叉確認 + 量能確認（volume=None 時跳過量能條件）
+    breakout_buy = _breakout_buy_mask(close, ind, volume)
     # 超賣買入：穿越下軌
     oversold_buy = _cross_down(close, lower)
     # 加碼：穿越中線向上
@@ -263,20 +317,47 @@ def combine_actions(boll: pd.Series, granville: pd.Series) -> pd.Series:
     return out
 
 
-def stock_trade_action(close: pd.Series) -> pd.Series:
-    """一隻股票每日嘅最終買賣動作（BOLL + 葛蘭碧合併，BOLL 突破買入優先）。
-    葛蘭碧用多條 MA 版：MA5/10/20/60/120/250 各自出訊號再多數票合併。"""
+def stock_trade_action(
+    close: pd.Series,
+    volume: "pd.Series | None" = None,
+    mode: "pd.Series | None" = None,
+) -> pd.Series:
+    """一隻股票每日嘅最終買賣動作（BOLL + 葛蘭碧合併 + 市場狀態路由）。
+
+    葛蘭碧用多條 MA 版：MA5/10/20/60/120/250 各自出訊號再多數票合併。
+
+    Parameters
+    ----------
+    close : pd.Series
+        收市價。
+    volume : pd.Series, optional
+        成交量。提供嘅話，BOLL 突破上軌要做量能確認（當日量 > 20 日均量）；
+        唔提供就唔做量能過濾（舊行為）。
+    mode : pd.Series, optional
+        每日市場模式（bull / bear / range，由 `regime.panel_modes` 出）。
+        提供嘅話會做 **市場狀態路由**：
+        - range（震盪市）：忽略葛蘭碧 MA 穿越訊號（震盪市最易被雙巴），
+          只保留 BOLL 的低買高賣訊號；
+        - bull / bear：照舊正常合併。
+        `bull` 之下嘅 SELL → HOLD 仍然由 `apply_regime_gate` 喺 panel 層處理。
+
+    回傳值：BUY / STRONG_BUY / SELL / ADD / HOLD
+    """
     ind = compute_trade_indicators(close)
-    b = boll_action(close)
-    g = granville_multi_ma_action(close)
-    # BOLL 突破買入優先：穿越上軌 + MACD 低位金叉確認 → BUY，壓過葛蘭碧賣出（包括 G3.8）
-    breakout_buy = (
-        _cross_up(close.astype(float), ind["BOLL_upper"])
-        & ind["golden_cross_recent"]
-        & (ind["DIF"] < 0)
-    )
-    combined = combine_actions(b, g)
-    combined = combined.where(~breakout_buy, BUY)
+    boll = boll_action(close, volume=volume)
+    granville = granville_multi_ma_action(close)
+    breakout_buy = _breakout_buy_mask(close, ind, volume)
+
+    combined = combine_actions(boll, granville)
+
+    # 市場狀態路由（2026-11-12 新增）：震盪市只信 BOLL，唔跟葛蘭碧 MA 穿越。
+    if mode is not None:
+        mode_series = pd.Series(mode).reindex(close.index).ffill()
+        is_range = (mode_series == "range").fillna(False)
+        combined = combined.where(~is_range, boll)
+
+    # 強買優先：BOLL 突破上軌 + MACD 低位金叉 + 量能確認，壓過葛蘭碧賣出（包括 G3.8）。
+    combined = combined.where(~breakout_buy, STRONG_BUY)
     return combined
 
 
@@ -290,12 +371,28 @@ def apply_regime_gate(actions: pd.DataFrame, modes: pd.DataFrame) -> pd.DataFram
     return actions.where(~((modes == "bull") & (actions == SELL)), HOLD)
 
 
-def panel_trade_actions(prices: pd.DataFrame, regime_gate: bool = REGIME_GATE_DEFAULT) -> pd.DataFrame:
+def panel_trade_actions(
+    prices: pd.DataFrame,
+    volume: Optional[pd.DataFrame] = None,
+    regime_gate: bool = REGIME_GATE_DEFAULT,
+) -> pd.DataFrame:
     """成個資產池每日買賣動作（index = 日期，columns = 股票代碼）。
 
     價錢係小時線嗰陣，先重抽樣做日線收市價再計訊號（BOLL / MA / MACD 係日線概念），
     回傳嘅 index 係日線日期；回測嗰陣用日期對返每支 bar。
-    regime_gate=True（預設）：多頭模式嗰日嘅 SELL 改為 HOLD（見 apply_regime_gate）。
+
+    Parameters
+    ----------
+    volume : pd.DataFrame, optional
+        成交量（index = 日期，columns = 股票代碼）。提供嘅話：
+        - BOLL 突破上軌買入要「當日量 > 20 日均量」先算數，否則當假突破忽略；
+        - 通過量能確認嘅突破買入會標記為 `STRONG_BUY`（回測可以超配 1.15 倍目標權重）。
+        唔提供就維持舊行為（唔做量能過濾，突破買入當普通 BUY）。
+    regime_gate : bool
+        True（預設）時做兩層市場狀態處理：
+        - bull（多頭）：SELL → HOLD（唔同趨勢對抗）；
+        - range（震盪）：忽略葛蘭碧 MA 穿越，只保留 BOLL 訊號（避免被雙巴）。
+        兩者都只改「合併後嘅動作」，冇 look-ahead。
     """
     if prices.empty:
         return pd.DataFrame(index=prices.index, columns=prices.columns)
@@ -303,33 +400,81 @@ def panel_trade_actions(prices: pd.DataFrame, regime_gate: bool = REGIME_GATE_DE
     daily = prices
     if len(prices.index) and ((prices.index.hour != 0) | (prices.index.minute != 0)).any():
         daily = prices.resample("D").last().dropna(how="all")
+
+    # 成交量對齊到日線日期（小時線情境下取當日總量；日線情境下直接對齊）
+    volume_daily: Optional[pd.DataFrame] = None
+    if volume is not None and not volume.empty:
+        volume_daily = volume.reindex(columns=daily.columns)
+        if len(prices.index) and ((prices.index.hour != 0) | (prices.index.minute != 0)).any():
+            volume_daily = volume_daily.resample("D").sum().reindex(daily.index).fillna(0.0)
+        else:
+            volume_daily = volume_daily.reindex(daily.index).ffill()
+
+    modes = rg.panel_modes(daily) if regime_gate else None
+
     actions = pd.DataFrame(
-        {ticker: stock_trade_action(daily[ticker]) for ticker in daily.columns},
+        {
+            ticker: stock_trade_action(
+                daily[ticker],
+                volume=volume_daily[ticker] if volume_daily is not None else None,
+                mode=modes[ticker] if modes is not None else None,
+            )
+            for ticker in daily.columns
+        },
         index=daily.index,
     )
-    if regime_gate:
-        actions = apply_regime_gate(actions, rg.panel_modes(daily))
+    # 多頭模式：SELL → HOLD（BUY / STRONG_BUY / ADD / HOLD 不受影響）
+    if regime_gate and modes is not None:
+        actions = apply_regime_gate(actions, modes)
     return actions
 
 
-def latest_trade_rules(prices: pd.DataFrame, regime_gate: bool = REGIME_GATE_DEFAULT) -> pd.DataFrame:
+def execution_actions(actions: pd.DataFrame, lag: int = 1) -> pd.DataFrame:
+    """把「t 日收市計出嘅訊號」延後到 t+lag 日先執行（預設延後 1 日）。
+
+    為何要延後：訊號用**當日收市價**計（MA20／BOLL／MACD 都要收市價），
+    但回測係按小時 bar 落單——如果同一日 09:30 就用當日 16:00 收市價算出嘅訊號買賣，
+    等於偷睇未來（look-ahead bias）。延後一日之後，任何時段落單所用嘅資訊都已经確定。
+
+    回傳：同 index 的動作表，前 lag 行填 HOLD。
+    """
+    if actions.empty:
+        return actions
+    return actions.shift(lag).fillna(HOLD)
+
+
+def latest_trade_rules(
+    prices: pd.DataFrame,
+    volume: Optional[pd.DataFrame] = None,
+    regime_gate: bool = REGIME_GATE_DEFAULT,
+) -> pd.DataFrame:
     """儀表板用：每隻股票最新一日嘅 BOLL 動作、葛蘭碧動作（多條 MA 各自出訊號＋合併結果）、
-    趨勢模式、最終動作（已套用趨勢閘）、收市價、位置。"""
+    趨勢模式、最終動作（已套用市場狀態路由）、收市價、位置。"""
     rows = []
-    modes = rg.panel_modes(prices).iloc[-1] if not prices.empty else pd.Series(dtype=object)
+    modes_all = rg.panel_modes(prices) if not prices.empty else pd.DataFrame()
+    modes = modes_all.iloc[-1] if not modes_all.empty else pd.Series(dtype=object)
     for ticker in prices.columns:
         close = prices[ticker].dropna()
         if close.empty:
             continue
         ind = compute_trade_indicators(close)
         last = ind.iloc[-1]
-        b = boll_action(close).iloc[-1]
-        g = granville_multi_ma_action(close).iloc[-1]
-        final = stock_trade_action(close).iloc[-1]
-        mode = str(modes.get(ticker, "range"))
+        vol_series = None
+        if volume is not None and not volume.empty and ticker in volume.columns:
+            vol_series = volume[ticker].reindex(close.index).ffill()
+        mode = str(modes.get(ticker, "range")) if regime_gate else None
+        last_index = close.index[-1]
+        mode_series = (
+            modes_all[ticker].reindex(close.index).ffill()
+            if (regime_gate and ticker in modes_all.columns)
+            else None
+        )
+        b = boll_action(close, volume=vol_series).loc[last_index]
+        g = granville_multi_ma_action(close).loc[last_index]
+        final = stock_trade_action(close, volume=vol_series, mode=mode_series).loc[last_index]
         if regime_gate and mode == "bull" and final == SELL:
             final = HOLD
-        per_ma = {p: granville_action(close, ma_period=p).iloc[-1] for p in MA_PERIODS}
+        per_ma = {p: granville_action(close, ma_period=p).loc[last_index] for p in MA_PERIODS}
         row = {
             "ticker": ticker,
             "close": float(last["close"]),
@@ -342,7 +487,7 @@ def latest_trade_rules(prices: pd.DataFrame, regime_gate: bool = REGIME_GATE_DEF
             "DEA": float(last["DEA"]),
             "BOLL": b,
             "Granville": g,
-            "模式": mode,
+            "模式": str(modes.get(ticker, "range")),
             "動作": final,
         }
         for p in MA_PERIODS:

@@ -34,6 +34,12 @@ VALID_FREQS = tuple(FREQ_LABELS)
 
 TRADE_REASON = "REBALANCE"
 
+# 訊號交易參數（2026-11-12 新增）
+# SELL 唔再一次清倉，改為減碼 50%（保留一半倉位應對洗盤）；整手向下取整。
+SELL_SCALE_OUT = 0.5
+# STRONG_BUY（BOLL 突破 + MACD 金叉 + 量能確認）可以買到目標權重 × 1.15。
+STRONG_BUY_WEIGHT_MULT = 1.15
+
 
 # ---------------------------------------------------------------------------
 # 參數與結果容器
@@ -515,11 +521,14 @@ def _trade_on_signal(
     fee_rate: float,
     action_row: pd.Series,
 ) -> tuple[List[Dict[str, object]], float, Dict[str, int]]:
-    """訊號交易（2026-11-11 新增，取代半手規則）：按 trade_rules 嘅 BUY / SELL / ADD / HOLD 落單。
+    """訊號交易：按 trade_rules 嘅 STRONG_BUY / BUY / ADD / SELL / HOLD 落單。
 
-    - BUY / ADD：買到目標權重（整手，唔夠現金就買到買得起為止；已經喺目標或以上就唔郁）。
-    - SELL：清倉賣晒成個持倉（整手，即係全部股數）。
-    - HOLD：唔郁。
+    - **STRONG_BUY**（BOLL 突破上軌 + MACD 低位金叉 + 量能確認）：買到
+      `目標權重 × STRONG_BUY_WEIGHT_MULT`（1.15），允許短暫超配強勢股。
+    - **BUY / ADD**：買到目標權重（整手，唔夠現金就買到買得起為止；已達標就唔郁）。
+    - **SELL**：**減碼 50%**（不是清倉）——保留一半倉位應對洗盤；
+      減碼股數向下取整到整手，若不足一手則賣出一手（持有 >= 1 手時）。
+    - **HOLD**：唔郁。
     - 唔用半手門檻——訊號本身就係觸發條件；整手同檔位價照舊（市場規則）。
     - 次序同 _rebalance_to_target 一樣：先賣出騰出現金，再買入。
     """
@@ -530,7 +539,7 @@ def _trade_on_signal(
     target_value = {
         ticker: float(target_weights.get(ticker, 0.0)) * portfolio_value for ticker in tickers
     }
-    # (1) 先賣出：SELL 嗰啲清倉
+    # (1) 先賣出：SELL 減碼 SELL_SCALE_OUT（預設 50%），唔再清倉
     for position, ticker in enumerate(tickers):
         price = float(price_row[position])
         if price <= 0 or shares[ticker] <= 0:
@@ -539,10 +548,19 @@ def _trade_on_signal(
         action = str(action_row.get(ticker, "HOLD")).upper()
         if action != "SELL":
             continue
-        sellable = shares[ticker]
+        lot = du.lot_size(ticker)
+        held = shares[ticker]
+        # 減碼 50%，向下取整到整手；若算出 0 手（例如只持 1 手或 3 手），
+        # 就賣出最少一手，確保 SELL 訊號一定減到風險，唔會因整手限制而完全冇動作。
+        sellable = int(math.floor(held * SELL_SCALE_OUT / lot)) * lot
+        if sellable <= 0 and held >= lot:
+            sellable = lot
+        sellable = min(sellable, held)
+        if sellable <= 0:
+            continue
         amount = sellable * price
         fee = amount * fee_rate
-        shares[ticker] = 0
+        shares[ticker] = held - sellable
         cash += amount - fee
         trades.append(
             {
@@ -554,19 +572,21 @@ def _trade_on_signal(
                 "shares": sellable,
                 "amount": amount,
                 "fee": fee,
-                "reason": "SIGNAL_SELL",
+                "reason": "SIGNAL_SELL_PARTIAL",
             }
         )
-    # (2) 再買入：BUY / ADD 嗰啲買到目標權重
+    # (2) 再買入：STRONG_BUY 超配到 1.15 倍目標權重；BUY / ADD 買到目標權重
     for position, ticker in enumerate(tickers):
         price = float(price_row[position])
         if price <= 0:
             continue
         price = du.round_to_tick(price)
         action = str(action_row.get(ticker, "HOLD")).upper()
-        if action not in ("BUY", "ADD"):
+        if action not in ("STRONG_BUY", "BUY", "ADD"):
             continue
-        gap = target_value[ticker] - shares[ticker] * price
+        multiplier = STRONG_BUY_WEIGHT_MULT if action == "STRONG_BUY" else 1.0
+        desired_value = target_value[ticker] * multiplier
+        gap = desired_value - shares[ticker] * price
         if gap <= 0 or cash <= 0:
             continue
         lot = du.lot_size(ticker)
@@ -590,7 +610,11 @@ def _trade_on_signal(
                 "shares": buyable,
                 "amount": amount,
                 "fee": fee,
-                "reason": "SIGNAL_BUY" if action == "BUY" else "SIGNAL_ADD",
+                "reason": {
+                    "STRONG_BUY": "SIGNAL_STRONG_BUY",
+                    "BUY": "SIGNAL_BUY",
+                    "ADD": "SIGNAL_ADD",
+                }[action],
             }
         )
     return trades, cash, shares
@@ -661,6 +685,10 @@ def run_fixed_weight_rebalance_backtest(
     # 訊號交易嗰陣，半手門檻唔再用——訊號本身就係觸發條件。
     schedule = _fixed_weight_schedule(index, rebalance_freq)
     schedule_set = set(schedule)
+    # 同一交易日同一隻股票只執行一次動作：
+    # 小時線一個交易日有 7 個 bar，而訊號係日線級，如果每個 bar 都照做，
+    # 一個 SELL（減碼 50%）會被連續減 7 次——實測 2638.HK 一日由 13,000 股減到 500 股。
+    executed_day: Dict[str, pd.Timestamp] = {}
     # trade_actions 係日線日期 index；價錢係小時線嗰陣，用日期（normalize 到午夜）對返嗰日嘅動作。
     trade_actions_by_date = None
     if trade_actions is not None and not trade_actions.empty:
@@ -679,9 +707,14 @@ def run_fixed_weight_rebalance_backtest(
                 # 唔用半手門檻，亦唔用 actions / scores（trade_actions 優先）。
                 day = pd.Timestamp(date).normalize()
                 if day in trade_actions_by_date.index:
-                    action_row = trade_actions_by_date.loc[day]
+                    action_row = trade_actions_by_date.loc[day].copy()
                 else:
                     action_row = pd.Series("HOLD", index=tickers)
+                # 同一交易日同一隻股票只做一次：小時線一日有 7 個 bar，
+                # 唔過濾嘅話同一個 SELL 會被連續減碼 7 次（實測一日由 13,000 股變 500 股）。
+                for tk in tickers:
+                    if executed_day.get(tk) == day and str(action_row.get(tk, "HOLD")).upper() != "HOLD":
+                        action_row[tk] = "HOLD"
                 shares_before = dict(shares)
                 trial_trades, _tc, _ts = _trade_on_signal(
                     date, price_row, tickers, weights, portfolio_value, cash, shares_before, config.fee_rate, action_row
@@ -692,6 +725,8 @@ def run_fixed_weight_rebalance_backtest(
                     cash, shares_before, config.fee_rate, action_row,
                 )
                 trade_rows.extend(trades)
+                for trade_row in trades:
+                    executed_day[trade_row["ticker"]] = day
                 rebalance_rows.append(
                     {
                         "date": date, "objective": "signal_trade", "max_weight": float(weights.max()) if len(weights) else 0.0,

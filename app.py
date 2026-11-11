@@ -79,14 +79,21 @@ def load_ml_predictions(prices: pd.DataFrame) -> ml.MLPredictions:
 
 @st.cache_data(show_spinner=False)
 def _cached_trade_actions_2025(force_mock: bool):
-    """2025 年買賣訊號（BOLL + 葛蘭碧 + MACD 金叉／死叉）：用成段歷史（訓練日線 + 2025 日線）
-    計指標，咁 2025-01-02 嗰陣 MA20 / BOLL / MACD 已經有數據，唔會因為暖機期出唔到訊號；
-    再切返 2025 年嗰段畀回測用。訊號本身只係用收市價計，唔會用 2025 年數據重新計權重。"""
+    """2025 年買賣訊號（BOLL + 葛蘭碧 + MACD + 量能）：用成段歷史（訓練日線 + 2025 日線）
+    計指標，咁 2025-01-02 嗰陣 MA20 / BOLL / MACD / 20 日均量已經有數據，唔會因為暖機期出唔到訊號；
+    再切返 2025 年嗰段畀回測用。訊號本身只係用收市價同成交量計，唔會用 2025 年數據重新計權重。
+
+    2026-11-12：加入成交量（`data/volume_2020_2025.json`）做量價確認，
+    突破上軌要「當日量 > 20 日均量」先算數，通過嘅會標記 STRONG_BUY。
+    """
     train = du.load_locked_prices(force_mock=force_mock).prices
     test = du.load_test_prices(force_mock=force_mock).prices
     full = pd.concat([train, test])
-    actions = tr.panel_trade_actions(full)
-    return actions.loc[test.index]
+    volume = du.load_locked_volume(force_mock=force_mock)
+    actions = tr.panel_trade_actions(full, volume=volume)
+    # 執行滯後一日：t 日收市先確認到訊號，t+1 日先可以落單（消除 look-ahead）。
+    # 滯後之後 2025 年第一日執行的是 2024-12-31 的訊號。
+    return tr.execution_actions(actions, lag=1).loc[test.index]
 
 
 @st.cache_data(show_spinner=False)
@@ -707,8 +714,10 @@ def render_2025_backtest(
         "回測區間已鎖定 **2025-01-01 → 2025-12-31**，**用小時數據** "
         "（每交易日約 7 個小時 bar）。"
         "權重由訓練期日線 (2020-01-01 → 2024-12-31) 計出，成個 2025 年都唔變；"
-        "買賣由 **BOLL 布林線 + 葛蘭碧八大法則** 訊號觸發："
-        "BUY／ADD 買到目標權重，SELL 清倉，HOLD 唔郁——"
+        "買賣由 **BOLL 布林線 + 葛蘭碧八大法則** 訊號觸發（已加量能確認與市場狀態路由）："
+        "STRONG_BUY 買到目標權重 × 1.15、BUY／ADD 買到目標權重、SELL **減碼 50%**、HOLD 唔郁。"
+        "**訊號會滯後一日執行**（t 日收市計出、t+1 日先落單），避免用當日收市價喺日內偷跑；"
+        "同一隻股票同一個交易日只執行一次動作。"
         "訊號本身就係觸發條件，半手規則已經刪除；"
         "2025 年數據絕對唔用嚟訓練，亦唔會用嚟重新計權重。"
         "小時線已用日線調整價校正股息，否則回報會低估約 6 個百分點。"
@@ -717,11 +726,11 @@ def render_2025_backtest(
     freq_label = st.radio(
         "再平衡頻率",
         ["每日", "每小時"],
-        index=1,
+        index=0,
         horizontal=True,
         key="bt2025_freq",
-        help="每日：每個交易日收市 (15:30) 檢查一次訊號。每小時：每個小時 bar 都檢查一次訊號，"
-        "有 BUY／SELL 訊號嗰支 bar 就落單，唔使等收市；冇訊號嗰陣就算價郁咗都唔會落單。",
+        help="每日：每個交易日收市 (15:30) 檢查一次訊號。每小時：每個小時 bar 都檢查一次，"
+        "但同一隻股票同一個交易日只會執行一次動作（訊號係日線級，唔會重複減碼）。",
     )
     freq = "H" if freq_label == "每小時" else "D"
     if freq == "H":
@@ -1417,7 +1426,7 @@ def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
         return
     st.caption(f"日線數據：{len(full)} 行，{full.index[0].date()} → {full.index[-1].date()}。")
     st.markdown("**買賣規則：最新 BOLL + 葛蘭碧動作（2025 年回測用呢套）**")
-    trade_latest = tr.latest_trade_rules(full)
+    trade_latest = tr.latest_trade_rules(full, volume=du.load_locked_volume(force_mock=config.force_mock))
     with st.container(border=True):
         st.dataframe(
             trade_latest.style.format({"close": "{:.2f}", "BOLL_upper": "{:.2f}", "BOLL_mid": "{:.2f}", "BOLL_lower": "{:.2f}", "%B": "{:.2f}", "MA20": "{:.2f}", "DIF": "{:.2f}", "DEA": "{:.2f}"}),

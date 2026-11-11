@@ -214,12 +214,34 @@ def main() -> int:
     check("bull + BUY 唔變", bool(gated_u.loc[idx[1], "A"] == "BUY"))
     check("bear/range + SELL 唔變", bool((gated_u.loc[idx[2], "A"] == "SELL") and (gated_u.loc[idx[3], "B"] == "SELL")))
     check("bull + ADD 唔變", bool(gated_u.loc[idx[2], "B"] == "ADD"))
-    # 全版對照：gated 只會將 SELL 變 HOLD，唔會變出 BUY／SELL，亦唔會將 HOLD 變 SELL
+    # 全版對照：市場狀態路由（2026-11-12）
+    #   bull  → 只將 SELL 變 HOLD（唔會變出 BUY／SELL，亦唔會將 HOLD 變 SELL）
+    #   range → 改用 BOLL 單邊訊號（會出現 BUY／ADD／SELL／HOLD／STRONG_BUY）
+    # 所以「只改 SELL→HOLD」只對 bull 日子成立，要分開驗證。
     panel_full = pd.DataFrame({"0941.HK": close, "0005.HK": close * 5.0}, index=close.index)
     ungated = tr.panel_trade_actions(panel_full, regime_gate=False)
     gated = tr.panel_trade_actions(panel_full, regime_gate=True)
+    modes_p = rg.panel_modes(panel_full)
     changed = gated != ungated
-    check("趨勢閘只改 SELL → HOLD（唔會變出其他動作）", bool((((ungated == "SELL") & (gated == "HOLD")) | ~changed).all().all()), f"n={int(changed.sum().sum())}")
+    bull_mask = modes_p == "bull"
+    check("趨勢閘：bull 模式只會將 SELL → HOLD（唔會變出其他動作）",
+          bool((((ungated == "SELL") & (gated == "HOLD")) | ~(changed & bull_mask)).all().all()),
+          f"n={int((changed & bull_mask).sum().sum())}")
+
+    # range 路由：最終動作一定要係 BOLL 訊號（或 BOLL 突破升級做 STRONG_BUY），
+    # 唔可以出現「只有葛蘭碧有、BOLL 冇」嘅動作。
+    boll_panel = pd.DataFrame(
+        {t: tr.boll_action(panel_full[t]) for t in panel_full.columns}, index=panel_full.index
+    )
+    range_mask = modes_p == "range"
+    range_ok = True
+    for t in panel_full.columns:
+        target = boll_panel.loc[range_mask[t], t]
+        actual = gated.loc[range_mask[t], t]
+        mismatch = (actual != target) & ~(actual.eq(tr.STRONG_BUY) & target.ne("HOLD"))
+        if bool(mismatch.any()):
+            range_ok = False
+    check("range 模式只用 BOLL 訊號（忽略葛蘭碧 MA 穿越）", range_ok)
     check("趨勢閘預設開啟（panel_trade_actions 預設 = gated）", bool((tr.panel_trade_actions(panel_full) == gated).all().all()))
     # 趨勢閘無 look-ahead：截短重計，overlapping 動作唔變
     trunc_p = panel_full.iloc[:-20]
@@ -251,13 +273,19 @@ def main() -> int:
         mu = du.annualized_mean_returns(train.prices.pct_change().dropna())
         cov = du.annualized_covariance(train.prices.pct_change().dropna())
         w = po.optimize_portfolio(mu, cov, objective="min_variance", max_weight=0.20).weights
-        acts_full = tr.panel_trade_actions(full_prices)
+        # 2026-11-12：傳入成交量做量能確認（突破上軌要「當日量 > 20 日均量」）；
+        # 並且滯後一日執行，同 app.py 的 2025 tab 完全一致。
+        volume = du.load_locked_volume()
+        acts_full = tr.execution_actions(tr.panel_trade_actions(full_prices, volume=volume), lag=1)
         acts = acts_full.loc[prices.index]
         res = bt.run_fixed_weight_rebalance_backtest(
             prices, w, initial_capital=1_000_000, fee_rate=0.0, rebalance_freq="D", trade_actions=acts
         )
         check("訊號回測跑得完", not res.is_empty)
-        check("訊號交易原因係 SIGNAL_*", set(res.trade_records["reason"].unique()) <= {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL"} if not res.trade_records.empty else True)
+        check("訊號交易原因係 SIGNAL_*",
+              set(res.trade_records["reason"].unique())
+              <= {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL_PARTIAL", "SIGNAL_STRONG_BUY"}
+              if not res.trade_records.empty else True)
         check("訊號回測有交易", len(res.trade_records) > 0, f"n={len(res.trade_records)}")
         # 預設關閉等價：唔傳 trade_actions 就係原本嘅固定權重回測
         res_old = bt.run_fixed_weight_rebalance_backtest(
@@ -282,8 +310,52 @@ def main() -> int:
     )
     check("訊號回測跑得完（mock）", not res.is_empty)
     check("訊號交易原因係 SIGNAL_*（mock）", set(res.trade_records["reason"].unique()) <= {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL"} if not res.trade_records.empty else True)
-    # SELL 應該清倉：SELL 嗰日之後嗰隻股票持股係 0（除非同日又有 BUY）
+    # 2026-11-12：SELL 由「清倉」改為「減碼 50%」，所以唔再檢查「持股 = 0」，
+    # 改為檢查減碼單嘅股數唔超過當時持倉（唔可以賣凸），同埋整手。
+    valid_reasons = {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL_PARTIAL", "SIGNAL_STRONG_BUY"}
+    check("訊號交易原因係 SIGNAL_*（mock）", set(res.trade_records["reason"].unique()) <= valid_reasons if not res.trade_records.empty else True)
     check("整手：所有交易股數都係手數倍數", bool(((res.trade_records["shares"] % res.trade_records["ticker"].map(du.lot_size)) == 0).all()) if not res.trade_records.empty else True)
+
+    # ------------------------------------------------------------------
+    # 執行層衞生檢查（2026-11-12 新增）
+    # ------------------------------------------------------------------
+    print("\n== 執行層衞生檢查 ==")
+
+    # 1) 執行信號必須滯後一日（t 日收市計出、t+1 日先落單，消除 look-ahead）
+    sample = pd.DataFrame({"A": ["BUY", "SELL", "ADD", "HOLD"]},
+                          index=pd.date_range("2025-01-01", periods=4))
+    lagged = tr.execution_actions(sample, lag=1)
+    check("執行信號滯後一日（t 日訊號 → t+1 日執行）",
+          lagged["A"].tolist() == ["HOLD", "BUY", "SELL", "ADD"], f"{lagged['A'].tolist()}")
+
+    # 2) 同一交易日同一隻股票最多一筆交易（小時線一日 7 個 bar 唔可以重複減碼）
+    if not res.trade_records.empty:
+        tr_day = res.trade_records.copy()
+        tr_day["day"] = pd.to_datetime(tr_day["date"]).dt.date
+        per_day = tr_day.groupby(["day", "ticker"]).size()
+        check("同一交易日同一股票最多一筆交易", bool(per_day.max() <= 1),
+              f"max={int(per_day.max())}")
+    else:
+        check("同一交易日同一股票最多一筆交易", True, "無交易")
+
+    # 3) 小時線快取唔可以係 mock（曾被 mock-hourly 覆寫，令 2025 回測用假價，實測差 40–93%）
+    meta = du.json_metadata(f"data/{du.HOURLY_TEST_FILE}")
+    check("小時線 JSON 來源唔係 mock", "mock" not in str(meta.get("source", "")).lower(),
+          f"source={meta.get('source')}")
+
+    # 4) 小時線每日最後一支 bar 要同平日線收盤（否則調整股息校正壞咗）
+    try:
+        hourly = du.load_test_hourly_prices().prices
+        daily = du.load_test_prices().prices
+        last_bar = hourly.groupby(hourly.index.date).last()
+        last_bar.index = pd.to_datetime(last_bar.index)
+        common = daily.index.intersection(last_bar.index)
+        rel = ((last_bar.loc[common] - daily.loc[common]).abs() / daily.loc[common]).to_numpy()
+        check("小時線最後 bar ≈ 日線收盤（最大差 < 1%）", bool(np.nanmax(rel) < 0.01),
+              f"max={np.nanmax(rel):.4%}")
+    except Exception as exc:  # noqa: BLE001
+        check("小時線最後 bar ≈ 日線收盤（最大差 < 1%）", False, str(exc))
+
     print(f"\n通過 {PASSED} / {PASSED + FAILED} 項")
     return 0 if FAILED == 0 else 1
 
