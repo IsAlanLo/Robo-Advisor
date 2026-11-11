@@ -72,6 +72,17 @@ def load_ml_predictions(prices: pd.DataFrame) -> ml.MLPredictions:
     return ml.predict_annual_returns(prices)
 
 
+@st.cache_data(show_spinner=False)
+def _cached_2025_backtest(weights, test_prices, initial_capital, fee_rate, rebalance_freq):
+    """快取 2025 年固定權重回測結果：結果只由（權重、測試價、本金、手續費、再平衡頻率）決定，
+    拖動畫面日期 slider 嗰陣唔使重跑回測，個 slider 先至唔會 lag。"""
+    return bt.run_fixed_weight_rebalance_backtest(
+        test_prices, weights,
+        initial_capital=initial_capital, fee_rate=fee_rate,
+        rebalance_freq=rebalance_freq,
+    )
+
+
 @st.cache_data(show_spinner="正在模擬持倉與交易明細…", ttl=3600)
 def load_backtest(
     prices: pd.DataFrame,
@@ -157,7 +168,7 @@ def render_sidebar() -> SidebarConfig:
         st.divider()
         st.subheader("📋 投資記錄設定")
         # 2026-11-11 使用者鎖定：初始資金 HK$1,000,000、每日再平衡，側邊欄唔可以再改。
-        st.info("🔒 已鎖定：初始資金 **HK$1,000,000**｜**每日**再平衡（每個交易日收市檢查一次）。")
+        st.info("🔒 已鎖定：初始資金 **HK$1,000,000**｜**每日**再平衡（每個交易日收市檢查一次）；2025 年回測可以喺嗰個 tab 改做**每小時**，但買賣一樣要符合規則（權重偏離超過半手先落單）。")
 
         st.divider()
         if st.session_state.get("assessment_done"):
@@ -189,10 +200,10 @@ def render_data_source_banner(data: du.MarketData) -> None:
         )
     elif data.source == "json":
         st.success("✅ 數據來源：`data/train_prices_2020_2024.json`"
-                   "（由 `download_data.py` 用富途 OpenAPI 下載，2020-01-01 → 2024-12-31，"
+                   "（由 `download_data.py` 用 yfinance 下載，2020-01-01 → 2024-12-31，"
                    "已調整股息與拆股）。")
     else:
-        st.success("✅ 數據來源：富途 OpenAPI 日線收盤價（K_DAY，QFQ 前復權，已調整股息與拆股）。")
+        st.success("✅ 數據來源：yfinance 日線收盤價（auto_adjust=True，已調整股息與拆股）。")
 
     for message in data.messages:
         st.caption(f"• {message}")
@@ -581,27 +592,44 @@ def render_2025_backtest(
     ml_predictions: ml.MLPredictions | None,
     config: SidebarConfig,
 ) -> None:
-    """2025 年樣本外回測 tab：回測區間固定 2025-01-01 → 2025-12-31，每月再平衡。
+    """2025 年樣本外回測 tab：回測區間固定 2025-01-01 → 2025-12-31。
 
     點解要獨立一個 tab：舊版「投資記錄」tab 嘅回測只係用訓練期價格
     (2020-01-01 → 2024-12-31，實際 2021-07-07 → 2024-12-31) 跑，
     所以喺嗰度將交易記錄篩選日期改做 2025 年，一定係「沒有符合篩選條件
     的交易記錄」—— 唔係篩選壞咗，係嗰個回測入面根本冇 2025 年嘅交易。
     呢個 tab 先至係真正跑 2025 年：權重由訓練期計出，成個 2025 年都唔變，
-    每個交易日收市將持倉拉返去嗰個權重；2025 年價格只用嚟成交、
-    計市值同決定買賣股數，唔會用嚟重新計權重。
+    再平衡頻率可以揀每日（每個交易日收市）或者每小時（每個小時 bar 都檢查一次）；
+    大前提係買賣一定要符合規則（權重偏離超過半手先落單）——頻率只係決定幾時檢查，
+    唔會改變買賣規則。2025 年價格只用嚟成交、計市值同決定買賣股數，唔會用嚟重新計權重。
     """
     st.subheader("📅 2025 年樣本外回測")
     st.caption(
-        "回測區間已鎖定 **2025-01-01 → 2025-12-31**，**每日再平衡**（已鎖定），**用小時數據** "
+        "回測區間已鎖定 **2025-01-01 → 2025-12-31**，**用小時數據** "
         "（每交易日約 7 個小時 bar）。"
         "權重由訓練期日線 (2020-01-01 → 2024-12-31) 計出，成個 2025 年都唔變；"
         "2025 年第一個小時 bar (2025-01-02 09:30) 用 HK$1,000,000 新資金按嗰個權重買入整手（唔可以買碎股），"
-        "之後每個交易日收市 (15:30) 拉返去同一權重；"
+        "之後按下面揀嘅再平衡頻率檢查，**大前提係買賣一定要符合規則（權重偏離超過半手先落單）**；"
         "2025 年數據絕對唔用嚟訓練，亦唔會用嚟重新計權重。"
         "小時線已用日線調整價校正股息，否則回報會低估約 6 個百分點。"
         "假設全部資金買股票（唔主動揸現金）。"
     )
+    freq_label = st.radio(
+        "再平衡頻率",
+        ["每日", "每小時"],
+        index=1,
+        horizontal=True,
+        key="bt2025_freq",
+        help="每日：每個交易日收市 (15:30) 檢查一次。每小時：每個小時 bar 都檢查一次，"
+        "權重偏離超過半手先落單——例如 0005.HK 朝早 80.5、晏晝升到 85.5，"
+        "權重偏離夠大就會喺 13:00 嗰支 bar 賣，唔使等收市；但如果偏離唔夠半手，"
+        "就算價郁咗都唔會落單。",
+    )
+    freq = "H" if freq_label == "每小時" else "D"
+    if freq == "H":
+        st.caption("每小時再平衡：每個小時 bar 都檢查一次，但**買賣一定要符合規則**——權重偏離超過半手先落單，唔係每小時都一定有交易。")
+    else:
+        st.caption("每日再平衡：每個交易日收市 (15:30) 檢查一次，權重偏離超過半手先落單。")
     if not st.session_state.get("assessment_done"):
         st.info("📋 請先在「🎯 風險問卷與推薦組合」提交風險問卷，系統會用你的風險等級跑 2025 年回測。")
         return
@@ -615,7 +643,7 @@ def render_2025_backtest(
     )
     try:
         # V2: 2025 年回測用小時線 (data/test_prices_2025_hourly.json，1,710 個小時 bar)，
-        # 訓練繼續用日線。小時線同日線都係富途 QFQ 同一個調整口徑，唔使再校正。
+        # 訓練繼續用日線。小時線係 yfinance 1h raw 價，用日線調整價逐日校正股息（見 data_utils）。
         test_data = du.load_test_hourly_prices(force_mock=config.force_mock)
         test_prices = test_data.prices
     except Exception as exc:  # noqa: BLE001
@@ -626,10 +654,10 @@ def render_2025_backtest(
         return
     st.caption(f"小時數據：{len(test_prices)} 個小時 bar，{test_data.start} → {test_data.end}。")
 
-    result = bt.run_fixed_weight_rebalance_backtest(
-        test_prices, result_opt.weights,
+    result = _cached_2025_backtest(
+        result_opt.weights, test_prices,
         initial_capital=config.initial_capital, fee_rate=config.fee_rate,
-        rebalance_freq=config.rebalance_freq,
+        rebalance_freq=freq,
     )
     metrics = result.metrics
     c1, c2, c3, c4 = st.columns(4)
@@ -662,8 +690,35 @@ def render_2025_backtest(
             verdict = f"2025 年全年：組合 {port_ret:+.2%}，恆指 {hsi_ret:+.2%}，**恆指跑贏組合 {abs(diff_pp):.1f} 個百分點**。"
         st.caption(
             verdict + "兩條線都由 2025 年 1 月 2 日 0% 起計。Y 軸唔係死板噉由 0% 開始，"
-            "因為 2025 年 4 月組合同恆指都跌穿過 0%，鎖死 0% 會將嗰段跌幅裁走。恆指數據嚟自富途 HK.800000"
+            "因為 2025 年 4 月組合同恆指都跌穿過 0%，鎖死 0% 會將嗰段跌幅裁走。恆指數據嚟自 yfinance ^HSI"
             "（2025-01-02 收 19,623.32 → 2025-12-31 收 25,630.54），已存喺 data/hsi_2025.json。"
+        )
+
+        # --- 動畫版組合 vs 恆指：撳 ▶ 播放，逐日畫出全年走勢；拖 Streamlit 日期 slider 可以跳去任何一日 ---
+        st.markdown("#### 🎬 每日組合累計回報 vs 恆生指數（2025 年動畫）")
+        # 每日收市日期（交易日先有，唔係日曆日）；slider 預設第一日（2025-01-02），圖一開只係起點，
+        # 撳 ▶ 先會由頭播到尾——預設最後一日嗰陣，圖已經喺尾格，撳 ▶（由而家嗰格繼續）會即刻完，睇落似播唔到
+        anim_dates = pd.to_datetime(
+            result.daily_portfolio.groupby(result.daily_portfolio.index.date).last().index
+        )
+        sel_date = st.select_slider(
+            "📅 日期（拖去任何一日，圖會畫到嗰日為止）",
+            options=[d.date() for d in anim_dates],
+            value=anim_dates[0].date(),
+            format_func=lambda d: d.strftime("%Y-%m-%d"),
+            key="vs_hsi_anim_date",
+        )
+        initial_idx = int(anim_dates.get_indexer([pd.to_datetime(sel_date)])[0])
+        anim_fig = pcharts.portfolio_vs_hsi_animated(
+            result.daily_portfolio, hsi, initial_index=initial_idx
+        )
+        st.plotly_chart(anim_fig, width="stretch")
+        st.caption(
+            "圖一開只係 2025 年 1 月 2 日（起點），撳右上角 **▶ 播放** 就會由頭播到 2025 年 12 月 31 日，"
+            "逐日畫出組合同恆指嘅累計回報，全年播完約 10 秒。撳 **⏸ 暫停** 停低之後再撳 ▶ 會由暫停嗰日繼續，"
+            "唔會跳返去頭；想由頭播就撳 **↺ 由頭播**。播完之後撳 ▶ 唔會郁（已經喺尾格），要撳 ↺ 由頭播先會重播。"
+            "拖上面條日期 slider 可以跳去任何一日睇嗰日嘅走勢，標題會顯示嗰日嘅組合／恆指回報。X 軸（全年）同 Y 軸固定，"
+            "播嗰陣條線唔會跳。想一次過睇全年走勢，請睇上面嗰張靜態圖。"
         )
     except Exception as exc:  # noqa: BLE001 - 恆指攞唔到就退返舊嘅 HKD 圖
         st.warning(f"恆指數據載入失敗（{type(exc).__name__}: {exc}），暫時只顯示組合市值。")
@@ -677,8 +732,8 @@ def render_2025_backtest(
     if trades.empty:
         st.info("2025 年回測期間沒有產生任何交易。")
     else:
-        freq_text = {"D": "每個交易日收市（15:30）", "M": "每月最後一個交易日",
-                     "Q": "每季最後一個交易日"}.get(config.rebalance_freq, "每個再平衡日")
+        freq_text = {"D": "每個交易日收市（15:30）", "H": "每個小時 bar（10:30／11:30／12:00／14:00／15:00／16:00）",
+                     "M": "每月最後一個交易日", "Q": "每季最後一個交易日"}.get(freq, "每個再平衡日")
         st.caption(
             f"{freq_text}將持倉拉返去訓練期權重。下面可以按日期、資產、方向篩選，預設就係成個 2025 年。"
             "留意：整手交易下，差距細過半手唔會觸發買賣，所以唔係每個再平衡日都有交易記錄。"
@@ -786,6 +841,36 @@ def render_2025_backtest(
                 "均線／BOLL／MACD 用 2020 年起嘅成段歷史計，日K 嘅 MA250 都出得到；圖本身只顯示 2025 年。"
                 "月K／年K 嘅長均線要多過現有數據先出得到（例如月K MA250 要 250 個月），出唔到唔係壞咗。"
             )
+        # --- K 線圖動畫 + 買賣點（同上面同一隻股票、同一個週期）---
+        st.markdown("#### 🎬 K 線圖動畫 + 買賣點（2025 年）")
+        anim_frame_dates = eda.kline_frame_dates(ohlc25_res, display_from="2025-01-01", display_to="2025-12-31")
+        if len(anim_frame_dates) == 1:
+            st.caption("年K 只有一支蠟燭，動畫唔使播；撳 ▶ 都只會顯示呢一支。")
+        sel_anim_date = st.select_slider(
+            "📅 日期（拖去任何一日，K 線會畫到嗰日為止，B／S 標記會喺交易嗰日出現）",
+            options=anim_frame_dates,
+            value=anim_frame_dates[0],
+            format_func=lambda d: d.strftime("%Y-%m-%d"),
+            key=f"kline2025_anim_date_{k25_ticker}_{k25_freq}",
+        )
+        anim_initial = anim_frame_dates.index(sel_anim_date)
+        st.plotly_chart(
+            eda.kline_animated(
+                ohlc25_res, k25_ticker, freq_label=k25_freq,
+                name=du.ASSET_UNIVERSE.get(k25_ticker, ""),
+                trades=trades, display_from="2025-01-01", display_to="2025-12-31",
+                initial_index=anim_initial,
+            ),
+            width="stretch",
+        )
+        st.caption(
+            "圖一開只係 2025 年 1 月 2 日（起點），撳右上角 **▶ 播放** 就會由頭播到尾，蠟燭逐格畫出，"
+            "B（買入）／S（賣出）標記會喺交易嗰格出現；撳 **⏸ 暫停** 停低之後再撳 ▶ 會由暫停嗰日繼續，唔會跳返去頭；"
+            "想由頭播就撳 **↺ 由頭播**。播完之後撳 ▶ 唔會郁（已經喺尾格），要撳 ↺ 由頭播先會重播。"
+            "拖上面條日期 slider 可以跳去任何一日睇嗰日嘅 K 線同買賣點。"
+            "小時K 動畫以週為步進（每日一格檔案太大，播起嚟會好慢），每格一次過出嗰星期 6 支×5 日嘅小時蠟燭。"
+            "均線／BOLL／MACD／成交量請睇上面嗰張靜態圖。"
+        )
     except Exception as exc:  # noqa: BLE001
         st.error(f"讀取 {k25_ticker} 嘅 K 線數據失敗：{exc}。請檢查網絡後重試。")
 
@@ -1147,7 +1232,7 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
         "似富途牛牛嘅互動 K 線：升 = 紅色，跌 = 綠色。滑鼠移到邊支蠟燭，"
         "就會自動顯示嗰日／嗰月／嗰年嘅開、高、低、收同成交量；X 軸只顯示交易日（跳過星期六／日同假期）。"
         "用滑鼠拖曳可以放大睇某段時間，雙擊還原。"
-        "OHLC 數據同收盤價一樣來自富途 OpenAPI（K_DAY，QFQ 前復權，已調整股息與拆股）。"
+        "OHLC 數據同收盤價一樣來自 yfinance（auto_adjust=True，已調整股息與拆股）。"
     )
     k_col1, k_col2 = st.columns([1, 1])
     with k_col1:

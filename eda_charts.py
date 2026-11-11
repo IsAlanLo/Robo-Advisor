@@ -184,6 +184,248 @@ def _period_candle_index(resampled_index, trade_date):
     return idx[pos]
 
 
+def _kline_frame_info(df):
+    """由已切片嘅 OHLC 計出動畫格數：返 (frame_labels, frame_end_pos, is_hourly)。
+    frame_labels 係每格嘅日期（Timestamp），frame_end_pos 係每格最後一支蠟燭嘅 iloc 位置。
+    日K／周K／月K／季K／年K：每支蠟燭一格；小時K：每週一格（檔案太大，每日一格會有 ~14 MB），
+    每格一次過出嗰星期嘅小時蠟燭。
+    """
+    is_hourly = bool(len(df) and ((df.index.hour != 0) | (df.index.minute != 0)).any())
+    if is_hourly:
+        frame_labels, frame_end_pos = [], []
+        for _, grp in df.groupby(df.index.to_period("W")):
+            last = grp.index.max()
+            frame_labels.append(last)
+            frame_end_pos.append(int(df.index.get_indexer([last])[0]))
+    else:
+        frame_labels = list(pd.to_datetime(df.index))
+        frame_end_pos = list(range(len(df)))
+    return frame_labels, frame_end_pos, is_hourly
+
+
+def kline_frame_dates(ohlc, display_from=None, display_to=None):
+    """動畫格嘅日期（Streamlit slider 用）：每格一個日期，小時K 係每週最後一個交易日，其他係每支蠟燭嘅日期。"""
+    import pandas as pd
+
+    df = ohlc.dropna(subset=["Close"]).copy()
+    if display_from is not None:
+        df = df[df.index >= pd.to_datetime(display_from)]
+    if display_to is not None:
+        df = df[df.index < pd.to_datetime(display_to) + pd.Timedelta(days=1)]
+    frame_labels, _, _ = _kline_frame_info(df)
+    return [d.date() for d in frame_labels]
+
+
+def kline_animated(
+    ohlc: pd.DataFrame,
+    ticker: str,
+    freq_label: str = "日K",
+    name: str = "",
+    trades: pd.DataFrame | None = None,
+    display_from: str | None = None,
+    display_to: str | None = None,
+    frame_ms: int | None = None,
+    initial_index: int | None = None,
+) -> "go.Figure":
+    """動畫版 K 線圖 + 買賣點：Plotly frames + 播放掣，蠟燭逐格畫出，B／S 標記喺交易嗰格出現。
+
+    - 格數：日K／周K／月K／季K／年K 每支蠟燭一格（日K 246 格）；小時K 每週一格（52 格），
+      每格一次過出嗰星期嘅小時蠟燭（檔案太大，每日一格會有 ~14 MB）。
+    - 撳 ▶ 播放會由而家停嗰格繼續播（fromcurrent=True）：暫停之後撳佢會由暫停嗰日繼續，
+      唔會跳返去頭。想由 2025-01-02 由頭播就撳 ↺ 由頭播（fromcurrent=False）。播完之後
+      撳 ▶ 唔會郁（已經喺尾格），要撳 ↺ 由頭播先會重播。
+    - 拖動日期唔用 Plotly 內置時間軸（喺 Streamlit 入面拖唔郁），改用 app 嘅 Streamlit
+      日期 slider；initial_index 就係嗰個 slider 揀嘅格，圖一開就畫到嗰格為止。
+    - 每格嘅標題會更新做嗰格日期同到嗰刻為止嘅 B／S 數目。
+    - X 軸（全年）同 Y 軸（全年最高／最低加位）固定，唔會隨住播而縮放。
+    - 均線／BOLL／MACD／成交量唔喺動畫圖入面（請睇上面嗰張靜態圖），動畫圖只畫蠟燭 + B／S，
+      等個圖唔會太大、播得順。
+    - 小時線輸入會先重抽樣做每日收市嘅問題唔存在：呢度直接用返傳入嘅 OHLC（已經係所選週期）。
+    """
+    import bisect
+
+    import plotly.graph_objects as go
+
+    df_full = ohlc.dropna(subset=["Close"]).copy()
+    df = df_full
+    if display_from is not None:
+        df = df[df.index >= pd.to_datetime(display_from)]
+    if display_to is not None:
+        df = df[df.index < pd.to_datetime(display_to) + pd.Timedelta(days=1)]
+    if df.empty:
+        raise ValueError("沒有 K 線數據")
+    frame_labels, frame_end_pos, is_hourly = _kline_frame_info(df)
+    n_frames = len(frame_labels)
+    if frame_ms is None:
+        # 全年播完約 10 秒，唔會太快或太慢
+        frame_ms = min(500, max(30, 10000 // max(n_frames, 1)))
+    if initial_index is None:
+        initial_index = n_frames - 1
+    initial_index = max(0, min(int(initial_index), n_frames - 1))
+
+    price_range = float(df["High"].max() - df["Low"].min()) or 1.0
+    y_lo = float(df["Low"].min()) - 0.06 * price_range
+    y_hi = float(df["High"].max()) + 0.06 * price_range
+    x_fmt = "%Y-%m-%d %H:%M" if is_hourly else "%Y-%m-%d"
+
+    # --- B／S 標記：先按（蠟燭，方向）分組（同靜態圖一樣），再計每組屬於邊格 ---
+    markers = []  # (frame_idx, candle_date, side, y, hover_text)
+    if trades is not None and not trades.empty and "ticker" in trades.columns:
+        sub = trades[trades["ticker"] == ticker]
+        grouped: dict[tuple, list[str]] = {}
+        for row in sub.itertuples():
+            candle_date = _period_candle_index(df.index, row.date)
+            if candle_date is None or candle_date not in df.index:
+                continue
+            side = str(row.side).upper()
+            key = (candle_date, side)
+            grouped.setdefault(key, []).append(
+                f"{pd.to_datetime(row.date).strftime('%Y-%m-%d %H:%M')} "
+                f"{'買入' if side == 'BUY' else '賣出'} {int(row.shares):,} 股 @ {float(row.price):.2f}"
+                f"（HK${float(row.amount):,.2f}）"
+            )
+        for (candle_date, side), lines in grouped.items():
+            is_buy = side == "BUY"
+            y = float(df.loc[candle_date, "Low"]) - 0.02 * price_range if is_buy else \
+                float(df.loc[candle_date, "High"]) + 0.02 * price_range
+            pos = int(df.index.get_indexer([candle_date])[0])
+            # 第一格包埋呢支蠟燭（frame_end_pos 係遞增）
+            fidx = bisect.bisect_left(frame_end_pos, pos)
+            if fidx >= n_frames:
+                continue
+            markers.append((fidx, candle_date, side, y, "<br>".join(lines)))
+    # 交易文字綁喺蠟燭上面（同 kline_figure 一樣：hovermode="x unified" 會將最近嗰個
+    # B/S 標記拉入任何 tooltip，日期對唔上；標記本身 hoverinfo="skip"，見 _traces）。
+    trade_text_by_candle: dict = {}
+    if trades is not None and not trades.empty and "ticker" in trades.columns:
+        _sub = trades[trades["ticker"] == ticker]
+        if not _sub.empty:
+            _grouped: dict[tuple, list[str]] = {}
+            for _row in _sub.itertuples():
+                _cd = _period_candle_index(df.index, _row.date)
+                if _cd is None or _cd not in df.index:
+                    continue
+                _side = str(_row.side).upper()
+                _grouped.setdefault((_cd, _side), []).append(
+                    f"{pd.to_datetime(_row.date).strftime('%Y-%m-%d %H:%M')} "
+                    f"{'買入' if _side == 'BUY' else '賣出'} {int(_row.shares):,} 股 @ {float(_row.price):.2f}"
+                    f"（HK${float(_row.amount):,.2f}）"
+                )
+            for (_cd, _side), _lines in _grouped.items():
+                _prev = trade_text_by_candle.get(_cd, "")
+                _joined = "<br>".join(_lines)
+                trade_text_by_candle[_cd] = (_prev + "<br>" + _joined) if _prev else ("<br>" + _joined)
+
+    def _title(i: int) -> str:
+        d = frame_labels[i].strftime("%Y-%m-%d")
+        n_b = sum(1 for m in markers if m[0] <= i and m[2] == "BUY")
+        n_s = sum(1 for m in markers if m[0] <= i and m[2] == "SELL")
+        return f"{ticker} {name} {freq_label} — {d} | B {n_b} · S {n_s}".strip()
+
+    def _traces(i: int) -> list:
+        end = frame_end_pos[i]
+        sub = df.iloc[:end + 1]
+        # 交易文字綁喺蠟燭上面（同 kline_figure 一樣嘅原因：hovermode="x unified"
+        # 會將最近嗰個 B/S 標記拉入任何 tooltip，日期對唔上；標記本身 hoverinfo="skip"）。
+        sub_trade = [trade_text_by_candle.get(_d, "") for _d in sub.index]
+        traces = [
+            go.Candlestick(
+                x=sub.index, open=sub["Open"], high=sub["High"], low=sub["Low"],
+                close=sub["Close"], name="K 線",
+                increasing_line_color="#ef5350", increasing_fillcolor="#ef5350",
+                decreasing_line_color="#26a69a", decreasing_fillcolor="#26a69a",
+                customdata=sub_trade,
+                hovertemplate=(
+                    f"日期：%{{x|{x_fmt}}}<br>開：%{{open:.2f}}<br>高：%{{high:.2f}}"
+                    f"<br>低：%{{low:.2f}}<br>收：%{{close:.2f}}%{{customdata}}<extra></extra>"
+                ),
+            ),
+        ]
+        for side, color, letter in (("BUY", "#43a047", "B"), ("SELL", "#e53935", "S")):
+            pts = [m for m in markers if m[0] <= i and m[2] == side]
+            traces.append(go.Scatter(
+                x=[m[1] for m in pts], y=[m[3] for m in pts],
+                mode="markers+text",
+                text=[letter] * len(pts), textposition="middle center",
+                textfont=dict(color="white", size=11),
+                marker=dict(size=20, color=color, line=dict(color="white", width=1)),
+                name="買入" if side == "BUY" else "賣出", showlegend=False,
+                hoverinfo="skip",
+            ))
+        return traces
+
+    frames = []
+    for i in range(n_frames):
+        frames.append(go.Frame(
+            data=_traces(i),
+            name=frame_labels[i].strftime("%Y-%m-%d"),
+            layout=go.Layout(title=dict(text=_title(i), x=0, xanchor="left",
+                                        font=dict(color="#e0e0e0", size=15))),
+        ))
+
+    rangebreaks = [
+        dict(bounds=["sat", "mon"]),
+        dict(values=[
+            "2025-01-01", "2025-01-29", "2025-01-30", "2025-01-31",
+            "2025-04-04", "2025-04-18", "2025-04-21",
+            "2025-05-01", "2025-05-05", "2025-07-01",
+            "2025-10-01", "2025-10-07", "2025-10-29",
+            "2025-12-25", "2025-12-26",
+        ]),
+    ]
+    if is_hourly:
+        rangebreaks.append(dict(bounds=[16.5, 9.5], pattern="hour"))
+        rangebreaks.append(dict(bounds=[12.5, 13], pattern="hour"))
+
+    fig = go.Figure(
+        data=_traces(initial_index),
+        frames=frames,
+        layout=go.Layout(
+            title=dict(text=_title(initial_index), x=0, xanchor="left",
+                       font=dict(color="#e0e0e0", size=15)),
+            template="plotly_dark",
+            paper_bgcolor="#171717", plot_bgcolor="#171717",
+            font=dict(color="#c8c8c8"),
+            hovermode="x unified",
+            hoverlabel=dict(bgcolor="#262626", bordercolor="#444444", font=dict(color="#ffffff")),
+            height=560,
+            margin=dict(l=20, r=60, t=90, b=40),
+            legend=dict(orientation="h", y=1.02, x=0, font=dict(color="#c8c8c8")),
+            xaxis=dict(range=[df.index[0], df.index[-1]], rangebreaks=rangebreaks,
+                       gridcolor="rgba(255,255,255,0.07)", zeroline=False),
+            yaxis=dict(range=[y_lo, y_hi], title_text="價格 (HKD)", side="right",
+                       gridcolor="rgba(255,255,255,0.07)", zeroline=False),
+            updatemenus=[
+                dict(
+                    type="buttons", showactive=False,
+                    y=1.12, x=1.0, xanchor="right", yanchor="top",
+                    buttons=[
+                        dict(
+                            label="▶ 播放", method="animate",
+                            args=[None, {"frame": {"duration": frame_ms, "redraw": True},
+                                        "fromcurrent": True,
+                                        "transition": {"duration": 0}}],
+                        ),
+                        dict(
+                            label="⏸ 暫停", method="animate",
+                            args=[[None], {"frame": {"duration": 0, "redraw": False},
+                                            "mode": "immediate",
+                                            "transition": {"duration": 0}}],
+                        ),
+                        dict(
+                            label="↺ 由頭播", method="animate",
+                            args=[None, {"frame": {"duration": frame_ms, "redraw": True},
+                                        "fromcurrent": False,
+                                        "transition": {"duration": 0}}],
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    )
+    return fig
+
+
 def kline_figure(
     ohlc: pd.DataFrame,
     ticker: str,
@@ -235,6 +477,32 @@ def kline_figure(
     heights = [0.72] + ([0.28] if has_vol else []) + ([0.28] if show_macd else [])
     if show_macd and has_vol:
         heights = [0.60, 0.12, 0.28]
+    # --- 買賣點文字（綁喺蠟燭上面，唔係綁喺 B/S 標記上面）---
+    # 原因：hovermode="x unified" 會將每個 trace 離滑鼠最近嗰點都拉入同一個 tooltip，
+    # B/S 標記得返幾點，hover 邊支蠟燭都會顯示最近嗰個標記嘅交易（例如 hover 1 月 27 號
+    # 嗰支蠟燭，tooltip 底都會出「2025-02-06 16:00 賣出」——日期對唔上，令人誤會）。
+    # 修正：交易文字經 customdata 綁喺嗰支蠟燭本身，hover 邊支蠟燭先出嗰支嘅交易；
+    # B/S 標記本身設 hoverinfo="skip"（淨係視覺標記，唔再出 tooltip）。
+    trade_text_by_candle: dict = {}
+    if trades is not None and not trades.empty and "ticker" in trades.columns:
+        _sub = trades[trades["ticker"] == ticker]
+        if not _sub.empty:
+            _grouped: dict[tuple, list[str]] = {}
+            for _row in _sub.itertuples():
+                _cd = _period_candle_index(df.index, _row.date)
+                if _cd is None or _cd not in df.index:
+                    continue
+                _side = str(_row.side).upper()
+                _grouped.setdefault((_cd, _side), []).append(
+                    f"{pd.to_datetime(_row.date).strftime('%Y-%m-%d %H:%M')} "
+                    f"{'買入' if _side == 'BUY' else '賣出'} {int(_row.shares):,} 股 @ {float(_row.price):.2f}"
+                    f"（HK${float(_row.amount):,.2f}）"
+                )
+            for (_cd, _side), _lines in _grouped.items():
+                _prev = trade_text_by_candle.get(_cd, "")
+                _joined = "<br>".join(_lines)
+                trade_text_by_candle[_cd] = (_prev + "<br>" + _joined) if _prev else ("<br>" + _joined)
+    trade_customdata = [trade_text_by_candle.get(_d, "") for _d in df.index]
     fig = make_subplots(
         rows=n_rows, cols=1, shared_xaxes=True, vertical_spacing=0.06,
         row_heights=heights,
@@ -245,9 +513,10 @@ def kline_figure(
             close=df["Close"], name="K 線",
             increasing_line_color="#ef5350", increasing_fillcolor="#ef5350",
             decreasing_line_color="#26a69a", decreasing_fillcolor="#26a69a",
+            customdata=trade_customdata,
             hovertemplate=(
                 f"日期：%{{x|{x_fmt}}}<br>開：%{{open:.2f}}<br>高：%{{high:.2f}}"
-                f"<br>低：%{{low:.2f}}<br>收：%{{close:.2f}}<extra></extra>"
+                f"<br>低：%{{low:.2f}}<br>收：%{{close:.2f}}%{{customdata}}<extra></extra>"
             ),
         ),
         row=1, col=1,
@@ -315,6 +584,8 @@ def kline_figure(
                 is_buy = side == "BUY"
                 y = float(df.loc[candle_date, "Low"]) - 0.02 * price_range if is_buy else \
                     float(df.loc[candle_date, "High"]) + 0.02 * price_range
+                # hoverinfo="skip"：交易文字已經綁喺蠟燭嘅 customdata（見上面），
+                # 標記本身唔再出 tooltip，否則 "x unified" 會將最近嗰個標記拉入任何 tooltip。
                 fig.add_trace(
                     go.Scatter(
                         x=[candle_date], y=[y], mode="markers+text",
@@ -323,7 +594,7 @@ def kline_figure(
                         marker=dict(size=20, color="#43a047" if is_buy else "#e53935",
                                     line=dict(color="white", width=1)),
                         name="買入" if is_buy else "賣出", showlegend=False,
-                        hovertemplate="<br>".join(lines) + "<extra></extra>",
+                        hoverinfo="skip",
                     ),
                     row=1, col=1,
                 )

@@ -314,6 +314,139 @@ def portfolio_vs_hsi_chart(
     return fig
 
 
+def portfolio_vs_hsi_animated(
+    daily_portfolio: pd.DataFrame,
+    hsi_prices: pd.Series,
+    frame_ms: int = 40,
+    title: str = "組合 vs 恆指（2025 年動畫）",
+    initial_index: int | None = None,
+) -> "go.Figure":
+    """動畫版組合 vs 恆指：Plotly frames + 播放掣，似一條片咁由 2025-01-02
+    逐日畫到 2025-12-31（同靜態版 portfolio_vs_hsi_chart 一樣，兩條線都係累計回報 %，
+    由 2025 年第一個交易日 0% 起計）。
+
+    - 每個交易日一格（2025 年共 246 格），每格 40ms，全年播完約 10 秒。
+    - 撳 ▶ 播放會由而家停嗰格繼續播（fromcurrent=True）：暫停之後撳佢會由暫停嗰日繼續，
+      唔會跳返去頭。想由 2025-01-02 由頭播就撳 ↺ 由頭播（fromcurrent=False）。播完之後
+      撳 ▶ 唔會郁（已經喺尾格），要撳 ↺ 由頭播先會重播。
+    - 拖動日期唔用 Plotly 內置時間軸（喺 Streamlit 入面拖唔郁），改用 app 嘅
+      Streamlit 日期 slider（可靠）；initial_index 就係嗰個 slider 揀嘅日子，
+      圖一開就畫到嗰日為止。app 嘅 slider 預設第一日（2025-01-02），圖一開只係起點，
+      撳 ▶ 先會由頭播到尾——預設最後一日嗰陣，圖已經喺尾格，撳 ▶（由而家嗰格繼續）
+      會即刻完，睇落似播唔到。
+    - 每格嘅標題會更新做嗰日日期同嗰日嘅組合／恆指累計回報。
+    - X 軸（全年）同 Y 軸（兩條線全段最低／最高）固定，唔會隨住播而縮放，條線先唔會跳。
+    - 小時線輸入會先重抽樣做每日收市（每日最後一枝），同指標計法一致。
+    - 播放掣放右上角，標題靠左，唔會再遮住標題同圖例。
+    """
+    import plotly.graph_objects as go
+
+    # --- 每日收市組合（小時線 → 每日最後一枝）同每日恆指，對齊到同一日 ---
+    dp = daily_portfolio.copy()
+    dp.index = pd.to_datetime(dp.index)
+    if len(dp) and ((dp.index.hour != 0) | (dp.index.minute != 0)).any():
+        dp = dp.groupby(dp.index.date).last()
+        dp.index = pd.to_datetime(dp.index)
+    total_value = dp["total_value"].to_numpy(dtype=float)
+    dates = pd.to_datetime(dp.index)
+    port_ret = total_value / total_value[0] - 1.0
+
+    hsi = pd.Series(hsi_prices, dtype=float).sort_index()
+    hsi_aligned = hsi.reindex(dates, method="ffill")
+    hsi_aligned = hsi_aligned.fillna(hsi.iloc[0])
+    hsi_ret = hsi_aligned.to_numpy(dtype=float) / float(hsi_aligned.iloc[0]) - 1.0
+
+    # --- Y 軸固定（同靜態版一樣：下限 min(0%, 最低點) - 2pp，上限最高點 + 2pp）---
+    lo = min(0.0, float(port_ret.min()), float(hsi_ret.min())) - 0.02
+    hi = max(float(port_ret.max()), float(hsi_ret.max())) + 0.02
+
+    if initial_index is None:
+        initial_index = len(dates) - 1
+    initial_index = max(0, min(int(initial_index), len(dates) - 1))
+
+    def _title(i: int) -> str:
+        return (
+            f"{title} — {dates[i].strftime('%Y-%m-%d')} | "
+            f"組合 {port_ret[i]:+.1%} | 恆指 {hsi_ret[i]:+.1%}"
+        )
+
+    def _traces(i: int) -> list:
+        n = i + 1
+        return [
+            go.Scatter(
+                x=dates[:n], y=port_ret[:n], mode="lines",
+                line=dict(color="#42a5f5", width=2.0), name="組合",
+                hovertemplate="日期：%{x|%Y-%m-%d}<br>組合：%{y:.1%}<extra></extra>",
+            ),
+            go.Scatter(
+                x=dates[:n], y=hsi_ret[:n], mode="lines",
+                line=dict(color="#ff9800", width=2.0, dash="dash"), name="恆指",
+                hovertemplate="日期：%{x|%Y-%m-%d}<br>恆指：%{y:.1%}<extra></extra>",
+            ),
+        ]
+
+    # --- 每個交易日一格，線畫到嗰日為止 ---
+    frames = []
+    for i in range(len(dates)):
+        frames.append(go.Frame(
+            data=_traces(i),
+            name=dates[i].strftime("%Y-%m-%d"),
+            layout=go.Layout(title=dict(text=_title(i), x=0, xanchor="left",
+                                        font=dict(color="#e0e0e0", size=15))),
+        ))
+
+    fig = go.Figure(
+        data=_traces(initial_index),
+        frames=frames,
+        layout=go.Layout(
+            title=dict(text=_title(initial_index), x=0, xanchor="left",
+                       font=dict(color="#e0e0e0", size=15)),
+            template="plotly_dark",
+            paper_bgcolor="#171717", plot_bgcolor="#171717",
+            font=dict(color="#c8c8c8"),
+            hovermode="x unified",
+            hoverlabel=dict(bgcolor="#262626", bordercolor="#444444", font=dict(color="#ffffff")),
+            height=560,
+            margin=dict(l=20, r=60, t=90, b=40),
+            legend=dict(orientation="h", y=1.02, x=0, font=dict(color="#c8c8c8")),
+            xaxis=dict(range=[dates[0], dates[-1]], gridcolor="rgba(255,255,255,0.07)", zeroline=False),
+            yaxis=dict(
+                range=[lo, hi], tickformat=".0%", title_text="累計回報",
+                side="right", gridcolor="rgba(255,255,255,0.07)", zeroline=False,
+            ),
+            updatemenus=[
+                dict(
+                    type="buttons", showactive=False,
+                    y=1.12, x=1.0, xanchor="right", yanchor="top",
+                    buttons=[
+                        dict(
+                            label="▶ 播放", method="animate",
+                            args=[None, {"frame": {"duration": frame_ms, "redraw": True},
+                                        "fromcurrent": True,
+                                        "transition": {"duration": 0}}],
+                        ),
+                        dict(
+                            label="⏸ 暫停", method="animate",
+                            args=[[None], {"frame": {"duration": 0, "redraw": False},
+                                            "mode": "immediate",
+                                            "transition": {"duration": 0}}],
+                        ),
+                        dict(
+                            label="↺ 由頭播", method="animate",
+                            args=[None, {"frame": {"duration": frame_ms, "redraw": True},
+                                        "fromcurrent": False,
+                                        "transition": {"duration": 0}}],
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    )
+    # 0% 參考線（似靜態版嗰條黑線）
+    fig.add_hline(y=0.0, line_color="#888888", line_width=0.8)
+    return fig
+
+
 def allocation_area_chart(
     daily_portfolio: pd.DataFrame,
     title: str = "Asset allocation over time (weights drift between rebalances)",

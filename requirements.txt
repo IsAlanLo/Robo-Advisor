@@ -7,11 +7,11 @@
 # 改為兼容範圍，並在 2026-11-10 用以下版本驗證過全部 4 個驗收腳本
 # (mock 模式)：streamlit 1.67.0 / pandas 3.1.1 /
 # numpy 2.5.4 / scipy 1.18.1 / scikit-learn 1.9.1 / matplotlib 3.11.2。
-# 2026-11-11 起數據源由 yfinance 轉做富途 OpenAPI：要另外裝 futu-api，
-# 並且要開住 OpenD (10.12.7208) 登入先可以下載數據。Python 建議 3.11–3.12。
+# 2026-11-11 返用 yfinance（之前短暫轉過富途，但富途 K_60M 小時線令 MA5 變階梯狀，
+# 真實 yfinance 小時線 MA5 平滑）。唔使裝 futu-api，唔使開 OpenD。Python 建議 3.11–3.12。
 
 streamlit>=1.32,<2
-futu-api>=10.9,<11  # 富途 OpenAPI Python SDK（要配合 OpenD 一齊用）
+yfinance>=0.2.40,<2  # Yahoo Finance 數據（日線 auto_adjust=True；小時線再用日線調整價校正）
 pandas>=2.0,<4
 numpy>=1.24,<3
 matplotlib>=3.7,<4

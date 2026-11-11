@@ -2,9 +2,9 @@
 
 設計原則
 --------
-* 只用富途 OpenAPI 抓日線 Close（K_DAY，AuType.QFQ 前復權，價格已按股息／拆股調整）。
-  2026-11-11 起唯一數據源，取代 yfinance：先開 OpenD 並登入富途戶口
-  （預設 127.0.0.1:11111），再跑 download_data.py。
+* 只用 yfinance 抓日線 Close（auto_adjust=True，價格已按股息／拆股調整）。
+  2026-11-11 返用 yfinance（之前短暫轉過富途，但富途 K_60M 小時線令 MA5 變階梯狀，
+  真實 yfinance 小時線 MA5 平滑——見 DATA_FLOW.md「小時K 均線 MA5」一節）。
 * 任何網絡或 API 異常都不會讓程式崩潰：自動回退到「可復現的模擬價格」，
   並以 source="mock" 明確標註，UI 會顯示「模擬數據」警告。
 * 對外只回傳純 pandas / numpy 物件，階段 2（Markowitz）與階段 3（ML）
@@ -13,7 +13,6 @@
 
 from __future__ import annotations
 
-import time
 import warnings
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
@@ -37,7 +36,7 @@ TEST_START = "2025-01-01"
 TEST_END = "2025-12-31"
 MIN_OBSERVATIONS = 60         # 少於此日數視為下載失敗，觸發 mock fallback
 
-# 固定資產池：股票代號（"1024.HK" 格式）-> 中文名稱。富途用另一種格式（HK.01024），見 yf_to_futu。
+# 固定資產池：股票代號（"1024.HK" 格式）-> 中文名稱。
 # 港股代碼必須是 4 位數字 + .HK（例如 0700.HK，不可寫成 700.HK）。
 ASSET_UNIVERSE: Dict[str, str] = {
     "1024.HK": "快手-W",
@@ -71,71 +70,43 @@ LOT_SIZES = {
 
 
 # ---------------------------------------------------------------------------
-# 富途 OpenAPI（2026-11-11 起唯一數據源，取代 yfinance）
+# yfinance（2026-11-11 返用 yfinance：富途 K_60M 小時線令 MA5 變階梯狀，
+# 真實 yfinance 小時線 MA5 平滑——見 DATA_FLOW.md「小時K 均線 MA5」一節）
 # ---------------------------------------------------------------------------
-# 用法：先跑 OpenD 並登入富途戶口（預設 127.0.0.1:11111），再跑 download_data.py。
-# 所有 K 線都用 AuType.QFQ（前復權），日線同小時線用同一個調整口徑，
-# 所以小時線唔使再用人手校正（yfinance 年代要 adjust_hourly_with_daily）。
-# 恆生指數代號 HK.800000。
-FUTU_HOST = "127.0.0.1"
-FUTU_PORT = 11111
-FUTU_HSI_CODE = "HK.800000"
+# 用法：直接上網抓，唔使開 OpenD。所有價格都用 auto_adjust=True（已調整股息／拆股）。
+# 小時線即使開咗 auto_adjust=True，返嚟嘅都係未調整股息嘅 raw 價，要用
+# adjust_hourly_with_daily() 用日線調整價逐日校正（見下面）。
+def _extract_close(raw: pd.DataFrame, tickers: Sequence[str]) -> pd.DataFrame:
+    """把 yfinance 的回傳值統一抽出「調整後收盤價」矩陣。
 
+    yfinance 多標的下載會回傳 MultiIndex 欄位（Price, Ticker）或（Ticker, Price），
+    不同版本行為不一致，這裡兩種都兼容。
+    """
+    if raw is None or len(raw) == 0:
+        raise ValueError("yfinance 回傳空 DataFrame")
 
-def yf_to_futu(ticker: str) -> str:
-    """代號轉換：1024.HK → HK.01024（5 位、前面補 0）。"""
-    code = str(ticker).split(".")[0]
-    return f"HK.{code:0>5}"
+    if isinstance(raw.columns, pd.MultiIndex):
+        level0 = set(map(str, raw.columns.get_level_values(0)))
+        level1 = set(map(str, raw.columns.get_level_values(1)))
+        if "Close" in level0:
+            close = raw.xs("Close", axis=1, level=0)
+        elif "Close" in level1:
+            close = raw.xs("Close", axis=1, level=1)
+        else:
+            raise ValueError("yfinance 回傳欄位缺少 Close")
+    else:
+        if "Close" not in raw.columns:
+            raise ValueError("yfinance 回傳欄位缺少 Close")
+        close = raw["Close"]
 
+    if isinstance(close, pd.Series):
+        close = close.to_frame()
 
-def _futu_connect(host: str = FUTU_HOST, port: int = FUTU_PORT):
-    """連去本地 OpenD。連唔到唔會即刻死，request_history_kline 會回傳錯誤，
-    _futu_kline 會將佢轉做清楚嘅 RuntimeError（叫使用者開 OpenD 並登入）。"""
-    try:
-        from futu import OpenQuoteContext
-    except ImportError as exc:
-        raise RuntimeError("搵唔到 futu 套件，請先跑：pip install futu-api") from exc
-    return OpenQuoteContext(host=host, port=port)
-
-
-def _futu_kline(ctx, futu_code: str, start: str, end: str, ktype) -> pd.DataFrame:
-    """由富途攞一隻證券指定區間嘅全部 K 線（自動分頁，每次最多 1000 枝）。
-    回傳 DataFrame：index=時間（無時區、香港時間），欄位 Open/High/Low/Close/Volume。"""
-    from futu import AuType, RET_OK
-
-    frames = []
-    page_req_key = None
-    while True:
-        ret, data, page_req_key = ctx.request_history_kline(
-            futu_code, start=start, end=end, ktype=ktype,
-            autype=AuType.QFQ, max_count=1000, page_req_key=page_req_key,
-        )
-        if ret != RET_OK:
-            raise RuntimeError(
-                f"富途 {futu_code} 下載失敗：{data}。"
-                f"請檢查 OpenD 係咪開咗並登入（{FUTU_HOST}:{FUTU_PORT}）。"
-            )
-        if data is None or data.empty:
-            break
-        bar = pd.DataFrame({
-            "Open": pd.to_numeric(data["open"], errors="coerce").to_numpy(dtype=float),
-            "High": pd.to_numeric(data["high"], errors="coerce").to_numpy(dtype=float),
-            "Low": pd.to_numeric(data["low"], errors="coerce").to_numpy(dtype=float),
-            "Close": pd.to_numeric(data["close"], errors="coerce").to_numpy(dtype=float),
-            "Volume": pd.to_numeric(data["volume"], errors="coerce").to_numpy(dtype=float),
-        }, index=pd.to_datetime(data["time_key"]))
-        frames.append(bar)
-        if page_req_key is None:
-            break
-        time.sleep(0.5)
-    if not frames:
-        return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
-    out = pd.concat(frames).sort_index()
-    idx = pd.to_datetime(out.index)
-    if getattr(idx, "tz", None) is not None:
-        idx = idx.tz_convert("Asia/Hong_Kong").tz_localize(None)
-    out.index = idx
-    return out[~out.index.duplicated(keep="last")]
+    close = close.copy()
+    close.columns = [str(c).strip().upper() for c in close.columns]
+    if close.shape[1] == 1 and len(tickers) == 1:
+        close.columns = [str(tickers[0]).strip().upper()]
+    return close
 
 
 def fetch_ohlc(
@@ -145,7 +116,7 @@ def fetch_ohlc(
     force_mock: bool = False,
 ) -> pd.DataFrame:
     """下載一隻股票的 OHLCV（開／高／低／收／成交量），用嚟畫 K 線圖。
-    用富途 OpenAPI K_DAY（AuType.QFQ 前復權，已調整股息與拆股），同收盤價來源一致。
+    用 yfinance（auto_adjust=True，已調整股息與拆股），同收盤價來源一致。
     mock 模式用日線收盤價合成：開 = 上日收市，高／低 = 當日收市上下 0.5%，成交量 = 0。
     回傳欄位：Open / High / Low / Close / Volume，index 為交易日。
     """
@@ -160,18 +131,48 @@ def fetch_ohlc(
             "Close": close,
             "Volume": 0,
         }, index=close.index)
-    from futu import KLType
+    import warnings
+
+    import yfinance as yf
 
     end_arg = (pd.to_datetime(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    ctx = _futu_connect()
-    try:
-        out = _futu_kline(ctx, yf_to_futu(ticker), start, end_arg, KLType.K_DAY)
-    finally:
-        ctx.close()
-    if out.empty:
-        raise ValueError(f"富途冇 {ticker} 喺 {start} → {end} 嘅 OHLC 數據")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        hist = yf.Ticker(ticker).history(start=start, end=end_arg, interval="1d", auto_adjust=True)
+    if hist is None or len(hist) == 0:
+        raise ValueError(f"yfinance 冇 {ticker} 喺 {start} → {end} 嘅 OHLC 數據")
+    cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in hist.columns]
+    out = hist[cols].copy()
+    out.index = pd.to_datetime(out.index)
+    if getattr(out.index, "tz", None) is not None:
+        out.index = out.index.tz_convert("Asia/Hong_Kong").tz_localize(None)
     out = out.sort_index()
+    out = out[~out.index.duplicated(keep="last")]
     return out.loc[out.index <= pd.to_datetime(end)]
+
+
+def _adjust_ohlc_hourly(ohlc_raw: pd.DataFrame, daily_adj_close: pd.Series) -> pd.DataFrame:
+    """將小時線 OHLC (raw, 未調整股息) 用日線調整後收盤價校正。
+    每日因子 = 日線調整價 / 當日最後一枝 raw 收市價；同一日所有小時 bar 嘅
+    Open／High／Low／Close 乘同一個因子（Volume 唔郁）。咁樣日內走勢不變，
+    而每日收市價會同日線調整價完全一致（同 adjust_hourly_with_daily 一樣嘅原理，
+    但一次過套落四欄，唔係逐欄計唔同因子）。"""
+    out = ohlc_raw.copy()
+    daily = daily_adj_close.copy()
+    daily.index = pd.to_datetime(daily.index).normalize()
+    for day in pd.to_datetime(out.index.date).unique():
+        day = pd.Timestamp(day)
+        if day not in daily.index:
+            continue
+        mask = out.index.date == day.date()
+        last_raw = out.loc[mask, "Close"].iloc[-1]
+        adj = float(daily.loc[day])
+        if float(last_raw) > 0:
+            factor = adj / float(last_raw)
+            for col in ["Open", "High", "Low", "Close"]:
+                if col in out.columns:
+                    out.loc[mask, col] = out.loc[mask, col] * factor
+    return out
 
 
 def fetch_ohlc_hourly(
@@ -180,9 +181,12 @@ def fetch_ohlc_hourly(
     end: str = TEST_END,
     force_mock: bool = False,
 ) -> pd.DataFrame:
-    """下載一隻股票 2025 年嘅小時線 OHLCV（K_60M，QFQ 前復權），用嚟畫小時 K 線圖。
-    富途 K_60M 每日 6 枝，以結束時間標記（10:30 / 11:30 / 12:00 / 14:00 / 15:00 / 16:00），
-    最後一枝係收市價。mock 模式用日線收盤價合成（開 = 上一小時收市，高／低 = 當日收市上下 0.5%，成交量 = 0）。
+    """下載一隻股票 2025 年嘅小時線 OHLCV，用嚟畫小時 K 線圖。
+    yfinance 1h 每日 7 枝，以開始時間標記（09:30 / 10:30 / 11:30 / 12:30 / 13:30 / 14:30 / 15:30），
+    最後一枝（15:30，覆蓋 15:30–16:00）嘅收市價即係 16:00 收市價。
+    yfinance 1h 返嚟嘅係 raw 價（未調整股息），要用 _adjust_ohlc_hourly() 用日線調整價逐日校正，
+    先至同日線／回測價格同一個口徑。mock 模式用日線收盤價合成（開 = 上一小時收市，
+    高／低 = 當日收市上下 0.5%，成交量 = 0）。
     回傳欄位：Open / High / Low / Close / Volume，index 為小時時間戳。
     """
     ticker = str(ticker).strip().upper()
@@ -197,17 +201,26 @@ def fetch_ohlc_hourly(
             "Close": hourly_close,
             "Volume": 0,
         }, index=hourly_close.index)
-    from futu import KLType
+    import warnings
+
+    import yfinance as yf
 
     end_arg = (pd.to_datetime(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    ctx = _futu_connect()
-    try:
-        out = _futu_kline(ctx, yf_to_futu(ticker), start, end_arg, KLType.K_60M)
-    finally:
-        ctx.close()
-    if out.empty:
-        raise ValueError(f"富途冇 {ticker} 喺 {start} → {end} 嘅小時線 OHLC 數據")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        hist = yf.Ticker(ticker).history(start=start, end=end_arg, interval="1h", auto_adjust=False)
+    if hist is None or len(hist) == 0:
+        raise ValueError(f"yfinance 冇 {ticker} 喺 {start} → {end} 嘅小時線 OHLC 數據")
+    cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in hist.columns]
+    out = hist[cols].copy()
+    out.index = pd.to_datetime(out.index)
+    if getattr(out.index, "tz", None) is not None:
+        out.index = out.index.tz_convert("Asia/Hong_Kong").tz_localize(None)
     out = out.sort_index()
+    out = out[~out.index.duplicated(keep="last")]
+    # 校正股息：1h 係 raw 價，用日線調整價逐日校正（見 _adjust_ohlc_hourly）。
+    daily_adj = _download_close([ticker], start=start, end=end)[ticker]
+    out = _adjust_ohlc_hourly(out, daily_adj)
     return out.loc[out.index < pd.to_datetime(end) + pd.Timedelta(days=1)]
 
 
@@ -252,6 +265,19 @@ def ohlc_from_json(text: str) -> pd.DataFrame:
     return frame[["Open", "High", "Low", "Close", "Volume"]].astype(float)
 
 
+def _hourly_has_intraday_variation(df: pd.DataFrame) -> bool:
+    """檢查小時線係咪真實數據：真實小時線每日最少有 2 個唔同收市價
+    （2025 年 6823.HK 實測：每日 2–7 個，冇一日得 1 個，MA5 最長平坦段得 3 支 bar）。
+    Mock 數據將日收盤價重複做 7 支，每日得 1 個收市價，令 MA5 變成階梯狀（28.6% 平坦，
+    最長平坦段好長）。如果超過一半日子得 1 個收市價，就當係 mock／壞數據，唔用快取。"""
+    if df.empty or "Close" not in df.columns:
+        return False
+    per_day = df["Close"].groupby(df.index.date).nunique()
+    if len(per_day) == 0:
+        return False
+    return float((per_day <= 1).mean()) <= 0.5
+
+
 def load_ohlc_cached(
     ticker: str,
     start: str = TRAIN_START,
@@ -259,9 +285,11 @@ def load_ohlc_cached(
     force_mock: bool = False,
     data_dir: str = "data",
 ) -> pd.DataFrame:
-    """讀本地日K OHLC 快取（data/ohlc_<ticker>.json），冇檔先至由富途下載並存檔。
+    """讀本地日K OHLC 快取（data/ohlc_<ticker>.json），冇檔先至由 yfinance 下載並存檔。
     快取按（ticker, start, end）認；壞檔或唔啱請求就重新下載。force_mock 時唔讀唔寫檔。
     第一次開某隻股票會下載一次（存檔），之後開 app（甚至 restart）都直接讀檔，唔使再上網。
+    快取一定要係 yfinance 來源（source == "yfinance"），唔係就當冇，重新下載——防止舊嘅
+    mock／壞快取一直俾人用落去（MA5 會變階梯狀）。
     """
     import json
 
@@ -275,7 +303,8 @@ def load_ohlc_cached(
             payload = json.loads(text)
             if (payload.get("ticker") == ticker
                     and payload.get("start") == start
-                    and payload.get("end") == end):
+                    and payload.get("end") == end
+                    and payload.get("source") == "yfinance"):
                 df = ohlc_from_json(text)
                 if not df.empty and list(df.columns) == ["Open", "High", "Low", "Close", "Volume"]:
                     return df
@@ -283,7 +312,7 @@ def load_ohlc_cached(
             pass  # 壞檔就當冇，重新下載
     df = fetch_ohlc(ticker, start=start, end=end)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(ohlc_to_json(df, ticker, start, end, source="futu"), encoding="utf-8")
+    path.write_text(ohlc_to_json(df, ticker, start, end, source="yfinance"), encoding="utf-8")
     return df
 
 
@@ -294,8 +323,10 @@ def load_ohlc_hourly_cached(
     force_mock: bool = False,
     data_dir: str = "data",
 ) -> pd.DataFrame:
-    """讀本地小時線 OHLC 快取（data/ohlc_hourly_<ticker>.json），冇檔先至由富途下載並存檔。
+    """讀本地小時線 OHLC 快取（data/ohlc_hourly_<ticker>.json），冇檔先至由 yfinance 下載並存檔。
     規則同 load_ohlc_cached 一樣：第一次開某隻股票會下載一次，之後直接讀檔。
+    快取一定要係 yfinance 來源（source == "yfinance-1h"）而且日內有變化（唔係每日得 1 個收市價），
+    唔係就當冇，重新下載——防止舊嘅 mock／壞快取一直俾人用落去，令 MA5 變成階梯狀。
     """
     import json
 
@@ -309,21 +340,28 @@ def load_ohlc_hourly_cached(
             payload = json.loads(text)
             if (payload.get("ticker") == ticker
                     and payload.get("start") == start
-                    and payload.get("end") == end):
+                    and payload.get("end") == end
+                    and payload.get("source") == "yfinance-1h"):
                 df = ohlc_from_json(text)
-                if not df.empty and list(df.columns) == ["Open", "High", "Low", "Close", "Volume"]:
+                if (not df.empty and list(df.columns) == ["Open", "High", "Low", "Close", "Volume"]
+                        and _hourly_has_intraday_variation(df)):
                     return df
+                # 快取係 mock／壞數據（日內收市價唔變，MA5 會變階梯狀）——唔用，重新下載。
+                print(f"[WARN] {ticker} 小時線快取疑似 mock／壞數據（日內收市價唔變），重新由 yfinance 下載。")
         except (ValueError, KeyError, OSError):
             pass  # 壞檔就當冇，重新下載
     df = fetch_ohlc_hourly(ticker, start=start, end=end)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(ohlc_to_json(df, ticker, start, end, source="futu-1h-qfq"), encoding="utf-8")
+    path.write_text(ohlc_to_json(df, ticker, start, end, source="yfinance-1h"), encoding="utf-8")
     return df
 
 
 def resample_ohlc(ohlc: pd.DataFrame, freq: str) -> pd.DataFrame:
     """將日線 OHLC 轉做週期 K 線：D=日K、W=周K（星期五收週）、ME=月K、QE=季K、YE=年K。
-    開 = 期內第一個開市價，高 = 最高，低 = 最低，收 = 最後一個收市價，成交量 = 總和。"""
+    開 = 期內第一個開市價，高 = 最高，低 = 最低，收 = 最後一個收市價，成交量 = 總和。
+    蠟燭日期用期內最後一個交易日（唔係曆法期尾）：期尾可能係週末／假期，kline_figure
+    嘅 rangebreaks 會隱藏嗰啲日子，令成支蠟燭唔見咗（2025 年月K 唔見咗 1／5／8／11 月
+    就係呢個原因：1-31 係農曆新年假期、5-31 係星期六、8-31 係星期日、11-30 係星期日）。"""
     if freq in ("D", "d"):
         return ohlc
     rule = {"ME": "ME", "M": "ME", "YE": "YE", "Y": "YE",
@@ -331,7 +369,12 @@ def resample_ohlc(ohlc: pd.DataFrame, freq: str) -> pd.DataFrame:
     agg = {"Open": "first", "High": "max", "Low": "min", "Close": "last"}
     if "Volume" in ohlc.columns:
         agg["Volume"] = "sum"
-    return ohlc.resample(rule).agg(agg).dropna(subset=["Close"])
+    grouped = ohlc.groupby(pd.Grouper(freq=rule))
+    res = grouped.agg(agg).dropna(subset=["Close"])
+    # 每支蠟燭用期內最後一個交易日做日期（grouped.indices 係 {期尾: 行位置}）
+    last_day = {end: ohlc.index[pos[-1]] for end, pos in grouped.indices.items() if len(pos)}
+    res.index = pd.DatetimeIndex([last_day[end] for end in res.index])
+    return res
 
 
 # 港交所價格檔位 (spread table)：成交價必須係檔位嘅倍數，唔可以任意小數。
@@ -388,7 +431,7 @@ class MarketData:
     """一次數據載入的完整結果。"""
 
     prices: pd.DataFrame                 # 清洗、對齊後的調整後收盤價
-    source: str                          # "futu" / "json" / "mock"
+    source: str                          # "yfinance" / "json" / "mock"
     start: str = ""                      # 實際樣本起始日（經對齊後）
     end: str = ""                        # 實際樣本結束日
     missing_tickers: List[str] = field(default_factory=list)
@@ -433,27 +476,25 @@ def _download_close(
     start: str = DEFAULT_START,
     end: Optional[str] = None,
 ) -> pd.DataFrame:
-    """向富途下載日線收盤價；end 為「含當日」（取 end+1 日再過濾，確保包埋當日）。"""
-    from futu import KLType
+    """向 yfinance 下載日線數據；end 為「含當日」（yfinance 本身是排他的）。"""
+    import yfinance as yf
 
     start_arg = pd.to_datetime(start).strftime("%Y-%m-%d")
-    end_arg = (pd.to_datetime(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d") if end is not None else "2030-01-01"
-    ctx = _futu_connect()
-    try:
-        cols = {}
-        for ticker in tickers:
-            frame = _futu_kline(ctx, yf_to_futu(ticker), start_arg, end_arg, KLType.K_DAY)
-            close = frame["Close"].copy()
-            close.index = pd.to_datetime(close.index).normalize()
-            cols[str(ticker).strip().upper()] = close
-            time.sleep(0.5)
-    finally:
-        ctx.close()
-    out = pd.DataFrame(cols).sort_index()
-    out = out.loc[out.index >= pd.to_datetime(start_arg)]
+    end_arg = None
     if end is not None:
-        out = out.loc[out.index <= pd.to_datetime(end)]
-    return out
+        end_arg = (pd.to_datetime(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        raw = yf.download(
+            list(tickers),
+            start=start_arg,
+            end=end_arg,
+            auto_adjust=True,   # 已調整股息／拆股
+            progress=False,
+        )
+
+    return _extract_close(raw, tickers)
 
 
 # ---------------------------------------------------------------------------
@@ -573,10 +614,10 @@ def fetch_market_data(
             prices = clean_prices(_download_close(universe, start=start, end=end), universe)
             if prices.empty or len(prices) < MIN_OBSERVATIONS:
                 raise ValueError(f"清洗後只剩 {len(prices)} 個交易日，不足以做統計")
-            source = "futu"
+            source = "yfinance"
         except Exception as exc:                      # noqa: BLE001 - 任何失敗都回退
             messages.append(
-                f"富途下載失敗（{type(exc).__name__}: {exc}），已自動切換到模擬數據（請檢查 OpenD 係咪開咗並登入）。"
+                f"yfinance 下載失敗（{type(exc).__name__}: {exc}），已自動切換到模擬數據。"
             )
             prices = pd.DataFrame()
 
@@ -606,7 +647,7 @@ def fetch_market_data(
 
 
 # ---------------------------------------------------------------------------
-# 4b) JSON 記錄：富途下載一次，存 JSON，之後離線重用
+# 4b) JSON 記錄：yfinance 下載一次，存 JSON，之後離線重用
 # ---------------------------------------------------------------------------
 # 格式：{"tickers": [...], "start": ..., "end": ..., "source": ...,
 #        "prices": [{"date": "2020-01-02", "1024.HK": 123.4, ...}, ...]}
@@ -675,14 +716,14 @@ def download_prices_json(
     tickers=None,
     force_mock: bool = False,
 ) -> MarketData:
-    """用富途下載一個區間，清洗後存成 JSON，同時回傳 MarketData。
+    """用 yfinance 下載一個區間，清洗後存成 JSON，同時回傳 MarketData。
     只係下載 + 儲存，唔做任何訓練 / 優化。
     注意：如果下載失敗回退到模擬數據（同 force_mock=False），呢度會直接拋錯，
     唔會將模擬數據寫入 JSON 覆蓋真數據。
     """
     data = fetch_market_data(start=start, end=end, tickers=tickers, force_mock=force_mock)
     if data.source == "mock" and not force_mock:
-        raise RuntimeError(f"下載 {start} → {end} 失敗，已回退到模擬數據，唔會寫入 {path}。請檢查 OpenD 係咪開咗並登入。")
+        raise RuntimeError(f"下載 {start} → {end} 失敗，已回退到模擬數據，唔會寫入 {path}。請檢查網絡連線。")
     save_prices_json(data.prices, path, source=data.source)
     return data
 
@@ -691,8 +732,8 @@ def download_prices_json(
 # 4c) 鎖定數據的唯一入口：先讀 JSON，冇先下載
 # ---------------------------------------------------------------------------
 # app.py / check_*.py / backtest_2025.py 全部經呢兩個函數攞數據，
-# 唔會直接 call 富途。報告可以咁講：
-#   "數據由 download_data.py 用富途 OpenAPI 下載，存成 JSON；
+# 唔會直接 call yfinance。報告可以咁講：
+#   "數據由 download_data.py 用 yfinance 下載，存成 JSON；
 #    之後所有程式都係讀嗰個 JSON 檔。"
 def load_locked_prices(force_mock: bool = False, data_dir: str = "data") -> MarketData:
     """讀取訓練期 (2020-01-01 → 2024-12-31) 價格。
@@ -711,7 +752,7 @@ def load_locked_prices(force_mock: bool = False, data_dir: str = "data") -> Mark
             source="json",
             start=prices.index[0].strftime("%Y-%m-%d") if len(prices) else "",
             end=prices.index[-1].strftime("%Y-%m-%d") if len(prices) else "",
-            messages=[f"數據來自 {train_path}，由 download_data.py 用富途 OpenAPI 下載 "
+            messages=[f"數據來自 {train_path}，由 download_data.py 用 yfinance 下載 "
                       f"({TRAIN_START} → {TRAIN_END})，本程式冇直接下載。"],
         )
     return download_prices_json(TRAIN_START, TRAIN_END, train_path, force_mock=False)
@@ -733,7 +774,7 @@ def load_test_prices(force_mock: bool = False, data_dir: str = "data") -> Market
             source="json",
             start=prices.index[0].strftime("%Y-%m-%d") if len(prices) else "",
             end=prices.index[-1].strftime("%Y-%m-%d") if len(prices) else "",
-            messages=[f"數據來自 {test_path}，由 download_data.py 用富途 OpenAPI 下載 "
+            messages=[f"數據來自 {test_path}，由 download_data.py 用 yfinance 下載 "
                       f"({TEST_START} → {TEST_END})，只用作評估，唔用嚟訓練。"],
         )
     return download_prices_json(TEST_START, TEST_END, test_path, force_mock=False)
@@ -742,39 +783,37 @@ def load_test_prices(force_mock: bool = False, data_dir: str = "data") -> Market
 # ---------------------------------------------------------------------------
 # 4d) 小時數據 (2025 年回測專用)
 # ---------------------------------------------------------------------------
-# 富途小時線 (K_60M，前復權)：港股每個交易日 6 個 bar，以結束時間標記
-# (10:30 / 11:30 / 12:00 / 14:00 / 15:00 / 16:00)，最後一枝係收市價；
-# 2025 年全年每隻 1,467 枝。訓練期 (2020-2024) 繼續用日線，只有 2025 年回測用小時線。
-# 日線同小時線都係 QFQ 同一個調整口徑，唔使再用人手校正。
+# yfinance 小時線 (1h)：港股每個交易日 7 個 bar，以開始時間標記
+# (09:30 / 10:30 / 11:30 / 12:30 / 13:30 / 14:30 / 15:30)，最後一枝（15:30，
+# 覆蓋 15:30–16:00）嘅收市價即係 16:00 收市價；2025 年全年每隻 1,710 枝。
+# 訓練期 (2020-2024) 繼續用日線，只有 2025 年回測用小時線。
+# 注意：yfinance 1h 返嚟嘅係未調整股息嘅 raw 價，要用 adjust_hourly_with_daily()
+# 用日線調整價逐日校正（見下面），先至同日線同一個口徑。
 HOURLY_TEST_FILE = "test_prices_2025_hourly.json"
 
 
 def _download_close_hourly(tickers, start: str, end: str) -> pd.DataFrame:
-    """向富途下載小時線收盤價（K_60M，前復權）。返嚟嘅已經係調整價，
-    同日線同一個口徑，唔使再校正。"""
-    from futu import KLType
+    """向 yfinance 下載小時線收盤價（1h，raw，未調整股息——要再經
+    adjust_hourly_with_daily() 用日線調整價校正）。"""
+    import yfinance as yf
 
     start_arg = pd.to_datetime(start).strftime("%Y-%m-%d")
     end_arg = (pd.to_datetime(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-    ctx = _futu_connect()
-    try:
-        cols = {}
-        for ticker in tickers:
-            frame = _futu_kline(ctx, yf_to_futu(ticker), start_arg, end_arg, KLType.K_60M)
-            cols[str(ticker).strip().upper()] = frame["Close"]
-            time.sleep(0.5)
-    finally:
-        ctx.close()
-    out = pd.DataFrame(cols).sort_index()
-    return out.loc[(out.index >= pd.to_datetime(start)) & (out.index < pd.to_datetime(end) + pd.Timedelta(days=1))]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        raw = yf.download(
+            list(tickers),
+            start=start_arg,
+            end=end_arg,
+            interval="1h",
+            auto_adjust=False,  # 1h 即使開 auto_adjust 都係 raw 價，之後用人手校正
+            progress=False,
+        )
+    return _extract_close(raw, tickers)
 
 
 def adjust_hourly_with_daily(hourly_raw: pd.DataFrame, daily_adj: pd.DataFrame) -> pd.DataFrame:
     """將小時線 (raw, 未調整股息) 用日線調整後收盤價校正。
-
-    注意（歷史遺留）：呢個函數係 yfinance 年代用嘅，富途年代唔再需要——
-    富途小時線同日線都係 QFQ 同一個調整口徑，download_hourly_prices_json
-    已經唔再 call 佢。保留嚟做參考。
 
     原因：yfinance 嘅 1h 數據即使開咗 auto_adjust=True，返嚟嘅都係未調整股息
     嘅 raw 價（實測 2025 年：0883.HK 小時線最後一個 bar 比日線調整價高約 10.6%，
@@ -815,29 +854,15 @@ def download_hourly_prices_json(start: str, end: str, path, tickers=None, force_
     prices = clean_prices(_download_close_hourly(universe, start, end), universe)
     if prices.empty:
         raise ValueError("小時線下載後清洗為空")
-    # 對照：每日最後一枝應等於日線收市價（同樣係富途 QFQ），差 >1% 即係口徑有問題。
-    try:
-        daily_adj = fetch_market_data(start=start, end=end, tickers=universe, force_mock=False).prices
-        worst = 0.0
-        for day in pd.to_datetime(prices.index.date).unique():
-            day = pd.Timestamp(day)
-            if day not in daily_adj.index:
-                continue
-            last = prices.loc[prices.index.date == day.date()].iloc[-1]
-            adj = daily_adj.loc[day]
-            for col in prices.columns:
-                if col in daily_adj.columns and float(last[col]) > 0:
-                    worst = max(worst, abs(float(last[col]) / float(adj[col]) - 1.0))
-        if worst > 0.01:
-            print(f"[WARN] 小時線 vs 日線收市價最大差異 {worst:.2%} > 1%，請檢查後先用。")
-    except Exception:  # noqa: BLE001 - 對照失敗唔阻下載，只係冇咗呢個檢查
-        pass
-    save_prices_json(prices, path, source="futu-1h-qfq")
+    # 校正股息：yfinance 1h 係 raw 價，用日線調整價逐日校正（見 adjust_hourly_with_daily）。
+    daily_adj = fetch_market_data(start=start, end=end, tickers=universe, force_mock=False).prices
+    prices = adjust_hourly_with_daily(prices, daily_adj)
+    save_prices_json(prices, path, source="yfinance-1h")
     return MarketData(
-        prices=prices, source="futu-1h",
+        prices=prices, source="yfinance-1h",
         start=prices.index[0].strftime("%Y-%m-%d %H:%M"),
         end=prices.index[-1].strftime("%Y-%m-%d %H:%M"),
-        messages=[f"小時線數據來自 {path}，由 download_data.py 用富途 OpenAPI (K_60M) 下載。"],
+        messages=[f"小時線數據來自 {path}，由 download_data.py 用 yfinance (1h) 下載並用日線調整價校正。"],
     )
 
 
@@ -856,7 +881,7 @@ def _daily_to_hourly_mock(daily: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 # 4d) 恆生指數 (^HSI)：2025 年回測嘅比較基準
 # ---------------------------------------------------------------------------
-# 來源係富途 OpenAPI（指數代號 HK.800000），`download_data.py` 會將佢存成
+# 來源係 yfinance（指數代號 ^HSI），`download_data.py` 會將佢存成
 # data/hsi_2025.json，app 優先讀 JSON，冇檔先即時下載。2025 年全年回報
 # （2025-01-02 收市 19,623.32 → 2025-12-31 收市 25,630.54）係 +30.61%。
 HSI_TICKER = "^HSI"
@@ -867,17 +892,14 @@ HSI_END = "2026-01-01"
 
 
 def fetch_hsi_prices(start: str = HSI_START, end: str = HSI_END) -> pd.Series:
-    """由富途下載恆生指數日線收市價（HK.800000，K_DAY，Series，index 為日期）。
-    指數本身唔派息，QFJ 調整對指數冇實質影響。"""
-    from futu import KLType
+    """由 yfinance 下載恆生指數日線收市價（^HSI，auto_adjust=True，Series，index 為日期）。"""
+    import yfinance as yf
 
-    ctx = _futu_connect()
-    try:
-        frame = _futu_kline(ctx, FUTU_HSI_CODE, start, end, KLType.K_DAY)
-    finally:
-        ctx.close()
-    series = frame["Close"].copy()
-    series.index = pd.to_datetime(series.index).normalize()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        raw = yf.download("^HSI", start=start, end=(pd.to_datetime(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+                          auto_adjust=True, progress=False)
+    series = _extract_close(raw, [HSI_TICKER])[HSI_TICKER]
     series = series.astype(float).dropna()
     series.name = "HSI"
     return series.sort_index()
@@ -892,7 +914,7 @@ def download_hsi_json(path, force_mock: bool = False) -> pd.Series:
         source = "mock"
     else:
         series = fetch_hsi_prices()
-        source = "futu"
+        source = "yfinance"
     frame = series.to_frame(HSI_TICKER)
     save_prices_json(frame, path, source=f"{source}-hsi")
     return series
@@ -928,7 +950,7 @@ def load_test_hourly_prices(force_mock: bool = False, data_dir: str = "data") ->
             prices=prices, source="json-1h",
             start=prices.index[0].strftime("%Y-%m-%d %H:%M") if len(prices) else "",
             end=prices.index[-1].strftime("%Y-%m-%d %H:%M") if len(prices) else "",
-            messages=[f"小時線數據來自 {hourly_path}，由 download_data.py 用富途 OpenAPI (K_60M) 下載 "
+            messages=[f"小時線數據來自 {hourly_path}，由 download_data.py 用 yfinance (1h) 下載 "
                       f"({TEST_START} → {TEST_END})，訓練繼續用日線。"],
         )
     return download_hourly_prices_json(TEST_START, TEST_END, hourly_path, force_mock=False)

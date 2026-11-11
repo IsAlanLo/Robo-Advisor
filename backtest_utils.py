@@ -29,7 +29,7 @@ import regime as rg
 import signals as sg
 import portfolio_optimizer as po
 
-FREQ_LABELS: Dict[str, str] = {"D": "每日", "M": "每月", "Q": "每季"}
+FREQ_LABELS: Dict[str, str] = {"D": "每日", "H": "每小時", "M": "每月", "Q": "每季"}
 VALID_FREQS = tuple(FREQ_LABELS)
 
 TRADE_REASON = "REBALANCE"
@@ -96,9 +96,10 @@ def rebalance_schedule(
     if len(index) == 0:
         return []
 
-    if freq == "D":
-        # 每日：每個交易日都係再平衡日（跟返同一套買賣規則）。
-        # 唔係每日一定有交易 —— 如果權重偏離少過 1 股，嗰日就唔會落單。
+    if freq in ("D", "H"):
+        # 每日／每小時：每個 bar 都係再平衡檢查點（小時線 = 每小時；日線 = 每日，同 D 一樣）。
+        # 唔係每個檢查點都一定有交易 —— 如果權重偏離少過半手，嗰個 bar 就唔會落單。
+        # min_history 係用 bar 數計（日線 = 交易日；小時線 = 小時 bar）。
         position = {ts: i for i, ts in enumerate(index)}
         return [ts for ts in index.tolist() if position.get(ts, -1) >= min_history]
 
@@ -476,11 +477,16 @@ def run_fixed_weight_backtest(
 
 def _fixed_weight_schedule(index: pd.DatetimeIndex, freq: str) -> List[pd.Timestamp]:
     """固定權重再平衡嘅日程：日線同小時線都啱用。
+    - "H"：每個 bar 都係再平衡檢查點（小時線 = 每小時；日線 = 每日，同 "D" 一樣）。
+      唔係每個檢查點都一定有交易——_rebalance_to_target 只會喺權重偏離超過半手嗰陣先落單。
+      例如 0005.HK 朝早 80.5、晏晝升到 85.5，權重偏離夠大就會喺 13:00 嗰支 bar 賣，唔使等收市。
     - "D"：每個交易日最後一個 bar（日線 = 嗰日收市；小時線 = 嗰日 15:30 嗰個 bar）
     - "M"：每個月最後一個交易日最後一個 bar
     - "Q"：每季最後一個交易日最後一個 bar
     第一個 bar 一定係建倉日。
     """
+    if freq == "H":
+        return index.tolist()
     frame = pd.DataFrame({"ts": index}, index=index)
     if freq == "D":
         key = frame.index.date
@@ -545,7 +551,8 @@ def run_fixed_weight_rebalance_backtest(
     holding_rows: List[Dict[str, object]] = []
     rebalance_rows: List[Dict[str, object]] = []
 
-    # 建倉日 + 每個週期最後一個 bar（小時線：每日最後一個 bar = 15:30 收市價）
+    # 再平衡日程："D" = 建倉日 + 每個交易日最後一個 bar（小時線 = 嗰日 15:30 收市價）；
+    # "H" = 每個 bar 都檢查一次（小時線 = 每小時），但只係權重偏離超過半手先會落單。
     schedule = _fixed_weight_schedule(index, rebalance_freq)
     schedule_set = set(schedule)
 

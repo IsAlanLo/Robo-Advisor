@@ -1,8 +1,8 @@
-"""Download data — the ONLY script that downloads data (from Futu OpenAPI).
+"""Download data — the ONLY script that downloads data (from yfinance).
 
 Data flow (for the report / presentation, say it exactly like this):
 
-    Futu OpenAPI  →  download_data.py  →  data/train_prices_2020_2024.json
+    yfinance  →  download_data.py  →  data/train_prices_2020_2024.json
                                             data/test_prices_2025.json
                                               ↓
                         app.py / check_*.py / backtest_2025.py
@@ -17,19 +17,19 @@ Why:
     leak into training: training scripts only ever open
     train_prices_2020_2024.json.
   - If a teacher asks "where did the data come from?", the answer is
-    one sentence: "download_data.py downloaded it from Futu OpenAPI
-    (K_DAY / K_60M, QFQ) on 2020-01-01 → 2024-12-31 for training, and
+    one sentence: "download_data.py downloaded it from yfinance
+    (auto_adjust=True) on 2020-01-01 → 2024-12-31 for training, and
     2025-01-01 → 2025-12-31 for testing, and saved it as JSON."
 
-Prerequisite: Futu OpenD must be running and logged in
-(default 127.0.0.1:11111). The old yfinance version and the hourly-only
-download_data_futu.py have been merged into this file (2026-11-11).
+2026-11-11 返用 yfinance（之前短暫轉過富途，但富途 K_60M 小時線令 MA5 變階梯狀，
+真實 yfinance 小時線 MA5 平滑——見 DATA_FLOW.md「小時K 均線 MA5」一節）。
+唔使開 OpenD，直接上網抓就得。
 
 Usage:
-    python download_data.py            # real Futu download
+    python download_data.py            # real yfinance download
     python download_data.py --mock     # offline mock data (seed=42), same file names
     python download_data.py --force    # re-download even if the JSON files already exist
-                                        # (existing files are backed up to *.yfinance.bak first)
+                                        # (existing files are backed up to *.futu.bak first)
 
 After running it, run:
     python check_data.py --mock        # (or without --mock, it reads the JSON)
@@ -55,15 +55,15 @@ def _backup(path: Path) -> None:
     """--force 覆蓋之前，先將舊檔備份（只備份一次，唔覆蓋已有嘅 .bak）。"""
     if not path.exists():
         return
-    bak = path.with_suffix(path.suffix + ".yfinance.bak")
+    bak = path.with_suffix(path.suffix + ".futu.bak")
     if not bak.exists():
         shutil.copy2(path, bak)
         print(f"[BACKUP] {path} → {bak}")
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Download 2020-2024 + 2025 prices from Futu OpenAPI to JSON")
-    parser.add_argument("--mock", action="store_true", help="Use mock data instead of Futu")
+    parser = argparse.ArgumentParser(description="Download 2020-2024 + 2025 prices from yfinance to JSON")
+    parser.add_argument("--mock", action="store_true", help="Use mock data instead of yfinance")
     parser.add_argument("--force", action="store_true", help="Re-download even if JSON files already exist")
     parser.add_argument("--data-dir", default="data")
     args = parser.parse_args()
@@ -89,7 +89,8 @@ def main() -> int:
         print(f"[OK] {label}: {data.source} | {data.prices.shape[0]} days x "
               f"{data.prices.shape[1]} tickers | {data.start} → {data.end} | saved to {path}")
 
-    # 小時線 (2025 年回測專用)：富途 K_60M 每日 6 枝，最後一枝係收市價。
+    # 小時線 (2025 年回測專用)：yfinance 1h 每日 7 枝，最後一枝（15:30，覆蓋 15:30–16:00）
+    # 嘅收市價即係 16:00 收市價；用日線調整價逐日校正股息（見 data_utils.adjust_hourly_with_daily）。
     # 訓練繼續用日線，只有 2025 年回測用小時線。
     hourly_path = data_dir / TEST_HOURLY_FILE
     if hourly_path.exists() and not args.force:
@@ -117,7 +118,7 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001 - 恆指失敗唔阻下載
             print(f"[WARN] HSI 2025 下載失敗：{exc}（已跳過，舊檔如有會保留）")
 
-    print("\nDone. Other scripts now read these JSON files (they do not call Futu):")
+    print("\nDone. Other scripts now read these JSON files (they do not call yfinance):")
     print(f"  - app.py, check_data.py, check_portfolio.py, check_ml.py, check_backtest.py")
     print(f"      → data_utils.load_locked_prices() → {train_path}")
     print(f"  - backtest_2025.py")
