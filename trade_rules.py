@@ -24,7 +24,12 @@ BOLL 規則（3.1–3.4，用家原文；3.1 已按用家確認改為突破買�
   呢度跟 3.2（超賣買入），因為 4.4 要先識別「窄幅橫行 + 通道突然開口向下」，
   回測價錢序列做唔到。
 
-葛蘭碧八大法則（MA20 做參考線，因為佢就係 BOLL 中線；MA5/10/60/120/250 用嚟睇趨勢背景）：
+葛蘭碧八大法則（多條 MA 版，2026-11-11 用家要求「每條 MA 各自出訊號再合併」）：
+MA5、MA10、MA20、MA60、MA120、MA250 各自用同一套八大法則出一個動作，
+再用多數票合併：買入票（BUY + ADD）多過賣出票而且 >= 3 張 → BUY（ADD 票多過純 BUY 票就出 ADD）；
+賣出票多過買入票而且 >= 3 張 → SELL；其他情況（打和、買入票唔夠 3 張、大多數 HOLD）→ HOLD。
+短線 MA（MA5/MA10）反應快但易假突破，長線 MA（MA120/MA250）反應慢但穩陣，
+多數票可以互相抵消單一 MA 嘅假訊號。MA20 仍然係 BOLL 中線，但唔再係唯一參考線。
 - 買入：
   - G3.1：MA20 由跌轉平／轉升，而且收市價由下向上穿越 MA20 → BUY。
   - G3.2：MA20 持續上升，收市價一度跌近／跌穿 MA20 後又再企返上面 → BUY。
@@ -57,12 +62,15 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+import regime as rg
 import signals as sg
 
 # 用家指定嘅 MA 週期（唔用 MA30）
 MA_PERIODS = (5, 10, 20, 60, 120, 250)
 # 葛蘭碧參考線：MA20（就係 BOLL 中線）
 GRANVILLE_MA = 20
+# 趨勢閘預設開關：開咗嗰陣，多頭模式（bull）嗰日嘅 SELL 訊號會改為 HOLD（唔好同趨勢對抗）。
+REGIME_GATE_DEFAULT = True
 # MA 趨勢用幾多日嚟計斜率
 MA_SLOPE_LOOKBACK = 5
 # MACD 金叉確認窗口：突破上軌嗰陣，金叉喺過去幾多支 bar 內出現都計
@@ -147,53 +155,53 @@ def boll_action(close: pd.Series) -> pd.Series:
     return out
 
 
-def granville_action(close: pd.Series) -> pd.Series:
+def granville_action(close: pd.Series, ma_period: int = GRANVILLE_MA) -> pd.Series:
     """葛蘭碧八大法則：每隻股票每日一個動作（BUY / SELL / ADD / HOLD）。
 
-    參考線用 MA20（BOLL 中線）。MA 斜率用 5 日變化。
+    參考線用 MA{ma_period}（預設 MA20，佢就係 BOLL 中線）。MA 斜率用 5 日變化。
     優先次序：新鮮穿越（G3.5/G3.6 跌穿、G3.1/G3.2 升穿）> 失敗反彈（G3.7）>
     超買（G3.8）> 加碼（G3.3）> 超賣買入（G3.4）。
-    原因：G3.4（遠低於 MA20 買入）同 G3.5/G3.6（跌穿 MA20 賣出）會喺同一日撞——
-    一日之內由 MA20 上面大跌到遠低於 MA20，嗰日係新鮮跌穿，趨勢啱啱轉跌，賣出優先；
-    G3.4 買入只適用於已經喺 MA20 下面、再跌遠嗰啲日子（等反彈）。
+    原因：G3.4（遠低於 MA 買入）同 G3.5/G3.6（跌穿 MA 賣出）會喺同一日撞——
+    一日之內由 MA 上面大跌到遠低於 MA，嗰日係新鮮跌穿，趨勢啱啱轉跌，賣出優先；
+    G3.4 買入只適用於已經喺 MA 下面、再跌遠嗰啲日子（等反彈）。
     """
     ind = compute_trade_indicators(close)
     out = pd.Series(HOLD, index=close.index, dtype=object)
     close = close.astype(float)
-    ma20 = ind["MA20"]
-    slope = ind["MA20_slope"]
+    ma = ind[f"MA{ma_period}"]
+    slope = ma.diff(MA_SLOPE_LOOKBACK)
     # --- 買入 ---
-    # G3.1 + G3.2：收市價由下向上穿越 MA20，而且 MA20 唔係下跌緊（走平或上升）
-    cross_up_ma = _cross_up(close, ma20)
+    # G3.1 + G3.2：收市價由下向上穿越 MA，而且 MA 唔係下跌緊（走平或上升）
+    cross_up_ma = _cross_up(close, ma)
     buy_cross = cross_up_ma & (slope >= 0)
-    # G3.3：收市價喺 MA20 上面，貼近 MA20（1% 內）守得住，之後再升 → 加碼
-    # （冇日內低位數據，用收市價貼近 MA20 做近似）
-    near_ma = (close - ma20).abs() / ma20 < NEAR_MA_THRESHOLD
+    # G3.3：收市價喺 MA 上面，貼近 MA（1% 內）守得住，之後再升 → 加碼
+    # （冇日內低位數據，用收市價貼近 MA 做近似）
+    near_ma = (close - ma).abs() / ma < NEAR_MA_THRESHOLD
     add_bounce = (
-        (close.shift(1) > ma20.shift(1))
-        & near_ma.shift(1).fillna(False)
+        (close.shift(1) > ma.shift(1))
+        & near_ma.shift(1, fill_value=False)
         & (close > close.shift(1))
-        & (close > ma20)
+        & (close > ma)
     )
-    # G3.4：收市價遠低於 MA20（乖離 > 5%）→ 買入（預期彈返去）
-    deviation = (ma20 - close) / ma20
+    # G3.4：收市價遠低於 MA（乖離 > 5%）→ 買入（預期彈返去）
+    deviation = (ma - close) / ma
     buy_oversold = deviation > DEVIATION_THRESHOLD
     # --- 賣出 ---
-    # G3.5 + G3.6：收市價由上向下穿越 MA20，而且 MA20 唔係上升緊（走平或下跌）
-    cross_down_ma = _cross_down(close, ma20)
+    # G3.5 + G3.6：收市價由上向下穿越 MA，而且 MA 唔係上升緊（走平或下跌）
+    cross_down_ma = _cross_down(close, ma)
     sell_cross = cross_down_ma & (slope <= 0)
-    # G3.7：收市價喺 MA20 下面，升一日（個頂仲喺 MA20 下面）再跌 → 賣出
-    # （個頂要貼近 MA20（2% 內）先至算「升唔到」——如果個頂離 MA20 好遠，
+    # G3.7：收市價喺 MA 下面，升一日（個頂仲喺 MA 下面）再跌 → 賣出
+    # （個頂要貼近 MA（2% 內）先至算「升唔到」——如果個頂離 MA 好遠，
     # 只係普通波動，唔係失敗反彈，唔應該壓過 G3.4 超賣買入。）
     failed_rally = (
         (close.shift(2) < close.shift(1))
         & (close < close.shift(1))
-        & (close.shift(1) < ma20.shift(1))
-        & ((ma20.shift(1) - close.shift(1)) / ma20.shift(1) < 0.02)
-        & (close < ma20)
+        & (close.shift(1) < ma.shift(1))
+        & ((ma.shift(1) - close.shift(1)) / ma.shift(1) < 0.02)
+        & (close < ma)
     )
-    # G3.8：收市價遠高於 MA20（乖離 > 5%）→ 賣出（預期跌返去）
-    sell_overbought = ((close - ma20) / ma20) > DEVIATION_THRESHOLD
+    # G3.8：收市價遠高於 MA（乖離 > 5%）→ 賣出（預期跌返去）
+    sell_overbought = ((close - ma) / ma) > DEVIATION_THRESHOLD
     # 優先次序：賣出信號（穿越／失敗反彈／超買）> 買入穿越 > 加碼 > 超賣買入
     # （同日唔會同時出現穿越上同穿越下；超賣買入同超買賣出互斥。）
     out = out.where(~buy_oversold, BUY)
@@ -202,6 +210,34 @@ def granville_action(close: pd.Series) -> pd.Series:
     out = out.where(~sell_overbought, SELL)
     out = out.where(~failed_rally, SELL)
     out = out.where(~sell_cross, SELL)
+    return out
+
+
+def granville_multi_ma_action(close: pd.Series) -> pd.Series:
+    """葛蘭碧八大法則（多條 MA 版）：MA5、MA10、MA20、MA60、MA120、MA250
+    各自用同一套規則出一個動作，再用多數票合併。
+
+    合併規則（6 條 MA，每條一票；ADD 當 BUY 票計）：
+    - 買入票（BUY + ADD）多過賣出票，而且買入票 >= 3 → BUY；
+      如果買入票入面 ADD 多過 BUY，就出 ADD（加碼）唔係 BUY。
+    - 賣出票多過買入票，而且賣出票 >= 3 → SELL。
+    - 其他情況（打和、買入票唔夠 3 張、大多數係 HOLD）→ HOLD。
+    短線 MA（MA5/MA10）反應快但易假突破，長線 MA（MA120/MA250）反應慢但穩陣，
+    多數票可以互相抵消單一 MA 嘅假訊號。
+    """
+    per_ma = {p: granville_action(close, ma_period=p) for p in MA_PERIODS}
+    frame = pd.DataFrame(per_ma, index=close.index)
+    buy_votes = (frame == BUY).sum(axis=1) + (frame == ADD).sum(axis=1)
+    sell_votes = (frame == SELL).sum(axis=1)
+    add_votes = (frame == ADD).sum(axis=1)
+    pure_buy_votes = (frame == BUY).sum(axis=1)
+    out = pd.Series(HOLD, index=close.index, dtype=object)
+    buy_win = (buy_votes > sell_votes) & (buy_votes >= 3)
+    sell_win = (sell_votes > buy_votes) & (sell_votes >= 3)
+    # 買入贏嗰陣，ADD 票多過純 BUY 票就出 ADD，否則出 BUY。
+    out = out.where(~(buy_win & (add_votes > pure_buy_votes)), ADD)
+    out = out.where(~(buy_win & (add_votes <= pure_buy_votes)), BUY)
+    out = out.where(~sell_win, SELL)
     return out
 
 
@@ -228,10 +264,11 @@ def combine_actions(boll: pd.Series, granville: pd.Series) -> pd.Series:
 
 
 def stock_trade_action(close: pd.Series) -> pd.Series:
-    """一隻股票每日嘅最終買賣動作（BOLL + 葛蘭碧合併，BOLL 突破買入優先）。"""
+    """一隻股票每日嘅最終買賣動作（BOLL + 葛蘭碧合併，BOLL 突破買入優先）。
+    葛蘭碧用多條 MA 版：MA5/10/20/60/120/250 各自出訊號再多數票合併。"""
     ind = compute_trade_indicators(close)
     b = boll_action(close)
-    g = granville_action(close)
+    g = granville_multi_ma_action(close)
     # BOLL 突破買入優先：穿越上軌 + MACD 低位金叉確認 → BUY，壓過葛蘭碧賣出（包括 G3.8）
     breakout_buy = (
         _cross_up(close.astype(float), ind["BOLL_upper"])
@@ -243,11 +280,22 @@ def stock_trade_action(close: pd.Series) -> pd.Series:
     return combined
 
 
-def panel_trade_actions(prices: pd.DataFrame) -> pd.DataFrame:
+def apply_regime_gate(actions: pd.DataFrame, modes: pd.DataFrame) -> pd.DataFrame:
+    """趨勢閘（方案 B，2026-11-11 用家要求）：隻股票嗰日處於多頭模式（bull）嗰陣，
+    BOLL／葛蘭碧嘅 SELL 訊號改為 HOLD——升勢確認咗就唔好同趨勢對抗，
+    均值回歸嘅賣出訊號喺升市多數係錯嘅。BUY／ADD／HOLD 唔受影響。
+    模式用 regime.py 嘅 panel_modes（日線 MA 排列 + 週線空頭降級），
+    模式同訊號都係用嗰日或之前嘅收市價計，冇 look-ahead。
+    """
+    return actions.where(~((modes == "bull") & (actions == SELL)), HOLD)
+
+
+def panel_trade_actions(prices: pd.DataFrame, regime_gate: bool = REGIME_GATE_DEFAULT) -> pd.DataFrame:
     """成個資產池每日買賣動作（index = 日期，columns = 股票代碼）。
 
     價錢係小時線嗰陣，先重抽樣做日線收市價再計訊號（BOLL / MA / MACD 係日線概念），
     回傳嘅 index 係日線日期；回測嗰陣用日期對返每支 bar。
+    regime_gate=True（預設）：多頭模式嗰日嘅 SELL 改為 HOLD（見 apply_regime_gate）。
     """
     if prices.empty:
         return pd.DataFrame(index=prices.index, columns=prices.columns)
@@ -255,15 +303,20 @@ def panel_trade_actions(prices: pd.DataFrame) -> pd.DataFrame:
     daily = prices
     if len(prices.index) and ((prices.index.hour != 0) | (prices.index.minute != 0)).any():
         daily = prices.resample("D").last().dropna(how="all")
-    return pd.DataFrame(
+    actions = pd.DataFrame(
         {ticker: stock_trade_action(daily[ticker]) for ticker in daily.columns},
         index=daily.index,
     )
+    if regime_gate:
+        actions = apply_regime_gate(actions, rg.panel_modes(daily))
+    return actions
 
 
-def latest_trade_rules(prices: pd.DataFrame) -> pd.DataFrame:
-    """儀表板用：每隻股票最新一日嘅 BOLL 動作、葛蘭碧動作、最終動作、收市價、位置。"""
+def latest_trade_rules(prices: pd.DataFrame, regime_gate: bool = REGIME_GATE_DEFAULT) -> pd.DataFrame:
+    """儀表板用：每隻股票最新一日嘅 BOLL 動作、葛蘭碧動作（多條 MA 各自出訊號＋合併結果）、
+    趨勢模式、最終動作（已套用趨勢閘）、收市價、位置。"""
     rows = []
+    modes = rg.panel_modes(prices).iloc[-1] if not prices.empty else pd.Series(dtype=object)
     for ticker in prices.columns:
         close = prices[ticker].dropna()
         if close.empty:
@@ -271,22 +324,28 @@ def latest_trade_rules(prices: pd.DataFrame) -> pd.DataFrame:
         ind = compute_trade_indicators(close)
         last = ind.iloc[-1]
         b = boll_action(close).iloc[-1]
-        g = granville_action(close).iloc[-1]
+        g = granville_multi_ma_action(close).iloc[-1]
         final = stock_trade_action(close).iloc[-1]
-        rows.append(
-            {
-                "ticker": ticker,
-                "close": float(last["close"]),
-                "BOLL_upper": float(last["BOLL_upper"]),
-                "BOLL_mid": float(last["BOLL_mid"]),
-                "BOLL_lower": float(last["BOLL_lower"]),
-                "%B": float(last["pct_b"]),
-                "MA20": float(last["MA20"]),
-                "DIF": float(last["DIF"]),
-                "DEA": float(last["DEA"]),
-                "BOLL": b,
-                "Granville": g,
-                "動作": final,
-            }
-        )
+        mode = str(modes.get(ticker, "range"))
+        if regime_gate and mode == "bull" and final == SELL:
+            final = HOLD
+        per_ma = {p: granville_action(close, ma_period=p).iloc[-1] for p in MA_PERIODS}
+        row = {
+            "ticker": ticker,
+            "close": float(last["close"]),
+            "BOLL_upper": float(last["BOLL_upper"]),
+            "BOLL_mid": float(last["BOLL_mid"]),
+            "BOLL_lower": float(last["BOLL_lower"]),
+            "%B": float(last["pct_b"]),
+            "MA20": float(last["MA20"]),
+            "DIF": float(last["DIF"]),
+            "DEA": float(last["DEA"]),
+            "BOLL": b,
+            "Granville": g,
+            "模式": mode,
+            "動作": final,
+        }
+        for p in MA_PERIODS:
+            row[f"MA{p}訊號"] = per_ma[p]
+        rows.append(row)
     return pd.DataFrame(rows)

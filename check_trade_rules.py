@@ -99,16 +99,43 @@ def main() -> int:
         print("  SKIP 穿越上軌 + MACD 低位金叉 → BUY（合成數據冇呢種情況）")
     check("BOLL 動作只得 BUY/SELL/ADD/HOLD", set(b.unique()) <= {"BUY", "SELL", "ADD", "HOLD"})
 
-    print("== 葛蘭碧八大法則 ==")
-    g = tr.granville_action(close)
-    check("葛蘭碧動作只得 BUY/SELL/ADD/HOLD", set(g.unique()) <= {"BUY", "SELL", "ADD", "HOLD"})
+    print("== 葛蘭碧八大法則（多條 MA） ==")
+    g = tr.granville_multi_ma_action(close)
+    check("多條 MA 合併動作只得 BUY/SELL/ADD/HOLD", set(g.unique()) <= {"BUY", "SELL", "ADD", "HOLD"})
+    # 每條 MA 各自出訊號：granville_action(ma_period=...) 要接受唔同 MA
+    for p in tr.MA_PERIODS:
+        gp = tr.granville_action(close, ma_period=p)
+        check(f"MA{p} 各自出訊號（只得 BUY/SELL/ADD/HOLD）", set(gp.unique()) <= {"BUY", "SELL", "ADD", "HOLD"})
+    # 多數票邏輯：6 條 MA 入面買入票 >= 3 而且多過賣出票 → BUY/ADD；賣出票 >= 3 而且多過買入票 → SELL
+    per_ma = pd.DataFrame({p: tr.granville_action(close, ma_period=p) for p in tr.MA_PERIODS}, index=close.index)
+    buy_votes = ((per_ma == "BUY") | (per_ma == "ADD")).sum(axis=1)
+    sell_votes = (per_ma == "SELL").sum(axis=1)
+    buy_win = (buy_votes > sell_votes) & (buy_votes >= 3)
+    sell_win = (sell_votes > buy_votes) & (sell_votes >= 3)
+    if buy_win.any():
+        check("買入票 >= 3 而且多過賣出票 → BUY/ADD", bool(((g[buy_win] == "BUY") | (g[buy_win] == "ADD")).all()), f"n={int(buy_win.sum())}")
+    if sell_win.any():
+        check("賣出票 >= 3 而且多過買入票 → SELL", bool((g[sell_win] == "SELL").all()), f"n={int(sell_win.sum())}")
+    neither = ~(buy_win | sell_win)
+    if neither.any():
+        check("其他情況（打和／票唔夠）→ HOLD", bool((g[neither] == "HOLD").all()), f"n={int(neither.sum())}")
+    # 多數票無 look-ahead
+    trunc = close.iloc[:-20]
+    g_full = tr.granville_multi_ma_action(close)
+    g_trunc = tr.granville_multi_ma_action(trunc)
+    common = g_trunc.index.intersection(g_full.index)
+    check("多條 MA 合併無 look-ahead", bool((g_trunc.loc[common] == g_full.loc[common]).all()))
+
+    print("== 葛蘭碧八大法則（單條 MA20，對照） ==")
+    g20 = tr.granville_action(close, ma_period=20)
+    check("MA20 動作只得 BUY/SELL/ADD/HOLD", set(g20.unique()) <= {"BUY", "SELL", "ADD", "HOLD"})
     # 穿越 MA20 向上（MA 唔跌）→ BUY
     ma20 = ind["MA20"]
     slope = ind["MA20_slope"]
     cross_up_ma = (close.shift(1) <= ma20.shift(1)) & (close > ma20)
     idx = (cross_up_ma & (slope >= 0))[lambda s: s].index
     if len(idx) > 0:
-        check("穿越 MA20 向上（MA 唔跌）→ BUY", bool((g.loc[idx] == "BUY").all()), f"n={len(idx)}")
+        check("穿越 MA20 向上（MA 唔跌）→ BUY", bool((g20.loc[idx] == "BUY").all()), f"n={len(idx)}")
     else:
         print("  SKIP 穿越 MA20 向上（合成數據冇呢種情況）")
     # 遠低於 MA20（> 5%）→ BUY（但係「新鮮跌穿 MA20」嗰日例外：嗰日係 G3.5/G3.6 賣出，
@@ -117,17 +144,17 @@ def main() -> int:
     far_below = ((ma20 - close) / ma20) > tr.DEVIATION_THRESHOLD
     idx = (far_below & ~cross_down_ma)[lambda s: s].index
     if len(idx) > 0:
-        check("遠低於 MA20（> 5%，非新鮮跌穿）→ BUY", bool((g.loc[idx] == "BUY").all()), f"n={len(idx)}")
+        check("遠低於 MA20（> 5%，非新鮮跌穿）→ BUY", bool((g20.loc[idx] == "BUY").all()), f"n={len(idx)}")
     else:
         print("  SKIP 遠低於 MA20（合成數據冇呢種情況）")
     # 新鮮跌穿 MA20 嗰日，就算跌到遠低於 MA20，都應該係 SELL（G3.5/G3.6 優先）
     idx2 = (far_below & cross_down_ma)[lambda s: s].index
     if len(idx2) > 0:
-        check("新鮮跌穿 MA20（就算遠低於）→ SELL", bool((g.loc[idx2] == "SELL").all()), f"n={len(idx2)}")
+        check("新鮮跌穿 MA20（就算遠低於）→ SELL", bool((g20.loc[idx2] == "SELL").all()), f"n={len(idx2)}")
     # 遠高於 MA20（> 5%）→ SELL（除非 BOLL 突破買入優先，呢度只測葛蘭碧本身）
     idx = (((close - ma20) / ma20) > tr.DEVIATION_THRESHOLD)[lambda s: s].index
     if len(idx) > 0:
-        check("遠高於 MA20（> 5%）→ SELL", bool((g.loc[idx] == "SELL").all()), f"n={len(idx)}")
+        check("遠高於 MA20（> 5%）→ SELL", bool((g20.loc[idx] == "SELL").all()), f"n={len(idx)}")
     else:
         print("  SKIP 遠高於 MA20（合成數據冇呢種情況）")
 
@@ -157,6 +184,55 @@ def main() -> int:
     trunc_act = tr.stock_trade_action(trunc)
     common = trunc_act.index.intersection(full_act.index)
     check("截短重計，overlapping 動作唔變", bool((trunc_act.loc[common] == full_act.loc[common]).all()))
+
+    print("== 儀表板最新動作表（回歸：MA20 欄唔可以俾每條 MA 訊號欄覆蓋） ==")
+    # 2026-11-11 用家實測 crash：latest_trade_rules 用 MA{p} 做每條 MA 訊號欄名，
+    # p=20 嗰陣覆蓋咗原本 float 嘅 MA20 價錢欄，app.py style.format({"MA20": "{:.2f}"})
+    # 格式化字串出 ValueError。修正後每條 MA 訊號欄改名做 MA{p}訊號，MA20 欄保持 float。
+    panel = pd.DataFrame({"6823.HK": close, "0005.HK": close * 5.0}, index=close.index)
+    latest = tr.latest_trade_rules(panel)
+    check("MA20 欄係數字（float），唔係字串動作", bool(pd.api.types.is_numeric_dtype(latest["MA20"])))
+    for p in tr.MA_PERIODS:
+        col = f"MA{p}訊號"
+        check(f"{col} 欄存在而且只得 BUY/SELL/ADD/HOLD", col in latest.columns and set(latest[col].unique()) <= {"BUY", "SELL", "ADD", "HOLD"})
+    # 用 app.py 同一個 format dict 實際 render Styler（fake-streamlit render test 捉唔到呢個 crash，
+    # 因為 fake st.dataframe 唔會真係 render；呢度直接 to_html 先會觸發 ValueError）。
+    try:
+        html = latest.style.format({"close": "{:.2f}", "BOLL_upper": "{:.2f}", "BOLL_mid": "{:.2f}", "BOLL_lower": "{:.2f}", "%B": "{:.2f}", "MA20": "{:.2f}", "DIF": "{:.2f}", "DEA": "{:.2f}"}).to_html()
+        check("儀表板動作表 Styler 實際 render 得到（app.py 嗰個 format dict）", len(html) > 0)
+    except Exception as e:
+        check(f"儀表板動作表 Styler 實際 render 得到（app.py 嗰個 format dict）", False, str(e))
+
+    print("== 趨勢閘（方案 B：多頭模式嗰日 SELL → HOLD） ==")
+    import regime as rg
+    # 單元測試：apply_regime_gate 只改 bull + SELL，其他唔郁
+    idx = pd.bdate_range("2025-01-02", periods=4)
+    acts_u = pd.DataFrame({"A": ["SELL", "BUY", "SELL", "HOLD"], "B": ["SELL", "SELL", "ADD", "SELL"]}, index=idx)
+    modes_u = pd.DataFrame({"A": ["bull", "bull", "bear", "range"], "B": ["bull", "range", "bull", "bear"]}, index=idx)
+    gated_u = tr.apply_regime_gate(acts_u, modes_u)
+    check("bull + SELL → HOLD", bool((gated_u.loc[idx[0], "A"] == "HOLD") and (gated_u.loc[idx[0], "B"] == "HOLD")))
+    check("bull + BUY 唔變", bool(gated_u.loc[idx[1], "A"] == "BUY"))
+    check("bear/range + SELL 唔變", bool((gated_u.loc[idx[2], "A"] == "SELL") and (gated_u.loc[idx[3], "B"] == "SELL")))
+    check("bull + ADD 唔變", bool(gated_u.loc[idx[2], "B"] == "ADD"))
+    # 全版對照：gated 只會將 SELL 變 HOLD，唔會變出 BUY／SELL，亦唔會將 HOLD 變 SELL
+    panel_full = pd.DataFrame({"6823.HK": close, "0005.HK": close * 5.0}, index=close.index)
+    ungated = tr.panel_trade_actions(panel_full, regime_gate=False)
+    gated = tr.panel_trade_actions(panel_full, regime_gate=True)
+    changed = gated != ungated
+    check("趨勢閘只改 SELL → HOLD（唔會變出其他動作）", bool((((ungated == "SELL") & (gated == "HOLD")) | ~changed).all().all()), f"n={int(changed.sum().sum())}")
+    check("趨勢閘預設開啟（panel_trade_actions 預設 = gated）", bool((tr.panel_trade_actions(panel_full) == gated).all().all()))
+    # 趨勢閘無 look-ahead：截短重計，overlapping 動作唔變
+    trunc_p = panel_full.iloc[:-20]
+    g_full = tr.panel_trade_actions(panel_full, regime_gate=True)
+    g_trunc = tr.panel_trade_actions(trunc_p, regime_gate=True)
+    common_g = g_trunc.index.intersection(g_full.index)
+    check("趨勢閘無 look-ahead", bool((g_trunc.loc[common_g] == g_full.loc[common_g]).all().all()))
+    # latest_trade_rules 嘅「動作」欄係 gated，「模式」欄有 bull/bear/range
+    latest_g = tr.latest_trade_rules(panel_full, regime_gate=True)
+    check("最新動作表有「模式」欄", "模式" in latest_g.columns and set(latest_g["模式"].unique()) <= {"bull", "bear", "range"})
+    bull_sell = (latest_g["模式"] == "bull") & (latest_g["Granville"] == "SELL")
+    if bull_sell.any():
+        check("多頭模式嗰日最終動作唔係 SELL", bool((latest_g.loc[bull_sell, "動作"] != "SELL").all()))
 
     print("== 訊號回測 ==")
     if args.mock:
@@ -188,6 +264,10 @@ def main() -> int:
             prices, w, initial_capital=1_000_000, fee_rate=0.0, rebalance_freq="D"
         )
         check("唔傳 trade_actions 仍係舊回測（原因 REBALANCE）", set(res_old.trade_records["reason"].unique()) <= {"REBALANCE"} if not res_old.trade_records.empty else True)
+        # 第一日唔係無條件建倉：訊號交易嗰陣，2025-01-02 只會跟訊號，唔會自動買滿。
+        # （2025-01-02 嗰日加權重嘅股票訊號係 HOLD／SELL，BUY 訊號嗰啲權重係 0%，所以 0 單。）
+        jan2 = res.trade_records[res.trade_records["date"] == "2025-01-02"]
+        check("第一日（2025-01-02）唔係無條件建倉（0 單，全數現金）", len(jan2) == 0 and float(res.daily_portfolio.loc["2025-01-02", "cash"]) == 1_000_000.0, f"n={len(jan2)}")
         print(f"  [info] 訊號回測 2025 保守型：${res.metrics['final_value']:,.0f}（{res.metrics['total_return']:+.2%}，{len(res.trade_records)} 單）vs 舊回測 ${res_old.metrics['final_value']:,.0f}（{res_old.metrics['total_return']:+.2%}，{len(res_old.trade_records)} 單）")
         print(f"\n通過 {PASSED} / {PASSED + FAILED} 項")
         return 0 if FAILED == 0 else 1

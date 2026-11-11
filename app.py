@@ -1338,9 +1338,10 @@ def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
     st.caption(
         "BOLL：收市價穿越上軌 + MACD 低位金叉 = BUY（突破買入）；穿越下軌 = BUY（超賣）；"
         "由下向上穿越中線 = ADD；由上向下穿越中線 = SELL。"
-        "葛蘭碧：收市價穿越 MA20（MA 唔跌）= BUY；貼近 MA20 守得住再升 = ADD；"
-        "遠低於 MA20（> 5%）= BUY；穿越 MA20 向下（MA 唔升）= SELL；"
-        "喺 MA20 下面反彈失敗 = SELL；遠高於 MA20（> 5%）= SELL。"
+        "葛蘭碧（多條 MA 版）：MA5／MA10／MA20／MA60／MA120／MA250 各自用八大法則出訊號，"
+        "再多數票合併——買入票（BUY + ADD）多過賣出票而且 >= 3 張就 BUY（ADD 票多過純 BUY 票就 ADD），"
+        "賣出票多過買入票而且 >= 3 張就 SELL，其他情況 HOLD。"
+        "趨勢閘：隻股票處於多頭模式（bull）嗰日，SELL 訊號改為 HOLD（唔好同趨勢對抗）。"
         "兩邊衝突就 HOLD；有 MACD 金叉確認嘅突破買入優先，壓過葛蘭碧賣出。"
     )
     st.markdown("**三層跟蹤框架：最新模式與動作（只供參考）**")

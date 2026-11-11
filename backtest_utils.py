@@ -478,12 +478,17 @@ def run_fixed_weight_backtest(
 def _fixed_weight_schedule(index: pd.DatetimeIndex, freq: str) -> List[pd.Timestamp]:
     """固定權重再平衡嘅日程：日線同小時線都啱用。
     - "H"：每個 bar 都係再平衡檢查點（小時線 = 每小時；日線 = 每日，同 "D" 一樣）。
-      唔係每個檢查點都一定有交易——_rebalance_to_target 只會喺權重偏離超過半手嗰陣先落單。
+      唔係每個檢查點都一定有交易——訊號交易嗰陣，有 BUY／SELL 訊號先落單；
+      固定權重嗰陣，_rebalance_to_target 只會喺權重偏離超過半手嗰陣先落單。
       例如 0005.HK 朝早 80.5、晏晝升到 85.5，權重偏離夠大就會喺 13:00 嗰支 bar 賣，唔使等收市。
     - "D"：每個交易日最後一個 bar（日線 = 嗰日收市；小時線 = 嗰日 15:30 嗰個 bar）
     - "M"：每個月最後一個交易日最後一個 bar
     - "Q"：每季最後一個交易日最後一個 bar
-    第一個 bar 一定係建倉日。
+    第一個 bar 係第一個檢查日，唔係無條件建倉日：
+    用訊號交易（trade_actions）嗰陣，第一日都一樣要跟訊號——有 BUY／ADD 訊號先買，
+    HOLD／SELL 就唔買，唔會自動買滿目標權重。2025-01-02 三個等級都係 0 單交易、
+    全數現金，就係因為嗰日加權重嘅股票訊號係 HOLD／SELL。
+    用固定權重再平衡（冇 trade_actions）嗰陣，第一日先至係建倉日（買滿目標權重）。
     """
     if freq == "H":
         return index.tolist()
