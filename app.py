@@ -1345,7 +1345,7 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
         k_ticker = st.selectbox(
             "股票",
             options=list(prices.columns),
-            index=list(prices.columns).index("0700.HK") if "0700.HK" in prices.columns else 0,
+            index=0,  # 預設選資產池第一隻（0981.HK 中芯國際）
             format_func=lambda c: f"{c} {du.ASSET_UNIVERSE.get(c, '')}",
             key="kline_ticker",
         )

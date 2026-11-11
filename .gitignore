@@ -4,5 +4,8 @@ __pycache__/
 .venv/
 venv/
 reports/
+reports_2025/
 .streamlit/secrets.toml
 .DS_Store
+# 換資產池時 download_data.py --force 產生的備份（可再生成，不入版控）
+data/*.bak

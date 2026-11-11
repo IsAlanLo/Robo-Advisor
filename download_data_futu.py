@@ -42,7 +42,7 @@ SLEEP_SECONDS = 0.5  # 官方 troubleshooting 建議：請求之間隔 0.5 秒�
 
 
 def yf_to_futu(ticker: str) -> str:
-    """yfinance 代號 → 富途代號：1024.HK → HK.01024（5 位、前面補 0）。"""
+    """yfinance 代號 → 富途代號：0981.HK → HK.00981（5 位、前面補 0）。"""
     code = ticker.split(".")[0]
     return f"HK.{code:0>5}"
 

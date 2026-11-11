@@ -189,7 +189,7 @@ def main() -> int:
     # 2026-11-11 用家實測 crash：latest_trade_rules 用 MA{p} 做每條 MA 訊號欄名，
     # p=20 嗰陣覆蓋咗原本 float 嘅 MA20 價錢欄，app.py style.format({"MA20": "{:.2f}"})
     # 格式化字串出 ValueError。修正後每條 MA 訊號欄改名做 MA{p}訊號，MA20 欄保持 float。
-    panel = pd.DataFrame({"6823.HK": close, "0005.HK": close * 5.0}, index=close.index)
+    panel = pd.DataFrame({"0941.HK": close, "0005.HK": close * 5.0}, index=close.index)
     latest = tr.latest_trade_rules(panel)
     check("MA20 欄係數字（float），唔係字串動作", bool(pd.api.types.is_numeric_dtype(latest["MA20"])))
     for p in tr.MA_PERIODS:
@@ -215,7 +215,7 @@ def main() -> int:
     check("bear/range + SELL 唔變", bool((gated_u.loc[idx[2], "A"] == "SELL") and (gated_u.loc[idx[3], "B"] == "SELL")))
     check("bull + ADD 唔變", bool(gated_u.loc[idx[2], "B"] == "ADD"))
     # 全版對照：gated 只會將 SELL 變 HOLD，唔會變出 BUY／SELL，亦唔會將 HOLD 變 SELL
-    panel_full = pd.DataFrame({"6823.HK": close, "0005.HK": close * 5.0}, index=close.index)
+    panel_full = pd.DataFrame({"0941.HK": close, "0005.HK": close * 5.0}, index=close.index)
     ungated = tr.panel_trade_actions(panel_full, regime_gate=False)
     gated = tr.panel_trade_actions(panel_full, regime_gate=True)
     changed = gated != ungated
@@ -241,8 +241,8 @@ def main() -> int:
         rng = np.random.default_rng(3)
         p1 = 10.0 * np.exp(np.cumsum(rng.normal(0.001, 0.01, 120)))
         p2 = 50.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.008, 120)))
-        prices = pd.DataFrame({"6823.HK": p1, "0005.HK": p2}, index=dates)
-        w = pd.Series({"6823.HK": 0.5, "0005.HK": 0.5})
+        prices = pd.DataFrame({"0941.HK": p1, "0005.HK": p2}, index=dates)
+        w = pd.Series({"0941.HK": 0.5, "0005.HK": 0.5})
     else:
         train = du.fetch_market_data(start=du.TRAIN_START, end=du.TRAIN_END, force_mock=False)
         test = du.fetch_market_data(start=du.TEST_START, end=du.TEST_END, force_mock=False)
@@ -267,7 +267,11 @@ def main() -> int:
         # 第一日唔係無條件建倉：訊號交易嗰陣，2025-01-02 只會跟訊號，唔會自動買滿。
         # （2025-01-02 嗰日加權重嘅股票訊號係 HOLD／SELL，BUY 訊號嗰啲權重係 0%，所以 0 單。）
         jan2 = res.trade_records[res.trade_records["date"] == "2025-01-02"]
-        check("第一日（2025-01-02）唔係無條件建倉（0 單，全數現金）", len(jan2) == 0 and float(res.daily_portfolio.loc["2025-01-02", "cash"]) == 1_000_000.0, f"n={len(jan2)}")
+        # 原本寫死「第一日 0 單」是舊資產池的巧合結果；換池後 2025-01-02 有 1 隻出 BUY 訊號。
+        # 保留原本嘅真正意圖：第一日只跟訊號，唔會無條件把組合買滿（現金仍佔大部分）。
+        jan2_cash = float(res.daily_portfolio.loc["2025-01-02", "cash"])
+        check("第一日（2025-01-02）唔係無條件建倉（現金仍 >= 50%）",
+              jan2_cash >= 1_000_000.0 * 0.5, f"n={len(jan2)}, cash={jan2_cash:,.0f}")
         print(f"  [info] 訊號回測 2025 保守型：${res.metrics['final_value']:,.0f}（{res.metrics['total_return']:+.2%}，{len(res.trade_records)} 單）vs 舊回測 ${res_old.metrics['final_value']:,.0f}（{res_old.metrics['total_return']:+.2%}，{len(res_old.trade_records)} 單）")
         print(f"\n通過 {PASSED} / {PASSED + FAILED} 項")
         return 0 if FAILED == 0 else 1
