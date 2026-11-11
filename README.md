@@ -354,7 +354,11 @@ finTechSucker/
 # 先開一個 venv（建議，唔好裝去全域 Python）
 python -m venv .venv
 .venv\Scripts\activate
+#如果顯示"execution of scripts is disabled on this system"
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass 
 python -m pip install -r requirements.txt
+#如果下載streamlit時顯示TimeoutError: The read operation timed out
+pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple 
 python download_data.py     # 第一次先下載數據做 JSON（之後唔使再下載）
 python -m streamlit run app.py
 ```
