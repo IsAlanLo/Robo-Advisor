@@ -202,7 +202,8 @@ def render_data_source_banner(data: du.MarketData) -> None:
 def render_questionnaire() -> None:
     st.subheader("🧭 風險承受能力問卷")
     st.markdown(
-        "請回答以下 5 題（投資期限、可接受最大回撤、投資經驗、流動性需求、短期下跌 15% 的反應）。"
+        "請回答以下 8 題（投資目標、投資期限、最長投資年期、收入分配百分比、緊急備用資金、"
+        "投資經驗、可接受最大回撤、短期下跌 15% 的反應）。"
         "系統會按總分把你分為 **保守 / 平穩 / 激進** 三檔，再據此選擇 Markowitz 的目標函數與單資產上限。"
     )
     st.caption("未提交問卷前，不會顯示任何推薦組合結果。")

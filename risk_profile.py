@@ -1,11 +1,15 @@
 """風險承受能力問卷與三檔風險配置（階段 2）。
 
-問卷共 5 題，每題 1–4 分，總分 5–20 分：
-    5  – 9   保守（Conservative）   objective = min_variance，單資產上限 0.20
-    10 – 14  平穩（Balanced）       objective = max_sharpe，  單資產上限 0.30
-    15 – 20  激進（Aggressive）     objective = max_return，  單資產上限 0.45
+問卷共 8 題，每題 1–4 分，總分 8–32 分（2026-11-11 使用者決定：由 5 題擴充到 8 題，
+加入銀行問卷嘅收入分配百分比、投資目標、最長投資年期、緊急備用資金四題；
+Q2 同 Q9（一年價格波動）實質係同一條問題，保留 Q2、刪 Q9）：
+    8  – 16  保守（Conservative）   objective = min_variance，單資產上限 0.20
+    17 – 24  平穩（Balanced）       objective = max_sharpe，  單資產上限 0.30
+    25 – 32  激進（Aggressive）     objective = max_return，  單資產上限 0.45
 
-題目覆蓋：投資期限、可接受最大回撤、投資經驗、流動性需求、短期下跌 15% 的反應。
+題目覆蓋（銀行問卷常見次序：目標 → 年期 → 財務狀況 → 經驗 → 風險意願）：
+投資目標、投資期限、最長投資年期、收入分配百分比、緊急備用資金、投資經驗、
+可接受最大回撤、短期下跌 15% 的反應。
 """
 
 from __future__ import annotations
@@ -29,6 +33,17 @@ class Question:
 
 QUESTIONS: Tuple[Question, ...] = (
     Question(
+        key="objective",
+        text="你的投資目標是？",
+        help="投資目標直接反映你願意為回報承受幾大風險。",
+        options=(
+            ("資本保障：旨在保障本金，爭取穩定但較低的回報", 1),
+            ("收益：旨在收取定期收益（利息／股息），本金輕微波動可接受", 2),
+            ("平衡增長：旨在平衡收益與增長，中等波動可接受", 3),
+            ("進取型增長：旨在透過投資以爭取最高總回報，投資可能包括槓桿及複雜／非傳統產品", 4),
+        ),
+    ),
+    Question(
         key="horizon",
         text="你的投資期限大約多長？（短期內是否需要取回本金）",
         help="投資期限越長，越有時間承受短期波動、等待價值回歸。",
@@ -40,14 +55,36 @@ QUESTIONS: Tuple[Question, ...] = (
         ),
     ),
     Question(
-        key="drawdown",
-        text="如果組合一年內最多下跌 30%，你能接受嗎？（可接受的最大回撤）",
-        help="最大回撤是評估風險承受能力最直接的指標之一。",
+        key="max_horizon",
+        text="你可接受的最長投資年期是？",
+        help="最長可接受年期越長，越有時間承受短期波動、等待價值回歸。",
         options=(
-            ("最多只能接受 5% 的下跌", 1),
-            ("最多能接受 15% 的下跌", 2),
-            ("最多能接受 30% 的下跌", 3),
-            ("30% 以上的下跌也可以接受", 4),
+            ("1 年或以下", 1),
+            ("3 年或以下", 2),
+            ("5 年或以下", 3),
+            ("10 年或以下", 4),
+        ),
+    ),
+    Question(
+        key="income_share",
+        text="你計劃將收入的多少百分比分配作投資及儲蓄用途？",
+        help="願意將較高比例收入投放市場，代表承受能力較高。",
+        options=(
+            ("10% 或以下", 1),
+            ("10% 至 20%", 2),
+            ("20% 至 30%", 3),
+            ("超過 30%", 4),
+        ),
+    ),
+    Question(
+        key="emergency_fund",
+        text="你已預留多少個月的支出作為緊急備用資金？（不包括投資資產）",
+        help="應急儲備越充足，越有能力承受投資波動而唔使被迫賣出。",
+        options=(
+            ("少於 3 個月", 1),
+            ("3 至 <6 個月", 2),
+            ("6 至 <12 個月", 3),
+            ("12 個月或以上", 4),
         ),
     ),
     Question(
@@ -58,18 +95,18 @@ QUESTIONS: Tuple[Question, ...] = (
             ("完全沒有投資經驗", 1),
             ("少於 2 年，主要買過基金或定期存款", 2),
             ("2 – 5 年，自己選股或買賣 ETF", 3),
-            ("5 年以上，熟悉衍生工具或槓桿操作", 4),
+            ("5 年以上，熟悉股票、ETF、債券等多種資產", 4),
         ),
     ),
     Question(
-        key="liquidity",
-        text="你對這筆資金的流動性需求有多高？",
-        help="短期內可能需要動用的資金，不宜配置在高波動資產上。",
+        key="drawdown",
+        text="組合一年內最多下跌幾多，你先接受到？（可接受的最大回撤）",
+        help="最大回撤是評估風險承受能力最直接的指標之一。",
         options=(
-            ("半年內可能需要動用大部分資金", 1),
-            ("1 – 2 年內可能需要動用", 2),
-            ("3 年內大概不會動用", 3),
-            ("5 年以上都不會動用", 4),
+            ("最多只能接受 5% 的下跌", 1),
+            ("最多能接受 15% 的下跌", 2),
+            ("最多能接受 30% 的下跌", 3),
+            ("30% 以上的下跌也可以接受", 4),
         ),
     ),
     Question(
@@ -107,8 +144,8 @@ RISK_PROFILES: Dict[str, RiskProfile] = {
         name="保守型（Conservative）",
         objective="min_variance",
         max_weight=0.20,
-        min_score=5,
-        max_score=9,
+        min_score=8,
+        max_score=16,
         headline="優先控制波動與回撤",
         strategy=(
             "目標函數 **min_variance**：在可行範圍內最小化組合年化變異數，令淨值曲線盡量平順。\n\n"
@@ -123,8 +160,8 @@ RISK_PROFILES: Dict[str, RiskProfile] = {
         name="平穩型（Balanced）",
         objective="max_sharpe",
         max_weight=0.30,
-        min_score=10,
-        max_score=14,
+        min_score=17,
+        max_score=24,
         headline="在收益與風險之間取得平衡",
         strategy=(
             "目標函數 **max_sharpe**：最大化風險調整後報酬（以無風險利率 3% 計算超額收益）。\n\n"
@@ -138,8 +175,8 @@ RISK_PROFILES: Dict[str, RiskProfile] = {
         name="進取型（Aggressive）",
         objective="max_return",
         max_weight=0.45,
-        min_score=15,
-        max_score=20,
+        min_score=25,
+        max_score=32,
         headline="以追求預期收益為目標，接受較大波動",
         strategy=(
             "目標函數 **max_return**：在權重上限內最大化組合預期年化收益。\n\n"
@@ -163,7 +200,7 @@ def classify(score: int) -> RiskProfile:
         if profile.min_score <= score <= profile.max_score:
             return profile
     # 分數落在範圍外（理論上不會發生）時就近歸檔
-    return RISK_PROFILES["conservative"] if score < 10 else RISK_PROFILES["aggressive"]
+    return RISK_PROFILES["conservative"] if score < RISK_PROFILES["balanced"].min_score else RISK_PROFILES["aggressive"]
 
 
 def profile_from_key(key: str) -> RiskProfile:

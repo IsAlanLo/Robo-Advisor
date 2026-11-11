@@ -39,7 +39,7 @@ def _check(name: str, ok: bool, detail: str = "") -> bool:
 
 def check_questionnaire_bands(checks: list[bool]) -> None:
     print("\n--- 問卷分檔 ---")
-    cases = {5: "conservative", 9: "conservative", 10: "balanced", 14: "balanced", 15: "aggressive", 20: "aggressive"}
+    cases = {8: "conservative", 16: "conservative", 17: "balanced", 24: "balanced", 25: "aggressive", 32: "aggressive"}
     for score, expected in cases.items():
         actual = rp.classify(score).key
         checks.append(
@@ -48,9 +48,9 @@ def check_questionnaire_bands(checks: list[bool]) -> None:
 
     lowest = rp.total_score({q.key: min(s for _, s in q.options) for q in rp.QUESTIONS})
     highest = rp.total_score({q.key: max(s for _, s in q.options) for q in rp.QUESTIONS})
-    checks.append(_check("全選最低分 = 5", lowest == 5, f"{lowest}"))
-    checks.append(_check("全選最高分 = 20", highest == 20, f"{highest}"))
-    checks.append(_check("問卷題數 >= 5", len(rp.QUESTIONS) >= 5, f"{len(rp.QUESTIONS)} 題"))
+    checks.append(_check("全選最低分 = 8", lowest == 8, f"{lowest}"))
+    checks.append(_check("全選最高分 = 32", highest == 32, f"{highest}"))
+    checks.append(_check("問卷題數 = 8", len(rp.QUESTIONS) == 8, f"{len(rp.QUESTIONS)} 題"))
 
 
 def main() -> int:
