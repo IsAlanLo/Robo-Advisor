@@ -2,14 +2,11 @@
 # Install with: pip install -r requirements.txt
 # Recommended: python -m venv .venv && .venv\Scripts\activate (Windows)
 #               or source .venv/bin/activate (macOS / Linux)
-# If .venv\Scripts\activate not success: Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 # Compatibility ranges were verified on 2026-11-10 with the mock checks.
 # streamlit 1.67.0 / pandas 3.1.1 / numpy 2.5.4 / scipy 1.18.1 /
 # scikit-learn 1.9.1 / matplotlib 3.11.2.
 # yfinance is used for daily and hourly market data. futu-api and OpenD are not required.
 # Python 3.11-3.12 is recommended.
-# Download Streamlit(TimeoutError: The read operation timed out): 
-# pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 streamlit>=1.32,<2
 yfinance>=0.2.40,<2  # Yahoo Finance data; hourly prices are adjusted with daily prices
