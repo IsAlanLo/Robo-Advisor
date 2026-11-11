@@ -25,6 +25,8 @@ import numpy as np
 import pandas as pd
 
 import data_utils as du
+import regime as rg
+import signals as sg
 import portfolio_optimizer as po
 
 FREQ_LABELS: Dict[str, str] = {"D": "每日", "M": "每月", "Q": "每季"}
@@ -140,7 +142,7 @@ def _rebalance_to_target(
         if price <= 0 or shares[ticker] <= 0:
             continue
         # V2: 成交價必須跟港交所檔位（見 data_utils.round_to_tick）。
-        # yfinance 收市價有任意小數（例如 80.2753），顯示做 80.28，但 80.28 × 400 = 32,112
+        # 收市價有任意小數（例如 80.2753），顯示做 80.28，但 80.28 × 400 = 32,112
         # 同實際金額 32,110.12 對唔上，亦唔係真實可成交嘅價（$20–$100 檔位係 $0.05，
         # 只可以買 80.25 / 80.30）。所以成個 loop 一律用捨入後嘅 exec_price，
         # 令「成交價 × 股數 = 成交金額」永遠準確。
@@ -497,8 +499,22 @@ def run_fixed_weight_rebalance_backtest(
     initial_capital: float = 1_000_000.0,
     fee_rate: float = 0.001,
     rebalance_freq: str = "D",
+    scores: pd.DataFrame | None = None,
+    actions: pd.DataFrame | None = None,
 ) -> BacktestResult:
     """固定權重 + 定期再平衡：權重永遠唔變，只係定期將持倉拉返去目標權重。
+
+    scores（2026-11-11 新增，optional）：signals.panel_scores 回傳嘅每日總分表。
+    傳入之後，每個再平衡日會先做趨勢過濾——總分 < 0 嘅股票唔買，目標權重歸零，
+    剩低嘅權重按比例重新分配（總和維持 1，唔揸現金）；如果冇一隻股票合格，
+    嗰日就唔再平衡，維持原有持倉。唔傳 scores 就係原本嘅固定權重回測。
+
+    actions（2026-11-11 新增，optional）：regime.panel_actions 回傳嘅每日動作表
+    （buy / hold / exit）。傳入之後，每個再平衡日會先按三層跟蹤框架轉換權重：
+    buy → 目標權重；hold → 現有權重（唔郁）；exit → 0（賣出，唔係做空）。
+    釋放出嚟嘅資金會分配去 buy 嗰啲；如果嗰日冇 buy，就分配去 hold 嗰啲；
+    如果全部都係 exit，嗰日就唔再平衡（唔可以轉做現金）。actions 優先於 scores，
+    兩個同時傳入嗰陣只會用 actions。
 
     用途：2025 年樣本外回測（2026-11-11 使用者鎖定：HK$1,000,000 本金、每日再平衡）。
     假設全部資金買股票（唔主動揸現金）；整手交易買唔到一手而剩低嘅零頭現金唔計息。
@@ -536,22 +552,34 @@ def run_fixed_weight_rebalance_backtest(
     for position, date in enumerate(index):
         price_row = prices_array[position]
         if date in schedule_set:
+            # 三層跟蹤框架（actions）或趨勢過濾（scores）有傳入先至生效：
+            # 唔合格嘅股票權重歸零再重新分配；冇一隻合格就跳過呢次再平衡，維持原有持倉。
             holdings_value_before = sum(shares[tk] * price_row[j] for j, tk in enumerate(tickers))
             portfolio_value = cash + holdings_value_before
-            shares_before = dict(shares)
-            # 兩階段下單：先試算手續費，再以「總值 − 預估手續費」為基數真正下單
-            trial_trades, _tc, _ts = _rebalance_to_target(
-                date, price_row, tickers, weights, portfolio_value, cash, shares_before, config.fee_rate
-            )
-            estimated_fees = float(sum(tr["fee"] for tr in trial_trades))
-            trades, cash, shares = _rebalance_to_target(
-                date, price_row, tickers, weights, max(portfolio_value - estimated_fees, 0.0),
-                cash, shares_before, config.fee_rate,
-            )
-            trade_rows.extend(trades)
-            rebalance_rows.append(
-                {
-                    "date": date, "objective": "fixed_weight", "max_weight": float(weights.max()) if len(weights) else 0.0,
+            eff_weights = weights
+            if actions is not None:
+                current_w = pd.Series(
+                    {tk: shares[tk] * price_row[j] / portfolio_value if portfolio_value > 0 else 0.0
+                     for j, tk in enumerate(tickers)}
+                )
+                eff_weights = rg.effective_weights(weights, actions, date, current_w)
+            elif scores is not None:
+                eff_weights = sg.filtered_weights(weights, scores, date)
+            if eff_weights is not None:
+                shares_before = dict(shares)
+                # 兩階段下單：先試算手續費，再以「總值 − 預估手續費」為基數真正下單
+                trial_trades, _tc, _ts = _rebalance_to_target(
+                    date, price_row, tickers, eff_weights, portfolio_value, cash, shares_before, config.fee_rate
+                )
+                estimated_fees = float(sum(tr["fee"] for tr in trial_trades))
+                trades, cash, shares = _rebalance_to_target(
+                    date, price_row, tickers, eff_weights, max(portfolio_value - estimated_fees, 0.0),
+                    cash, shares_before, config.fee_rate,
+                )
+                trade_rows.extend(trades)
+                rebalance_rows.append(
+                    {
+                        "date": date, "objective": "fixed_weight", "max_weight": float(eff_weights.max()) if len(eff_weights) else 0.0,
                     "portfolio_value_before": portfolio_value,
                     "traded_amount": float(sum(tr["amount"] for tr in trades)),
                     "fee": float(sum(tr["fee"] for tr in trades)),

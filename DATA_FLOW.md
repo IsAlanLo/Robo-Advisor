@@ -2,17 +2,20 @@
 
 一句話講晒，報告 / presentation 可以直接用呢句：
 
-> **數據由 `download_data.py` 用 Yahoo Finance (`yfinance`) 下載，
+> **數據由 `download_data.py` 用富途 OpenAPI 下載，
 > 存成 JSON；之後 `app.py`、`check_*.py`、`backtest_2025.py`
 > 全部都係讀嗰兩個 JSON 檔，唔會再直接下載。**
+>
+> 2026-11-11 起唯一數據源係富途 OpenAPI（取代 Yahoo Finance），
+> 要先開 OpenD 並登入富途戶口先可以下載（預設 127.0.0.1:11111）。
 
 ## 圖
 
 ```
-Yahoo Finance (yfinance)
+Futu OpenAPI (富途)
         │
         ▼
-  download_data.py          ← 唯一會 call yfinance 嘅腳本
+  download_data.py          ← 唯一會 call 富途 OpenAPI 嘅腳本
         │
         ├─► data/train_prices_2020_2024.json   (858 日，2020-01-01 → 2024-12-31)
         │         │
@@ -24,23 +27,23 @@ Yahoo Finance (yfinance)
                   │
                   └─► backtest_2025.py          (評估用，絕對唔用嚟訓練)
         │
-        └─► data/test_prices_2025_hourly.json  (1,710 個小時 bar，2025 年，interval=1h)
+        └─► data/test_prices_2025_hourly.json  (1,467 個小時 bar，2025 年，K_60M)
                   │
                   └─► app.py「2025 年樣本外回測」tab（2025 年回測專用；訓練繼續用日線）
-                      注意：yfinance 小時線本身係未調整股息嘅 raw 價，呢個檔已經用
-                      日線調整價校正過（見 data_utils.adjust_hourly_with_daily），
-                      每日最後一個小時 bar 嘅價 = 當日日線調整價。
+                      注意：富途小時線已經係前復權（QFQ），同日線同一個調整口徑，
+                      唔使再用人手校正；每日最後一個小時 bar 嘅價 = 當日日線收市價。
+                      （yfinance 年代要 adjust_hourly_with_daily 校正，已經唔再用。）
 ```
 
 ## 每個腳本做咩
 
-| 腳本 | 會唔會 call yfinance？ | 讀咩 | 寫咩 |
+| 腳本 | 會唔會 call 富途 OpenAPI？ | 讀咩 | 寫咩 |
 | --- | --- | --- | --- |
-| `download_data.py` | **會，唯一一個** | Yahoo Finance | `data/train_prices_2020_2024.json`、`data/test_prices_2025.json` |
+| `download_data.py` | **會，唯一一個** | 富途 OpenAPI | `data/train_prices_2020_2024.json`、`data/test_prices_2025.json` |
 | `app.py` | 唔會 | `data/train_prices_2020_2024.json`（經 `load_locked_prices()`） | —（畫面顯示） |
 | `check_data.py` 等 4 個 | 唔會（`--mock` 除外，mock 係離線模擬數據） | 同上 | `reports/` 圖表同 CSV |
 | `backtest_2025.py` | 唔會（JSON 唔存在時先至會經 `load_locked_prices()` 下載一次） | train JSON（訓練）、test JSON（評估） | `reports_2025/`、`data/` |
-| `data_utils.py` | 只有 `download_prices_json()` / `fetch_market_data()` 會，係上面兩個函數嘅底層 | — | — |
+| `data_utils.py` | 只有 `download_prices_json()` / `fetch_market_data()` / `fetch_ohlc()` / `fetch_hsi_prices()` 會，係上面兩個函數嘅底層 | — | — |
 
 ## 點樣跑（順序就係上面張圖）
 
@@ -52,7 +55,7 @@ python backtest_2025.py            # 第 3 步：2025 年樣本外驗證，讀 J
 
 如果 `data/*.json` 已經存在，`download_data.py` 會話 `[SKIP]`，唔會重複下載；
 想重新下載，加 `--force`。`app.py` 頂部會顯示數據來源係邊個 JSON 檔，
-唔會含糊話「yfinance」就算。
+唔會含糊話「富途」就算。
 
 ## 點樣證明 2025 年數據冇用嚟訓練
 
@@ -78,7 +81,7 @@ python backtest_2025.py            # 第 3 步：2025 年樣本外驗證，讀 J
 ## K 線圖 (2026-11-10 新增)
 - EDA tab 第 4 節有富途式互動 K 線圖（plotly）：日K／月K／年K，滑鼠移到邊支蠟燭就顯示嗰個
   週期嘅開／高／低／收／成交量，升紅跌綠，下面有 range slider。
-- OHLC 數據由 `data_utils.fetch_ohlc()` 直接問 yfinance（`auto_adjust=True`），唔經 JSON；
+- OHLC 數據由 `data_utils.fetch_ohlc()` 直接問富途 OpenAPI（K_DAY，QFQ 前復權），唔經 JSON；
   月K／年K 由 `data_utils.resample_ohlc()` 將日線合成。`app.py` 用 `st.cache_data` 快取。
 - 新依賴：`plotly>=5.0,<7`（見 requirements.txt）。
 ## K 線圖 + 買賣點 + 技術指標 (2026-11-11 新增)
@@ -91,9 +94,9 @@ python backtest_2025.py            # 第 3 步：2025 年樣本外驗證，讀 J
   BOLL (20, 2σ)、MACD (12, 26, 9) 副圖。均線／BOLL／MACD 用 2020 年起嘅成段歷史計，
   所以日K 嘅 MA250 出得到；月K／年K 嘅長均線要多過現有數據先出得到（月K MA250 要 250 個月），
   出唔到係正常，唔係壞咗。
-- OHLC 由 `data_utils.fetch_ohlc()` 直接問 yfinance（`auto_adjust=True`），`app.py` 用 `st.cache_data` 快取。
+- OHLC 由 `data_utils.fetch_ohlc()` 直接問富途 OpenAPI（K_DAY，QFQ 前復權），`app.py` 用 `st.cache_data` 快取。
 ## 成交價跟港交所檔位 (2026-11-11 新增)
-- yfinance 收市價有任意小數（例如匯豐 2025-04-24 收市 80.2753），顯示做 80.28，
+- 收市價有任意小數（例如匯豐 2025-04-24 收市 80.2753），顯示做 80.28，
   但 80.28 × 400 = 32,112 同實際金額 32,110.12（80.2753 × 400）對唔上，
   而且 80.28 根本唔係真實可成交嘅價。
 - 而家成交之前先將價格捨入到最近嘅港交所檔位（`data_utils.round_to_tick`，
@@ -110,14 +113,15 @@ python backtest_2025.py            # 第 3 步：2025 年樣本外驗證，讀 J
   圖例顯示均線最新數值（例如 "MA5 19.62"）、標題顯示最新價同升跌（例如 "20.23 +3.97%"）、
   最新價有條虛線＋右邊價錢牌、滑鼠有十字光標（spike）。
 - 週期加咗周K（星期五收週）同季K：日K／周K／月K／季K／年K（`data_utils.resample_ohlc` 支援 W、QE）。
-  5日／1分做唔到：1 分鐘數據 yfinance 只保留最近約 7 日，2025 年攞唔到（2026-11-11 實測）。
+  5日／1分做唔到（而家）：1 分鐘數據 yfinance 只保留最近約 7 日，2025 年攞唔到（2026-11-11 實測）。
+  轉用富途之後分鐘線覆蓋約 8 年，技術上攞得到 2025 年分鐘數據，但 K 線圖未做 1 分鐘支援。
 ## 恆指比較 (2026-11-11 新增)
 - 2025 tab 嘅每日組合圖改咗做**累計回報 % vs 恆生指數**：兩條線都由 2025-01-02 0% 起計，
   Y 軸係 %（`portfolio_charts.portfolio_vs_hsi_chart`），標題同圖例寫埋最終回報同邊個跑贏。
   圖內文字用英文（matplotlib 預設字體冇中文），中文結論放喺圖下面嘅 Streamlit caption。
-- 恆指數據：yfinance `^HSI` 日線調整收市價，2025-01-02 19,623.32 → 2025-12-31 25,630.54，
+- 恆指數據：富途 `HK.800000` 日線收市價，2025-01-02 19,623.32 → 2025-12-31 25,630.54，
   全年 **+30.61%**。`download_data.py` 會存成 `data/hsi_2025.json`（`data_utils.load_hsi_prices`
-  優先讀 JSON，冇檔先即時下載；注意 yfinance end 係 exclusive，HSI_END 用 2026-01-01 先包埋除夕半日市）。
+  優先讀 JSON，冇檔先即時下載；HSI_END 用 2026-01-01 先包埋除夕半日市）。
 - 2025 年每日再平衡、HK$1,000,000 本金、整手版實測：進取 +42.6%（跑贏恆指 12.0pp）、
   平衡 +34.9%（跑贏 4.3pp）、保守 +31.6%（跑贏 1.0pp）。三個等級 2025 年都跑贏恆指，
   但保守只贏 1.0pp，唔算多。
@@ -160,4 +164,69 @@ python backtest_2025.py            # 第 3 步：2025 年樣本外驗證，讀 J
   `backtest_2025.py` 整股版保守 $1,319,816／平衡 $1,343,000／進取 $1,418,653。
   驗收返去 check_portfolio 45/45、check_backtest 52/52、backtest_2025 --mock 8/8。
 - 全部規則寫咗入 `README.md`「規則」一節。
+## 技術訊號 (2026-11-11 新增)
+- `signals.py` 由日線收市價計指標（數式同 `eda_charts.kline_figure` 一致）再評分：
+  MA（均線順排＋收市價相對 MA120／MA250）、MACD（DIF vs DEA）、BOLL（%B > 0.8／< 0.2），
+  總分 -3..+3。`panel_scores` 畀回測過濾用，`latest_signals` 畀儀表板用。
+- `backtest_utils.run_fixed_weight_rebalance_backtest(..., scores=...)` 傳入總分表會做趨勢過濾
+  （總分 < 0 唔買，權重重新分配；冇一隻合格就嗰日唔再平衡）；唔傳就等於舊版行為。
+- 雙 regime 驗證（2025 升市＋2022 跌市，日線）：過濾 6 個組合只幫到 1 個，其餘 5 個變差
+  （進取型 2025 年 +41.04% → +9.37%），交易單數多 5–8 倍，所以訊號只做「📶 技術訊號」tab
+  追蹤顯示，唔用嚟交易。驗收：`check_signals.py` 14/14。
+## 三層跟蹤框架 (2026-11-11 新增)
+- `regime.py` 由日線收市價計特徵（MA5/10/20/30/60/120/250、MA120/MA250 斜率、
+  BOLL 中軌／上下軌／%B、MACD DIF/DEA/柱、連續收於 MA20／中軌下方日數），再分三層：
+  第一層均線定模式（多頭／空頭／震盪，週線空頭會將日線多頭降級做震盪），
+  第二層 BOLL 定位置（多頭回踩中軌／中軌有效跌破暫停；空頭反彈至中軌受阻／連續 2 日
+  收於中軌上方先算修復觀察），第三層 MACD 定動能（零軸上方死叉收緊、零軸下方金叉
+  唔當買入信號）；分層出場（MA20 連續 2 日下方／MA60／MA120/MA250 斜率向下）優先級最高。
+- 唔做空：空頭模式只係不抄底（exit 或 hold，絕對唔會 buy）。唔揸現金：權重重新分配，
+  全部 exit 就嗰日唔再平衡。MA5／MA10 短線規則唔用（嗰兩條針對獨立短線倉位）。
+- `backtest_utils.run_fixed_weight_rebalance_backtest(..., actions=regime.panel_actions(prices))`
+  傳入動作表會按框架交易；唔傳就等於舊版行為（預設關閉）。`actions` 優先於 `scores`。
+- 雙 regime 驗證（2025 升市＋2022 跌市，日線）：$0 手續費下 6 個組合全部改善
+  （進取型 2022 年 -44.72% → +0.60%）；0.1% 手續費下 4 個仍然改善，
+  進取型 2025 年（+1.87pp → -3.61pp）同保守型 2022 年（+1.98pp → -1.76pp）轉負。
+  決定：框架只做「📶 技術訊號」tab 追蹤顯示，唔用嚟交易。驗收：`check_regime.py` 16/16。
+## 小時K (2026-11-11 新增)
+- 2025 年回測 tab 嘅 K 線圖加咗**小時K**：週期選項而家係日K／周K／月K／季K／年K／小時K。
+  小時K 用富途 K_60M 真實 OHLC（`data_utils.fetch_ohlc_hourly`，唔係由小時線收市價合成），
+  每日 6 支（10:30／11:30／12:00／14:00／15:00／16:00），最後一支係收市價，2025 年共 1,467 支。
+- 小時K 嘅均線／BOLL／MACD 用 **2025 年小時線**計（唔係 2020 年起嘅日線），MA250 要 250 支
+  小時線（約 42 個交易日）先出得到；其他週期繼續用 2020 年起嘅日線歷史計。
+- B／S 標記喺嗰日最後一支（收市）蠟燭：交易一定係每日再平衡收市嗰陣發生，所以就算 trade
+  時間戳係 yfinance 年代嘅 15:30（富途係 16:00），都會對返同一日嘅 16:00 蠟燭
+  （`eda_charts._period_candle_index` 小時K 分支）。
+- X 軸隱藏咗非交易時段（收市後 16:30 → 第二朝 09:30、午市 12:30 → 13:00），等蠟燭連續；
+  hover 顯示埋時間（2025-04-07 16:00），唔係淨係日期。
+- EDA tab（2020–2025）冇小時K，因為小時數據只覆蓋 2025 年。
+- 驗證：假 Futu server（stub）30/30 通過（小時 OHLC、marker 落點、Dec 31 顯示、hour rangebreaks、hover 時間格式），
+  日K 回歸亦通過；全套驗收 check_data PASS、check_portfolio 45/45、check_ml 42/42、check_backtest 52/52、
+  check_signals 14/14、check_regime 16/16、backtest_2025 --mock 8/8、5-tab render（日K＋小時K）OK。
+
+## 富途 OpenAPI 做唯一數據源 (2026-11-11，使用者決定)
+- 2026-11-11 起**全部數據都由富途 OpenAPI 攞**，yfinance 已經完全停用：
+  `download_data.py` 一次過下載訓練日線、測試日線、測試小時線、恆指，存成 JSON；
+  `data_utils.py` 嘅下載函數（`fetch_market_data`／`fetch_ohlc`／`fetch_hsi_prices`）
+  全部改用富途；舊嘅 `download_data_futu.py`（小時線專用）已經合併入 `download_data.py`。
+- 前置：安裝 OpenD 並登入富途戶口，`pip install futu-api`，OpenD 跑喺 127.0.0.1:11111。
+  唔使錢：開戶免費，歷史 K 線配額有 300 個（使用者實測 2026-11-11，Hist KL 0/300），
+  10 隻股票加恆指先用 11 個。港股行情權限 HK Stocks LV1。
+- 點解轉：yfinance 小時線係未調整股息嘅 raw 價，要人手校正；富途 QFQ 係 server 嗰邊
+  做咗除權除息，日線同小時線同一個口徑，唔使校正。但係富途 QFQ 同 Yahoo 調整收市價
+  嘅股息調整因子唔同（實測：0883 最大差 7.00%、0005 6.39%、6823 5.18%，無派息股
+  9868／3690 差 0.00%），所以兩邊數據唔可以混用——轉晒用富途先至一致。
+- 小時線：富途 K_60M 每日 6 枝，以結束時間標記（10:30／11:30／12:00／14:00／15:00／16:00），
+  2025 年全年每隻 1,467 枝（yfinance 版係 1,710 枝，每日 7 枝）；最後一枝都係收市價。
+  每次請求最多 1,000 枝，要用 `page_req_key` 分頁攞。
+- 恆指：富途代號 HK.800000（K_DAY）。
+- 安全措施：`download_data.py --force` 覆蓋之前會將舊檔備份做 `*.yfinance.bak`；
+  下載失敗回退到模擬數據時唔會寫入 JSON（會直接報錯停低），唔會用假數據覆蓋真數據；
+  恆指下載失敗只係警告，唔會阻住成個下載。
+- 驗證狀態：下載邏輯已用假 Futu server（stub）測過——分頁、代號轉換（1024.HK → HK.01024）、
+  JSON 格式、日線對照全部通過。真實下載要喺有 OpenD 嘅部機跑 `python download_data.py --force`，
+  跑完將輸出貼返嚟核實行數同日期範圍，再重新計訓練權重同 2025 年回測數字
+  （富途版數字會同 yfinance 版有少少唔同，係調整因子唔同造成，唔係錯）。
+  （stub 測試仲捉到一個真 bug：用 RangeIndex 嘅 Series 起 DatetimeIndex DataFrame 會全部變 NaN，
+  已經用 .to_numpy() 修好。）
 

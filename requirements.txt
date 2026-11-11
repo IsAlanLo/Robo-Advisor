@@ -5,12 +5,13 @@
 #
 # IMPROVED: 原版只有下限 (>=)，在新機安裝時可能裝到互不兼容的大版本。
 # 改為兼容範圍，並在 2026-11-10 用以下版本驗證過全部 4 個驗收腳本
-# (mock 模式)：streamlit 1.67.0 / yfinance 1.8.0 / pandas 3.1.1 /
+# (mock 模式)：streamlit 1.67.0 / pandas 3.1.1 /
 # numpy 2.5.4 / scipy 1.18.1 / scikit-learn 1.9.1 / matplotlib 3.11.2。
-# Python 建議 3.11–3.12。
+# 2026-11-11 起數據源由 yfinance 轉做富途 OpenAPI：要另外裝 futu-api，
+# 並且要開住 OpenD (10.12.7208) 登入先可以下載數據。Python 建議 3.11–3.12。
 
 streamlit>=1.32,<2
-yfinance>=0.2.40,<2
+futu-api>=10.9,<11  # 富途 OpenAPI Python SDK（要配合 OpenD 一齊用）
 pandas>=2.0,<4
 numpy>=1.24,<3
 matplotlib>=3.7,<4

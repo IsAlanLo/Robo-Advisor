@@ -1,7 +1,7 @@
 """階段 1 驗收腳本：不開 Streamlit，直接用 CLI 驗證數據層與圖表能否跑通。
 
 用法（PowerShell / cmd 皆可）：
-    python check_data.py                     # 用 yfinance 真實數據
+    python check_data.py                     # 用富途真實數據
     python check_data.py --mock              # 強制模擬數據（離線可用）
     python check_data.py --start 2021-01-01 --out reports
 
@@ -39,7 +39,7 @@ def main() -> int:
     _make_stdout_forgiving()
     parser = argparse.ArgumentParser(description="階段 1 數據與 EDA 自檢")
     parser.add_argument("--start", default=du.DEFAULT_START, help="起始日期 YYYY-MM-DD")
-    parser.add_argument("--end", default=None, help="結束日期 YYYY-MM-DD（默認至今）")
+    parser.add_argument("--end", default=du.DEFAULT_END, help="結束日期 YYYY-MM-DD（默認鎖定 2024-12-31）")
     parser.add_argument("--mock", action="store_true", help="強制使用模擬數據")
     parser.add_argument("--out", default="reports", help="圖表輸出目錄")
     parser.add_argument("--seed", type=int, default=42, help="模擬數據隨機種子")
@@ -49,9 +49,7 @@ def main() -> int:
     print(f"載入數據：start={args.start} end={args.end or 'today'} force_mock={args.mock}")
     print("=" * 78)
 
-    data = du.fetch_market_data(
-        start=args.start, end=args.end, force_mock=args.mock, mock_seed=args.seed
-    )
+    data = du.load_locked_prices(force_mock=args.mock)
     prices = data.prices
     overview = du.dataset_overview(prices)
 

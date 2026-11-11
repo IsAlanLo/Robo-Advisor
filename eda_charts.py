@@ -159,17 +159,29 @@ def _period_candle_index(resampled_index, trade_date):
     00:00 之後，結果成支 marker 移後一日（4 月 7 號買入畫咗喺 4 月 8 號支蠟燭）。
     所以先將 trade 時間 normalize 返做當日 00:00，再搵第一支 >= 嗰日嘅蠟燭：
     日K 係返當日，月K／季K／年K 係嗰段期嘅最後一支，周K 係嗰個星期嘅星期五。
+
+    小時K (2026-11-11 新增)：蠟燭 index 帶住鐘數（10:30 / 11:30 / 12:00 / 14:00 /
+    15:00 / 16:00）。交易一定係喺嗰日最後一枝（每日再平衡收市先郁），所以直接搵
+    嗰日最後一枝蠟燭。咁樣就算 trade 時間戳係 yfinance 年代嘅 15:30（富途係 16:00），
+    都會對返同一日嘅收市蠟燭。
     """
     import pandas as pd
 
     ts = pd.to_datetime(trade_date)
     if getattr(ts, "tz", None) is not None:
         ts = ts.tz_localize(None)
+    idx = pd.to_datetime(resampled_index)
+    # 小時K：index 帶鐘數，搵嗰日最後一枝蠟燭
+    if len(idx) and ((idx.hour != 0) | (idx.minute != 0)).any():
+        same_day = idx[idx.date == ts.date()]
+        if len(same_day) == 0:
+            return None
+        return same_day[-1]
     ts = ts.normalize()
-    pos = resampled_index.searchsorted(ts, side="left")
-    if pos >= len(resampled_index):
+    pos = idx.searchsorted(ts, side="left")
+    if pos >= len(idx):
         return None
-    return resampled_index[pos]
+    return idx[pos]
 
 
 def kline_figure(
@@ -206,7 +218,12 @@ def kline_figure(
     if display_from is not None:
         df = df[df.index >= pd.to_datetime(display_from)]
     if display_to is not None:
-        df = df[df.index <= pd.to_datetime(display_to)]
+        # 用「< 下一日 00:00」唔係「<= 當日 00:00」，否則小時K 嘅 2025-12-31
+        # 嗰幾枝（10:30／11:30／12:00）會全部俾人濾走。日K 唔受影響（日K index 係午夜）。
+        df = df[df.index < pd.to_datetime(display_to) + pd.Timedelta(days=1)]
+    # 小時K：index 帶鐘數，hover 要顯示埋時間，X 軸要隱藏非交易時段。
+    is_hourly = bool(len(df) and ((df.index.hour != 0) | (df.index.minute != 0)).any())
+    x_fmt = "%Y-%m-%d %H:%M" if is_hourly else "%Y-%m-%d"
     close = df["Close"]
     close_full = df_full["Close"]
     title = f"{ticker} {name} {freq_label}".strip()
@@ -229,8 +246,8 @@ def kline_figure(
             increasing_line_color="#ef5350", increasing_fillcolor="#ef5350",
             decreasing_line_color="#26a69a", decreasing_fillcolor="#26a69a",
             hovertemplate=(
-                "日期：%{x|%Y-%m-%d}<br>開：%{open:.2f}<br>高：%{high:.2f}"
-                "<br>低：%{low:.2f}<br>收：%{close:.2f}<extra></extra>"
+                f"日期：%{{x|{x_fmt}}}<br>開：%{{open:.2f}}<br>高：%{{high:.2f}}"
+                f"<br>低：%{{low:.2f}}<br>收：%{{close:.2f}}<extra></extra>"
             ),
         ),
         row=1, col=1,
@@ -248,7 +265,7 @@ def kline_figure(
             go.Scatter(
                 x=df.index, y=series, name=f"{ma} {last_ma:.2f}", mode="lines",
                 line=dict(color=_MA_COLORS[ma], width=1.2),
-                hovertemplate=f"日期：%{{x|%Y-%m-%d}}<br>{ma}：%{{y:.2f}}<extra></extra>",
+                hovertemplate=f"日期：%{{x|{x_fmt}}}<br>{ma}：%{{y:.2f}}<extra></extra>",
             ),
             row=1, col=1,
         )
@@ -262,19 +279,19 @@ def kline_figure(
             fig.add_trace(
                 go.Scatter(x=df.index, y=upper, name="BOLL 上軌", mode="lines",
                            line=dict(color="#90a4ae", width=1.0),
-                           hovertemplate="日期：%{x|%Y-%m-%d}<br>BOLL 上軌：%{y:.2f}<extra></extra>"),
+                           hovertemplate=f"日期：%{{x|{x_fmt}}}<br>BOLL 上軌：%{{y:.2f}}<extra></extra>"),
                 row=1, col=1,
             )
             fig.add_trace(
                 go.Scatter(x=df.index, y=mid, name="BOLL 中軌 (MA20)", mode="lines",
                            line=dict(color="#78909c", width=1.0, dash="dot"),
-                           hovertemplate="日期：%{x|%Y-%m-%d}<br>BOLL 中軌：%{y:.2f}<extra></extra>"),
+                           hovertemplate=f"日期：%{{x|{x_fmt}}}<br>BOLL 中軌：%{{y:.2f}}<extra></extra>"),
                 row=1, col=1,
             )
             fig.add_trace(
                 go.Scatter(x=df.index, y=lower, name="BOLL 下軌", mode="lines",
                            line=dict(color="#90a4ae", width=1.0),
-                           hovertemplate="日期：%{x|%Y-%m-%d}<br>BOLL 下軌：%{y:.2f}<extra></extra>"),
+                           hovertemplate=f"日期：%{{x|{x_fmt}}}<br>BOLL 下軌：%{{y:.2f}}<extra></extra>"),
                 row=1, col=1,
             )
     # --- 買賣點 B / S ---
@@ -316,7 +333,7 @@ def kline_figure(
         fig.add_trace(
             go.Bar(
                 x=df.index, y=df["Volume"], name="成交量", marker_color=vol_color,
-                hovertemplate="日期：%{x|%Y-%m-%d}<br>成交量：%{y:,.0f} 股<extra></extra>",
+                hovertemplate=f"日期：%{{x|{x_fmt}}}<br>成交量：%{{y:,.0f}} 股<extra></extra>",
             ),
             row=vol_row, col=1,
         )
@@ -332,19 +349,19 @@ def kline_figure(
         fig.add_trace(
             go.Bar(x=df.index, y=hist, name="MACD 柱",
                    marker_color=["#ef5350" if v >= 0 else "#26a69a" for v in hist],
-                   hovertemplate="日期：%{x|%Y-%m-%d}<br>MACD 柱：%{y:.2f}<extra></extra>"),
+                   hovertemplate=f"日期：%{{x|{x_fmt}}}<br>MACD 柱：%{{y:.2f}}<extra></extra>"),
             row=macd_row, col=1,
         )
         fig.add_trace(
             go.Scatter(x=df.index, y=dif, name="DIF", mode="lines",
                        line=dict(color="#42a5f5", width=1.2),
-                       hovertemplate="日期：%{x|%Y-%m-%d}<br>DIF：%{y:.2f}<extra></extra>"),
+                       hovertemplate=f"日期：%{{x|{x_fmt}}}<br>DIF：%{{y:.2f}}<extra></extra>"),
             row=macd_row, col=1,
         )
         fig.add_trace(
             go.Scatter(x=df.index, y=dea, name="DEA", mode="lines",
                        line=dict(color="#ff9800", width=1.2),
-                       hovertemplate="日期：%{x|%Y-%m-%d}<br>DEA：%{y:.2f}<extra></extra>"),
+                       hovertemplate=f"日期：%{{x|{x_fmt}}}<br>DEA：%{{y:.2f}}<extra></extra>"),
             row=macd_row, col=1,
         )
     # --- 富途式外觀：深色底、價格軸喺右邊、最新價虛線、十字光標 ---
@@ -377,18 +394,22 @@ def kline_figure(
     # 2025 年假期：元旦 1/1、農曆新年 1/29-31、清明 4/4、耶穌受難節 4/18、復活節星期一 4/21、
     # 勞動節 5/1、佛誕 5/5、香港特區成立紀念日 7/1、國慶 10/1、中秋節後翌日 10/7、重陽節 10/29、
     # 聖誕節 12/25、聖誕節後第一個周日 12/26。2025 年之前嘅假期未列，EDA 長圖入面會有細窿。
-    fig.update_xaxes(
-        rangebreaks=[
-            dict(bounds=["sat", "mon"]),
-            dict(values=[
-                "2025-01-01", "2025-01-29", "2025-01-30", "2025-01-31",
-                "2025-04-04", "2025-04-18", "2025-04-21",
-                "2025-05-01", "2025-05-05", "2025-07-01",
-                "2025-10-01", "2025-10-07", "2025-10-29",
-                "2025-12-25", "2025-12-26",
-            ]),
-        ],
-    )
+    rangebreaks = [
+        dict(bounds=["sat", "mon"]),
+        dict(values=[
+            "2025-01-01", "2025-01-29", "2025-01-30", "2025-01-31",
+            "2025-04-04", "2025-04-18", "2025-04-21",
+            "2025-05-01", "2025-05-05", "2025-07-01",
+            "2025-10-01", "2025-10-07", "2025-10-29",
+            "2025-12-25", "2025-12-26",
+        ]),
+    ]
+    if is_hourly:
+        # 小時K：隱藏收市後到第二朝開市前（16:30 → 09:30）同午市休市（12:30 → 13:00），
+        # 等蠟燭連續，唔會留大段空位。界線避開真實蠟燭時間（10:30／11:30／12:00／14:00／15:00／16:00）。
+        rangebreaks.append(dict(bounds=[16.5, 9.5], pattern="hour"))
+        rangebreaks.append(dict(bounds=[12.5, 13], pattern="hour"))
+    fig.update_xaxes(rangebreaks=rangebreaks)
     # 價格／成交量／MACD 軸放右邊（富途做法），十字光標（spike）跟住滑鼠
     fig.update_xaxes(showspikes=True, spikemode="across", spikesnap="cursor",
                      spikethickness=1, spikecolor="#888888",

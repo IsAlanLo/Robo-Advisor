@@ -1,7 +1,7 @@
 """投資記錄模組驗收腳本：驗證滾動再平衡回測的持倉、交易與無未來函數。
 
 用法（PowerShell / cmd 皆可）：
-    python check_backtest.py            # 用 yfinance 真實數據
+    python check_backtest.py            # 用富途真實數據
     python check_backtest.py --mock     # 強制模擬數據（離線可用）
     python check_backtest.py --out reports
 
@@ -156,7 +156,7 @@ def main() -> int:
     checks.append(_check("成交金額 = 股數 × 價格",
                          bool(np.allclose(trades["amount"], trades["shares"] * trades["price"]))))
     # V2: 成交價必須係港交所檔位嘅倍數（例如 $80 樓上檔位 $0.05，只可以買 80.25 / 80.30，
-    # 唔可以買 80.28）。之前 yfinance 收市價 80.2753 直接用嚟成交，顯示做 80.28，
+    # 唔可以買 80.28）。之前收市價 80.2753 直接用嚟成交，顯示做 80.28，
     # 但 80.28 × 400 = 32,112 同實際金額 32,110.12 對唔上。呢家成交價先捨入到檔位
     #（見 data_utils.round_to_tick），所以價 × 股數 = 金額要準確到仙。
     checks.append(_check("成交價符合港交所檔位",

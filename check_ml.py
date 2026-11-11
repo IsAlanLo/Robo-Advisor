@@ -1,7 +1,7 @@
 """階段 3 驗收腳本：不開 Streamlit，直接驗證 ML 特徵工程、時間切分與預測流程。
 
 用法（PowerShell / cmd 皆可）：
-    python check_ml.py            # 用 yfinance 真實數據
+    python check_ml.py            # 用富途真實數據
     python check_ml.py --mock     # 強制模擬數據（離線可用）
     python check_ml.py --out reports
 
@@ -44,7 +44,7 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="階段 3 ML 增強自檢")
     parser.add_argument("--start", default=du.DEFAULT_START)
-    parser.add_argument("--end", default=None)
+    parser.add_argument("--end", default=du.DEFAULT_END)
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--out", default="reports")
     args = parser.parse_args()
@@ -53,7 +53,7 @@ def main() -> int:
     print(f"載入數據：start={args.start} end={args.end or 'today'} force_mock={args.mock}")
     print("=" * 78)
 
-    data = du.fetch_market_data(start=args.start, end=args.end, force_mock=args.mock)
+    data = du.load_locked_prices(force_mock=args.mock)
     prices = data.prices
     if prices.empty or prices.shape[1] < 2:
         print("數據不足，驗收失敗。")
@@ -165,7 +165,8 @@ def main() -> int:
     model.fit(train[ml.FEATURE_COLUMNS].to_numpy(float), train["target"].to_numpy(float))
     manual_pred = model.predict(test[ml.FEATURE_COLUMNS].to_numpy(float))
     manual_rmse = float(np.sqrt(mean_squared_error(test["target"].to_numpy(float), manual_pred)))
-    manual_5d = float(model.predict(frame[ml.FEATURE_COLUMNS].dropna().iloc[[-1]].to_numpy(float))[0])
+    manual_5d_raw = float(model.predict(frame[ml.FEATURE_COLUMNS].dropna().iloc[[-1]].to_numpy(float))[0])
+    manual_5d = ml.clip_pred_5d(manual_5d_raw)
     manual_annual = manual_5d * ml.ANNUALISE_FACTOR
 
     predictions = ml.predict_annual_returns(prices, history_returns=history_annual)
@@ -178,8 +179,13 @@ def main() -> int:
                          f"{module_rmse:.6f} vs {manual_rmse:.6f}"))
     checks.append(_check("模組 5 日預測與手動重現一致", abs(module_5d - manual_5d) < 1e-10,
                          f"{module_5d:.6f} vs {manual_5d:.6f}"))
-    checks.append(_check("年化 = 5 日預測 × 250/5（×50）", abs(module_annual - module_5d * 50.0) < 1e-10,
+    module_5d_raw = float(detail.loc[ticker, "ML 5 日預測（原始）"])
+    checks.append(_check("原始 5 日預測與手動重現一致", abs(module_5d_raw - manual_5d_raw) < 1e-10,
+                         f"{module_5d_raw:.6f} vs {manual_5d_raw:.6f}"))
+    checks.append(_check("年化 = 已截尾 5 日預測 × 250/5（×50）", abs(module_annual - module_5d * 50.0) < 1e-10,
                          f"{module_annual:.4f} vs {module_5d * 50.0:.4f}"))
+    checks.append(_check("年化預測已截尾到 ±60%", bool((detail["ML 年化預測"].dropna().between(-0.60, 0.60)).all()),
+                         f"min={detail['ML 年化預測'].min():.2%} max={detail['ML 年化預測'].max():.2%}"))
     checks.append(_check("ANNUALISE_FACTOR = 50", ml.ANNUALISE_FACTOR == 50.0, str(ml.ANNUALISE_FACTOR)))
     checks.append(_check("RMSE 為正的有限值", np.isfinite(module_rmse) and module_rmse > 0,
                          f"{module_rmse:.6f}"))

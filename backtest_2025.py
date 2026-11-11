@@ -19,7 +19,7 @@ in-sample bias)。正確做法係時間切分：
   - 兩個 JSON 檔分開儲存，檔名已經寫明邊個係 train、邊個係 test。
 
 用法：
-    python backtest_2025.py            # yfinance 真實數據，下載後存 data/*.json
+    python backtest_2025.py            # 富途真實數據，下載後存 data/*.json
     python backtest_2025.py --mock     # 離線模擬數據 (seed=42)，同樣按日期切分
     python backtest_2025.py --out reports_2025
 
@@ -153,7 +153,7 @@ def main() -> int:
 
     # --- 1) 下載 + 存 JSON (train / test 分開) ---
     print("=" * 78)
-    print("1) 下載 yfinance 數據，存成 JSON (train / test 分開)")
+    print("1) 下載富途數據，存成 JSON (train / test 分開)")
     print("=" * 78)
     # V2: 數據唔係由呢個腳本直接下載。先讀 download_data.py 產生嘅 JSON：
     #   train → data/train_prices_2020_2024.json (訓練用)

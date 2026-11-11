@@ -6,7 +6,7 @@
 
 固定 UI 流程
 ------------
-1. 打開頁面先顯示風險承受能力問卷（5 題）。
+1. 打開頁面先顯示風險承受能力問卷（8 題）。
 2. 未提交問卷前不顯示任何組合結果。
 3. 提交後顯示風險等級、策略說明與 Markowitz 推薦組合（權重表、餅圖、指標卡、
    有效前沿、樣本內累計曲線）。
@@ -31,7 +31,9 @@ import eda_charts as eda
 import ml_enhance as ml
 import portfolio_charts as pcharts
 import portfolio_optimizer as po
+import regime as rg
 import risk_profile as rp
+import signals as sg
 
 DISCLAIMER = (
     "⚠️ **免責聲明**：本應用程式為課程原型（course prototype），僅用於技術示範與學術討論，"
@@ -59,7 +61,7 @@ st.set_page_config(
 @st.cache_data(show_spinner="正在下載並清洗港股日線數據…", ttl=3600)
 def load_market_data(start: str, end: str, force_mock: bool) -> du.MarketData:
     # V2: 數據唔係由 app.py 直接下載。先讀 data/train_prices_2020_2024.json
-    # (由 download_data.py 用 yfinance 下載)；檔案唔存在先至下載。
+    # (由 download_data.py 用富途 OpenAPI 下載)；檔案唔存在先至下載。
     # start / end 已經鎖定 (2020-01-01 → 2024-12-31)，呢度只係保留參數名。
     return du.load_locked_prices(force_mock=force_mock)
 
@@ -187,10 +189,10 @@ def render_data_source_banner(data: du.MarketData) -> None:
         )
     elif data.source == "json":
         st.success("✅ 數據來源：`data/train_prices_2020_2024.json`"
-                   "（由 `download_data.py` 用 yfinance 下載，2020-01-01 → 2024-12-31，"
+                   "（由 `download_data.py` 用富途 OpenAPI 下載，2020-01-01 → 2024-12-31，"
                    "已調整股息與拆股）。")
     else:
-        st.success("✅ 數據來源：yfinance 日線收盤價（`auto_adjust=True`，已調整股息與拆股）。")
+        st.success("✅ 數據來源：富途 OpenAPI 日線收盤價（K_DAY，QFQ 前復權，已調整股息與拆股）。")
 
     for message in data.messages:
         st.caption(f"• {message}")
@@ -613,7 +615,7 @@ def render_2025_backtest(
     )
     try:
         # V2: 2025 年回測用小時線 (data/test_prices_2025_hourly.json，1,710 個小時 bar)，
-        # 訓練繼續用日線。小時線已用日線調整價校正股息 (見 data_utils.adjust_hourly_with_daily)。
+        # 訓練繼續用日線。小時線同日線都係富途 QFQ 同一個調整口徑，唔使再校正。
         test_data = du.load_test_hourly_prices(force_mock=config.force_mock)
         test_prices = test_data.prices
     except Exception as exc:  # noqa: BLE001
@@ -660,7 +662,7 @@ def render_2025_backtest(
             verdict = f"2025 年全年：組合 {port_ret:+.2%}，恆指 {hsi_ret:+.2%}，**恆指跑贏組合 {abs(diff_pp):.1f} 個百分點**。"
         st.caption(
             verdict + "兩條線都由 2025 年 1 月 2 日 0% 起計。Y 軸唔係死板噉由 0% 開始，"
-            "因為 2025 年 4 月組合同恆指都跌穿過 0%，鎖死 0% 會將嗰段跌幅裁走。恆指數據嚟自 yfinance ^HSI"
+            "因為 2025 年 4 月組合同恆指都跌穿過 0%，鎖死 0% 會將嗰段跌幅裁走。恆指數據嚟自富途 HK.800000"
             "（2025-01-02 收 19,623.32 → 2025-12-31 收 25,630.54），已存喺 data/hsi_2025.json。"
         )
     except Exception as exc:  # noqa: BLE001 - 恆指攞唔到就退返舊嘅 HKD 圖
@@ -725,7 +727,7 @@ def render_2025_backtest(
     st.caption(
         "富途式互動 K 線，只顯示 **2025-01-01 → 2025-12-31**。升 = 紅色，跌 = 綠色；"
         "買入嗰支蠟燭下面有綠色 **B**，賣出嗰支蠟燭上面有紅色 **S**，滑鼠移到 B／S 會顯示嗰單交易嘅股數同成交價。"
-        "均線、MACD、BOLL 可以喺下面逐條勾嚟睇。"
+        "均線、MACD、BOLL 可以喺下面逐條勾嚟睇。週期有**小時K**／日K／周K／月K／季K／年K（小時K 每日 6 支，2025 年先有，預設就係小時K）。"
     )
     traded_tickers = list(dict.fromkeys(trades["ticker"])) if not trades.empty else []
     k_options = traded_tickers + [c for c in test_prices.columns if c not in traded_tickers]
@@ -740,7 +742,7 @@ def render_2025_backtest(
         )
     with kc2:
         k25_freq = st.radio(
-            "週期", options=["日K", "周K", "月K", "季K", "年K"], index=0, horizontal=True, key="kline2025_freq",
+            "週期", options=["小時K", "日K", "周K", "月K", "季K", "年K"], index=0, horizontal=True, key="kline2025_freq",
         )
     k25_mas = st.multiselect(
         "均線（勾邊條睇邊條）",
@@ -754,8 +756,11 @@ def render_2025_backtest(
     with kb2:
         k25_macd = st.checkbox("MACD (12, 26, 9)", value=False, key="kline2025_macd")
     try:
-        ohlc25 = _load_ohlc(k25_ticker, config.force_mock)
-        ohlc25_res = du.resample_ohlc(ohlc25, {"日K": "D", "周K": "W", "月K": "ME", "季K": "QE", "年K": "YE"}[k25_freq])
+        if k25_freq == "小時K":
+            ohlc25_res = _load_ohlc_hourly(k25_ticker, config.force_mock)
+        else:
+            ohlc25 = _load_ohlc(k25_ticker, config.force_mock)
+            ohlc25_res = du.resample_ohlc(ohlc25, {"日K": "D", "周K": "W", "月K": "ME", "季K": "QE", "年K": "YE"}[k25_freq])
         st.plotly_chart(
             eda.kline_figure(
                 ohlc25_res, k25_ticker, freq_label=k25_freq,
@@ -763,15 +768,24 @@ def render_2025_backtest(
                 mas=tuple(k25_mas), show_boll=k25_boll, show_macd=k25_macd,
                 trades=trades, display_from="2025-01-01", display_to="2025-12-31",
             ),
-            use_container_width=True,
+            width="stretch",
         )
-        n_candles = len(ohlc25_res[(ohlc25_res.index >= "2025-01-01") & (ohlc25_res.index <= "2025-12-31")])
+        disp25 = ohlc25_res[(ohlc25_res.index >= "2025-01-01") & (ohlc25_res.index < "2026-01-01")]
+        n_candles = len(disp25)
         n_bs = int((trades["ticker"] == k25_ticker).sum()) if not trades.empty else 0
-        st.caption(
-            f"{k25_freq}共 {n_candles} 支蠟燭（2025-01-01 → 2025-12-31），{k25_ticker} 喺 2025 年有 {n_bs} 單交易。"
-            "均線／BOLL／MACD 用 2020 年起嘅成段歷史計，日K 嘅 MA250 都出得到；圖本身只顯示 2025 年。"
-            "月K／年K 嘅長均線要多過現有數據先出得到（例如月K MA250 要 250 個月），出唔到唔係壞咗。"
-        )
+        if k25_freq == "小時K":
+            st.caption(
+                f"{k25_freq}共 {n_candles} 支蠟燭（2025-01-02 10:30 → 2025-12-31 12:00），{k25_ticker} 喺 2025 年有 {n_bs} 單交易。"
+                "每隻股票每日 6 支（10:30／11:30／12:00／14:00／15:00／16:00），最後一支係收市價；"
+                "均線／BOLL／MACD 用 2025 年小時線計（MA250 要 250 支小時線，約 42 個交易日先出得到）。"
+                "B／S 標記喺嗰日最後一支（收市）蠟燭。"
+            )
+        else:
+            st.caption(
+                f"{k25_freq}共 {n_candles} 支蠟燭（2025-01-01 → 2025-12-31），{k25_ticker} 喺 2025 年有 {n_bs} 單交易。"
+                "均線／BOLL／MACD 用 2020 年起嘅成段歷史計，日K 嘅 MA250 都出得到；圖本身只顯示 2025 年。"
+                "月K／年K 嘅長均線要多過現有數據先出得到（例如月K MA250 要 250 個月），出唔到唔係壞咗。"
+            )
     except Exception as exc:  # noqa: BLE001
         st.error(f"讀取 {k25_ticker} 嘅 K 線數據失敗：{exc}。請檢查網絡後重試。")
 
@@ -1029,6 +1043,12 @@ def _load_ohlc(ticker: str, force_mock: bool) -> pd.DataFrame:
     return du.fetch_ohlc(ticker, start=du.TRAIN_START, end=du.TEST_END, force_mock=force_mock)
 
 
+@st.cache_data(show_spinner=False)
+def _load_ohlc_hourly(ticker: str, force_mock: bool) -> pd.DataFrame:
+    """下載一隻股票 2025 年嘅小時線 OHLCV（K_60M，富途），有 cache，唔會每次撳都重新下載。"""
+    return du.fetch_ohlc_hourly(ticker, start=du.TEST_START, end=du.TEST_END, force_mock=force_mock)
+
+
 def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
     returns = du.daily_returns(prices)
     ann_return = du.annualized_mean_returns(returns)
@@ -1127,7 +1147,7 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
         "似富途牛牛嘅互動 K 線：升 = 紅色，跌 = 綠色。滑鼠移到邊支蠟燭，"
         "就會自動顯示嗰日／嗰月／嗰年嘅開、高、低、收同成交量；X 軸只顯示交易日（跳過星期六／日同假期）。"
         "用滑鼠拖曳可以放大睇某段時間，雙擊還原。"
-        "OHLC 數據同收盤價一樣來自 yfinance（`auto_adjust=True`，已調整股息與拆股）。"
+        "OHLC 數據同收盤價一樣來自富途 OpenAPI（K_DAY，QFQ 前復權，已調整股息與拆股）。"
     )
     k_col1, k_col2 = st.columns([1, 1])
     with k_col1:
@@ -1164,7 +1184,7 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
                 name=du.ASSET_UNIVERSE.get(k_ticker, ""),
                 mas=tuple(k_mas), show_boll=k_boll, show_macd=k_macd,
             ),
-            use_container_width=True,
+            width="stretch",
         )
         st.caption(
             f"{k_freq}共 {len(ohlc_res)} 支蠟燭，{ohlc_res.index[0].date()} → {ohlc_res.index[-1].date()}。"
@@ -1177,6 +1197,71 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
+def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
+    """技術訊號追蹤 tab：三層跟蹤框架（均線 → BOLL → MACD）+ 舊評分表，只供參考，唔會影響交易。
+
+    三層框架（2026-11-11 使用者提供嘅框架，`regime.py`）：第一層均線定方向
+    （多頭／空頭／震盪三種模式），第二層 BOLL 定位置（回踩中軌低吸／反彈至中軌受阻），
+    第三層 MACD 定動能（零軸上方金叉可信、零軸下方金叉只係超跌修復）；分層出場
+    MA20／MA60／MA120／MA250。呢個 bot 唔做空，空頭模式只係「不抄底」。
+    雙 regime 驗證（2025 升市＋2022 跌市）話框架改善咗回報，最大係跌市保護
+    （進取型 2022 年由 -44.72% 變 +0.60%），但升市嗰啲改善對手續費敏感
+    （進取型 2025 年 0.1% 手續費下由 +1.87pp 變 -3.61pp），所以框架預設關閉、
+    只做追蹤顯示，交易繼續用固定權重規則。詳細數字見 README「三層跟蹤框架規則」一節。
+    舊評分制（總分 -3..+3）保留喺下面做對照——嗰套趨勢過濾驗證係失敗嘅
+    （進取型 2025 年由 +41.04% 跌到 +9.37%），所以唔用。
+    """
+    st.subheader("📶 技術訊號追蹤")
+    st.caption(
+        "三層跟蹤框架：均線定方向（多頭／空頭／震盪）→ BOLL 定位置 → MACD 定動能。"
+        "**呢個 tab 只供追蹤參考，框架唔會影響任何交易**（預設關閉；詳細驗證見下面）。"
+        "呢個 bot 唔做空，空頭模式只係「不抄底」。"
+    )
+    try:
+        test_data = du.load_test_prices(force_mock=config.force_mock)
+        full = pd.concat([prices, test_data.prices])
+    except Exception as exc:  # noqa: BLE001
+        st.warning(f"讀取 2025 年日線數據失敗，只顯示訓練期訊號：{exc}")
+        full = prices
+    if full.empty:
+        st.error("價格數據為空，請先跑 `python download_data.py`。")
+        return
+    st.caption(f"日線數據：{len(full)} 行，{full.index[0].date()} → {full.index[-1].date()}。")
+    st.markdown("**三層跟蹤框架：最新模式與動作**")
+    regime_latest = rg.latest_regime(full)
+    st.dataframe(
+        regime_latest.style.format({"收市價": "{:.2f}", "BOLL %B": "{:.2f}", "MACD DIF": "{:.2f}"}),
+        width="stretch",
+    )
+    st.caption(
+        "框架驗證（HK$1,000,000、每日再平衡、整手、$0 手續費；無過濾 vs 有框架）："
+        "2025 年保守 +31.13% → +45.34%、平穩 +34.91% → +41.84%、進取 +41.04% → +42.91%；"
+        "2022 年保守 +6.19% → +8.18%、平穩 -25.33% → -11.41%、進取 -44.72% → +0.60%。"
+        "6 個組合全部改善，但手續費 0.1% 之下進取型 2025 年（+1.87pp → -3.61pp）"
+        "同保守型 2022 年（+1.98pp → -1.76pp）會轉負——升市改善對手續費敏感，"
+        "跌市保護就穩陣（進取型 2022 年 0.1% 手續費下仍然 +41.83pp）。"
+    )
+    st.markdown("**舊評分制（總分 -3 至 +3，僅供對照）**")
+    latest = sg.latest_signals(full)
+    st.dataframe(
+        latest.style.format({"收市價": "{:.2f}", "%B": "{:.2f}"}),
+        width="stretch",
+    )
+    st.markdown("**每日總分走勢（-3 至 +3）**")
+    scores = sg.panel_scores(full)
+    tickers = st.multiselect(
+        "選擇股票", list(scores.columns), default=list(scores.columns), key="signal_tickers",
+    )
+    if tickers:
+        st.line_chart(scores[tickers])
+    st.caption(
+        "驗證結果（HK$1,000,000、每日再平衡、整手、$0 手續費；無過濾 vs 有趨勢過濾）："
+        "2025 年保守 +31.13% → +26.35%、平穩 +34.91% → +19.91%、進取 +41.04% → +9.37%；"
+        "2022 年保守 +6.19% → +10.19%、平穩 -25.33% → -42.63%、進取 -44.72% → -48.29%。"
+        "6 個組合入面過濾只幫到 1 個（2022 年保守型），其餘 5 個全部變差，交易單數多 5–8 倍。"
+    )
+
+
 def main() -> None:
     st.title("📊 港股 Robo-Advisor & Portfolio Optimisation Dashboard")
     st.caption("風險問卷 → 風險等級 → Markowitz 推薦組合 → 模擬持倉與交易明細（可選 ML 預測收益增強）")
@@ -1211,8 +1296,8 @@ def main() -> None:
         else None
     )
 
-    tab_portfolio, tab_records, tab_2025, tab_eda = st.tabs(
-        ["🎯 風險問卷與推薦組合", "📋 投資記錄", "📅 2025 年樣本外回測", "📊 數據與 EDA"]
+    tab_portfolio, tab_records, tab_2025, tab_eda, tab_signals = st.tabs(
+        ["🎯 風險問卷與推薦組合", "📋 投資記錄", "📅 2025 年樣本外回測", "📊 數據與 EDA", "📶 技術訊號"]
     )
 
     with tab_portfolio:
@@ -1238,6 +1323,9 @@ def main() -> None:
 
     with tab_eda:
         render_eda(prices, data)
+
+    with tab_signals:
+        render_signals(prices, cfg)
 
     st.divider()
     st.caption(DISCLAIMER)
