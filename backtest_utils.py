@@ -499,6 +499,98 @@ def _fixed_weight_schedule(index: pd.DatetimeIndex, freq: str) -> List[pd.Timest
     return schedule
 
 
+def _trade_on_signal(
+    date: pd.Timestamp,
+    price_row: np.ndarray,
+    tickers: List[str],
+    target_weights: pd.Series,
+    portfolio_value: float,
+    cash: float,
+    shares: Dict[str, int],
+    fee_rate: float,
+    action_row: pd.Series,
+) -> tuple[List[Dict[str, object]], float, Dict[str, int]]:
+    """訊號交易（2026-11-11 新增，取代半手規則）：按 trade_rules 嘅 BUY / SELL / ADD / HOLD 落單。
+
+    - BUY / ADD：買到目標權重（整手，唔夠現金就買到買得起為止；已經喺目標或以上就唔郁）。
+    - SELL：清倉賣晒成個持倉（整手，即係全部股數）。
+    - HOLD：唔郁。
+    - 唔用半手門檻——訊號本身就係觸發條件；整手同檔位價照舊（市場規則）。
+    - 次序同 _rebalance_to_target 一樣：先賣出騰出現金，再買入。
+    """
+    trades: List[Dict[str, object]] = []
+    shares = dict(shares)
+    if portfolio_value <= 0:
+        return trades, cash, shares
+    target_value = {
+        ticker: float(target_weights.get(ticker, 0.0)) * portfolio_value for ticker in tickers
+    }
+    # (1) 先賣出：SELL 嗰啲清倉
+    for position, ticker in enumerate(tickers):
+        price = float(price_row[position])
+        if price <= 0 or shares[ticker] <= 0:
+            continue
+        price = du.round_to_tick(price)
+        action = str(action_row.get(ticker, "HOLD")).upper()
+        if action != "SELL":
+            continue
+        sellable = shares[ticker]
+        amount = sellable * price
+        fee = amount * fee_rate
+        shares[ticker] = 0
+        cash += amount - fee
+        trades.append(
+            {
+                "date": date,
+                "ticker": ticker,
+                "name": du.ASSET_UNIVERSE.get(ticker, ""),
+                "side": "SELL",
+                "price": price,
+                "shares": sellable,
+                "amount": amount,
+                "fee": fee,
+                "reason": "SIGNAL_SELL",
+            }
+        )
+    # (2) 再買入：BUY / ADD 嗰啲買到目標權重
+    for position, ticker in enumerate(tickers):
+        price = float(price_row[position])
+        if price <= 0:
+            continue
+        price = du.round_to_tick(price)
+        action = str(action_row.get(ticker, "HOLD")).upper()
+        if action not in ("BUY", "ADD"):
+            continue
+        gap = target_value[ticker] - shares[ticker] * price
+        if gap <= 0 or cash <= 0:
+            continue
+        lot = du.lot_size(ticker)
+        lot_value = price * lot
+        lot_cost = lot_value * (1.0 + fee_rate)
+        affordable_lots = int(math.floor(cash / lot_cost)) if lot_cost > 0 else 0
+        buyable = min(int(math.floor(gap / lot_value)), affordable_lots) * lot
+        if buyable <= 0:
+            continue
+        amount = buyable * price
+        fee = amount * fee_rate
+        shares[ticker] += buyable
+        cash -= amount + fee
+        trades.append(
+            {
+                "date": date,
+                "ticker": ticker,
+                "name": du.ASSET_UNIVERSE.get(ticker, ""),
+                "side": "BUY",
+                "price": price,
+                "shares": buyable,
+                "amount": amount,
+                "fee": fee,
+                "reason": "SIGNAL_BUY" if action == "BUY" else "SIGNAL_ADD",
+            }
+        )
+    return trades, cash, shares
+
+
 def run_fixed_weight_rebalance_backtest(
     prices: pd.DataFrame,
     target_weights: "pd.Series",
@@ -507,6 +599,7 @@ def run_fixed_weight_rebalance_backtest(
     rebalance_freq: str = "D",
     scores: pd.DataFrame | None = None,
     actions: pd.DataFrame | None = None,
+    trade_actions: pd.DataFrame | None = None,
 ) -> BacktestResult:
     """固定權重 + 定期再平衡：權重永遠唔變，只係定期將持倉拉返去目標權重。
 
@@ -521,6 +614,13 @@ def run_fixed_weight_rebalance_backtest(
     釋放出嚟嘅資金會分配去 buy 嗰啲；如果嗰日冇 buy，就分配去 hold 嗰啲；
     如果全部都係 exit，嗰日就唔再平衡（唔可以轉做現金）。actions 優先於 scores，
     兩個同時傳入嗰陣只會用 actions。
+
+    trade_actions（2026-11-11 新增，optional）：trade_rules.panel_trade_actions
+    回傳嘅每日買賣動作表（BUY / SELL / ADD / HOLD）。傳入之後，每個再平衡日改用
+    訊號交易，取代半手規則：BUY / ADD → 買到目標權重；SELL → 清倉；
+    HOLD → 唔郁。半手門檻唔再用（訊號本身就係觸發條件），但整手同檔位價照舊。
+    trade_actions 優先於 actions 同 scores，三個同時傳入嗰陣只會用 trade_actions。
+    註：trade_actions 係日線日期 index；價錢係小時線嗰陣，用日期對返嗰日嘅動作。
 
     用途：2025 年樣本外回測（2026-11-11 使用者鎖定：HK$1,000,000 本金、每日再平衡）。
     假設全部資金買股票（唔主動揸現金）；整手交易買唔到一手而剩低嘅零頭現金唔計息。
@@ -552,50 +652,89 @@ def run_fixed_weight_rebalance_backtest(
     rebalance_rows: List[Dict[str, object]] = []
 
     # 再平衡日程："D" = 建倉日 + 每個交易日最後一個 bar（小時線 = 嗰日 15:30 收市價）；
-    # "H" = 每個 bar 都檢查一次（小時線 = 每小時），但只係權重偏離超過半手先會落單。
+    # "H" = 每個 bar 都檢查一次（小時線 = 每小時）。
+    # 訊號交易嗰陣，半手門檻唔再用——訊號本身就係觸發條件。
     schedule = _fixed_weight_schedule(index, rebalance_freq)
     schedule_set = set(schedule)
+    # trade_actions 係日線日期 index；價錢係小時線嗰陣，用日期（normalize 到午夜）對返嗰日嘅動作。
+    trade_actions_by_date = None
+    if trade_actions is not None and not trade_actions.empty:
+        trade_actions_by_date = trade_actions.copy()
+        trade_actions_by_date.index = pd.DatetimeIndex(trade_actions_by_date.index).normalize()
 
     for position, date in enumerate(index):
         price_row = prices_array[position]
         if date in schedule_set:
-            # 三層跟蹤框架（actions）或趨勢過濾（scores）有傳入先至生效：
-            # 唔合格嘅股票權重歸零再重新分配；冇一隻合格就跳過呢次再平衡，維持原有持倉。
+            # 再平衡日：有 trade_actions 就用訊號交易（BOLL + 葛蘭碧），
+            # 冇就用原本嘅固定權重再平衡（半手規則），再加 actions / scores 過濾。
             holdings_value_before = sum(shares[tk] * price_row[j] for j, tk in enumerate(tickers))
             portfolio_value = cash + holdings_value_before
-            eff_weights = weights
-            if actions is not None:
-                current_w = pd.Series(
-                    {tk: shares[tk] * price_row[j] / portfolio_value if portfolio_value > 0 else 0.0
-                     for j, tk in enumerate(tickers)}
-                )
-                eff_weights = rg.effective_weights(weights, actions, date, current_w)
-            elif scores is not None:
-                eff_weights = sg.filtered_weights(weights, scores, date)
-            if eff_weights is not None:
+            if trade_actions_by_date is not None:
+                # 訊號交易（BOLL + 葛蘭碧）：BUY / ADD 買到目標權重，SELL 清倉，HOLD 唔郁。
+                # 唔用半手門檻，亦唔用 actions / scores（trade_actions 優先）。
+                day = pd.Timestamp(date).normalize()
+                if day in trade_actions_by_date.index:
+                    action_row = trade_actions_by_date.loc[day]
+                else:
+                    action_row = pd.Series("HOLD", index=tickers)
                 shares_before = dict(shares)
-                # 兩階段下單：先試算手續費，再以「總值 − 預估手續費」為基數真正下單
-                trial_trades, _tc, _ts = _rebalance_to_target(
-                    date, price_row, tickers, eff_weights, portfolio_value, cash, shares_before, config.fee_rate
+                trial_trades, _tc, _ts = _trade_on_signal(
+                    date, price_row, tickers, weights, portfolio_value, cash, shares_before, config.fee_rate, action_row
                 )
                 estimated_fees = float(sum(tr["fee"] for tr in trial_trades))
-                trades, cash, shares = _rebalance_to_target(
-                    date, price_row, tickers, eff_weights, max(portfolio_value - estimated_fees, 0.0),
-                    cash, shares_before, config.fee_rate,
+                trades, cash, shares = _trade_on_signal(
+                    date, price_row, tickers, weights, max(portfolio_value - estimated_fees, 0.0),
+                    cash, shares_before, config.fee_rate, action_row,
                 )
                 trade_rows.extend(trades)
                 rebalance_rows.append(
                     {
-                        "date": date, "objective": "fixed_weight", "max_weight": float(eff_weights.max()) if len(eff_weights) else 0.0,
-                    "portfolio_value_before": portfolio_value,
-                    "traded_amount": float(sum(tr["amount"] for tr in trades)),
-                    "fee": float(sum(tr["fee"] for tr in trades)),
-                    "turnover": float(sum(tr["amount"] for tr in trades)) / (2.0 * portfolio_value) if portfolio_value > 0 else np.nan,
-                    "trade_count": len(trades), "cash_after": cash,
-                    "holdings_count": int(sum(1 for tk in tickers if shares[tk] > 0)),
-                    "solver_success": True,
-                }
-            )
+                        "date": date, "objective": "signal_trade", "max_weight": float(weights.max()) if len(weights) else 0.0,
+                        "portfolio_value_before": portfolio_value,
+                        "traded_amount": float(sum(tr["amount"] for tr in trades)),
+                        "fee": float(sum(tr["fee"] for tr in trades)),
+                        "turnover": float(sum(tr["amount"] for tr in trades)) / (2.0 * portfolio_value) if portfolio_value > 0 else np.nan,
+                        "trade_count": len(trades), "cash_after": cash,
+                        "holdings_count": int(sum(1 for tk in tickers if shares[tk] > 0)),
+                        "solver_success": True,
+                    }
+                )
+            else:
+                # 三層跟蹤框架（actions）或趨勢過濾（scores）有傳入先至生效：
+                # 唔合格嘅股票權重歸零再重新分配；冇一隻合格就跳過呢次再平衡，維持原有持倉。
+                eff_weights = weights
+                if actions is not None:
+                    current_w = pd.Series(
+                        {tk: shares[tk] * price_row[j] / portfolio_value if portfolio_value > 0 else 0.0
+                         for j, tk in enumerate(tickers)}
+                    )
+                    eff_weights = rg.effective_weights(weights, actions, date, current_w)
+                elif scores is not None:
+                    eff_weights = sg.filtered_weights(weights, scores, date)
+                if eff_weights is not None:
+                    shares_before = dict(shares)
+                    # 兩階段下單：先試算手續費，再以「總值 − 預估手續費」為基數真正下單
+                    trial_trades, _tc, _ts = _rebalance_to_target(
+                        date, price_row, tickers, eff_weights, portfolio_value, cash, shares_before, config.fee_rate
+                    )
+                    estimated_fees = float(sum(tr["fee"] for tr in trial_trades))
+                    trades, cash, shares = _rebalance_to_target(
+                        date, price_row, tickers, eff_weights, max(portfolio_value - estimated_fees, 0.0),
+                        cash, shares_before, config.fee_rate,
+                    )
+                    trade_rows.extend(trades)
+                    rebalance_rows.append(
+                        {
+                            "date": date, "objective": "fixed_weight", "max_weight": float(eff_weights.max()) if len(eff_weights) else 0.0,
+                            "portfolio_value_before": portfolio_value,
+                            "traded_amount": float(sum(tr["amount"] for tr in trades)),
+                            "fee": float(sum(tr["fee"] for tr in trades)),
+                            "turnover": float(sum(tr["amount"] for tr in trades)) / (2.0 * portfolio_value) if portfolio_value > 0 else np.nan,
+                            "trade_count": len(trades), "cash_after": cash,
+                            "holdings_count": int(sum(1 for tk in tickers if shares[tk] > 0)),
+                            "solver_success": True,
+                        }
+                    )
         market_values = {ticker: shares[ticker] * price_row[j] for j, ticker in enumerate(tickers)}
         holdings_value = float(sum(market_values.values()))
         total_value = cash + holdings_value

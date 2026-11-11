@@ -34,6 +34,7 @@ import portfolio_optimizer as po
 import regime as rg
 import risk_profile as rp
 import signals as sg
+import trade_rules as tr
 
 DISCLAIMER = (
     "⚠️ **免責聲明**：本應用程式為課程原型（course prototype），僅用於技術示範與學術討論，"
@@ -73,13 +74,28 @@ def load_ml_predictions(prices: pd.DataFrame) -> ml.MLPredictions:
 
 
 @st.cache_data(show_spinner=False)
-def _cached_2025_backtest(weights, test_prices, initial_capital, fee_rate, rebalance_freq):
-    """快取 2025 年固定權重回測結果：結果只由（權重、測試價、本金、手續費、再平衡頻率）決定，
-    拖動畫面日期 slider 嗰陣唔使重跑回測，個 slider 先至唔會 lag。"""
+def _cached_trade_actions_2025(force_mock: bool):
+    """2025 年買賣訊號（BOLL + 葛蘭碧 + MACD 金叉／死叉）：用成段歷史（訓練日線 + 2025 日線）
+    計指標，咁 2025-01-02 嗰陣 MA20 / BOLL / MACD 已經有數據，唔會因為暖機期出唔到訊號；
+    再切返 2025 年嗰段畀回測用。訊號本身只係用收市價計，唔會用 2025 年數據重新計權重。"""
+    train = du.load_locked_prices(force_mock=force_mock).prices
+    test = du.load_test_prices(force_mock=force_mock).prices
+    full = pd.concat([train, test])
+    actions = tr.panel_trade_actions(full)
+    return actions.loc[test.index]
+
+
+@st.cache_data(show_spinner=False)
+def _cached_2025_backtest(weights, test_prices, initial_capital, fee_rate, rebalance_freq, trade_actions=None):
+    """快取 2025 年固定權重回測結果：結果只由（權重、測試價、本金、手續費、再平衡頻率、買賣訊號）決定，
+    拖動畫面日期 slider 嗰陣唔使重跑回測，個 slider 先至唔會 lag。
+    2026-11-11 起用訊號交易（BOLL + 葛蘭碧）：BUY / ADD 買到目標權重，SELL 清倉，HOLD 唔郁；
+    半手規則已經刪除，訊號本身就係觸發條件。"""
     return bt.run_fixed_weight_rebalance_backtest(
         test_prices, weights,
         initial_capital=initial_capital, fee_rate=fee_rate,
         rebalance_freq=rebalance_freq,
+        trade_actions=trade_actions,
     )
 
 
@@ -168,7 +184,7 @@ def render_sidebar() -> SidebarConfig:
         st.divider()
         st.subheader("📋 投資記錄設定")
         # 2026-11-11 使用者鎖定：初始資金 HK$1,000,000、每日再平衡，側邊欄唔可以再改。
-        st.info("🔒 已鎖定：初始資金 **HK$1,000,000**｜**每日**再平衡（每個交易日收市檢查一次）；2025 年回測可以喺嗰個 tab 改做**每小時**，但買賣一樣要符合規則（權重偏離超過半手先落單）。")
+        st.info("🔒 已鎖定：初始資金 **HK$1,000,000**｜**每日**再平衡（每個交易日收市檢查一次）；2025 年回測可以喺嗰個 tab 改做**每小時**，買賣由 **BOLL + 葛蘭碧** 訊號觸發（半手規則已經刪除）。")
 
         st.divider()
         if st.session_state.get("assessment_done"):
@@ -600,16 +616,18 @@ def render_2025_backtest(
     的交易記錄」—— 唔係篩選壞咗，係嗰個回測入面根本冇 2025 年嘅交易。
     呢個 tab 先至係真正跑 2025 年：權重由訓練期計出，成個 2025 年都唔變，
     再平衡頻率可以揀每日（每個交易日收市）或者每小時（每個小時 bar 都檢查一次）；
-    大前提係買賣一定要符合規則（權重偏離超過半手先落單）——頻率只係決定幾時檢查，
-    唔會改變買賣規則。2025 年價格只用嚟成交、計市值同決定買賣股數，唔會用嚟重新計權重。
+    買賣由 BOLL + 葛蘭碧八大法則訊號觸發（BUY / ADD 買到目標權重，SELL 清倉，
+    HOLD 唔郁），半手規則已經刪除。2025 年價格只用嚟成交、計市值同決定買賣股數，
+    唔會用嚟重新計權重。
     """
     st.subheader("📅 2025 年樣本外回測")
     st.caption(
         "回測區間已鎖定 **2025-01-01 → 2025-12-31**，**用小時數據** "
         "（每交易日約 7 個小時 bar）。"
         "權重由訓練期日線 (2020-01-01 → 2024-12-31) 計出，成個 2025 年都唔變；"
-        "2025 年第一個小時 bar (2025-01-02 09:30) 用 HK$1,000,000 新資金按嗰個權重買入整手（唔可以買碎股），"
-        "之後按下面揀嘅再平衡頻率檢查，**大前提係買賣一定要符合規則（權重偏離超過半手先落單）**；"
+        "買賣由 **BOLL 布林線 + 葛蘭碧八大法則** 訊號觸發："
+        "BUY／ADD 買到目標權重，SELL 清倉，HOLD 唔郁——"
+        "訊號本身就係觸發條件，半手規則已經刪除；"
         "2025 年數據絕對唔用嚟訓練，亦唔會用嚟重新計權重。"
         "小時線已用日線調整價校正股息，否則回報會低估約 6 個百分點。"
         "假設全部資金買股票（唔主動揸現金）。"
@@ -620,16 +638,14 @@ def render_2025_backtest(
         index=1,
         horizontal=True,
         key="bt2025_freq",
-        help="每日：每個交易日收市 (15:30) 檢查一次。每小時：每個小時 bar 都檢查一次，"
-        "權重偏離超過半手先落單——例如 0005.HK 朝早 80.5、晏晝升到 85.5，"
-        "權重偏離夠大就會喺 13:00 嗰支 bar 賣，唔使等收市；但如果偏離唔夠半手，"
-        "就算價郁咗都唔會落單。",
+        help="每日：每個交易日收市 (15:30) 檢查一次訊號。每小時：每個小時 bar 都檢查一次訊號，"
+        "有 BUY／SELL 訊號嗰支 bar 就落單，唔使等收市；冇訊號嗰陣就算價郁咗都唔會落單。",
     )
     freq = "H" if freq_label == "每小時" else "D"
     if freq == "H":
-        st.caption("每小時再平衡：每個小時 bar 都檢查一次，但**買賣一定要符合規則**——權重偏離超過半手先落單，唔係每小時都一定有交易。")
+        st.caption("每小時再平衡：每個小時 bar 都檢查一次訊號，有買賣訊號先落單，唔係每小時都一定有交易。")
     else:
-        st.caption("每日再平衡：每個交易日收市 (15:30) 檢查一次，權重偏離超過半手先落單。")
+        st.caption("每日再平衡：每個交易日收市 (15:30) 檢查一次訊號，有買賣訊號先落單。")
     if not st.session_state.get("assessment_done"):
         st.info("📋 請先在「🎯 風險問卷與推薦組合」提交風險問卷，系統會用你的風險等級跑 2025 年回測。")
         return
@@ -654,10 +670,13 @@ def render_2025_backtest(
         return
     st.caption(f"小時數據：{len(test_prices)} 個小時 bar，{test_data.start} → {test_data.end}。")
 
+    # 買賣訊號（BOLL + 葛蘭碧）：用成段歷史計指標，切返 2025 年嗰段；半手規則已經刪除。
+    trade_actions = _cached_trade_actions_2025(config.force_mock)
     result = _cached_2025_backtest(
         result_opt.weights, test_prices,
         initial_capital=config.initial_capital, fee_rate=config.fee_rate,
         rebalance_freq=freq,
+        trade_actions=trade_actions,
     )
     metrics = result.metrics
     c1, c2, c3, c4 = st.columns(4)
@@ -736,7 +755,7 @@ def render_2025_backtest(
                      "M": "每月最後一個交易日", "Q": "每季最後一個交易日"}.get(freq, "每個再平衡日")
         st.caption(
             f"{freq_text}將持倉拉返去訓練期權重。下面可以按日期、資產、方向篩選，預設就係成個 2025 年。"
-            "留意：整手交易下，差距細過半手唔會觸發買賣，所以唔係每個再平衡日都有交易記錄。"
+            "留意：買賣由 BOLL + 葛蘭碧訊號觸發，冇訊號嗰日唔會有交易記錄，唔係每個再平衡日都有交易。"
         )
         start_default = pd.to_datetime(metrics["start_date"]).date()
         end_default = pd.to_datetime(metrics["end_date"]).date()
@@ -1283,24 +1302,22 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
 # 主流程
 # ---------------------------------------------------------------------------
 def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
-    """技術訊號追蹤 tab：三層跟蹤框架（均線 → BOLL → MACD）+ 舊評分表，只供參考，唔會影響交易。
+    """買賣訊號 tab：BOLL + 葛蘭碧買賣規則（2025 年回測真係用呢套落單）+
+    三層跟蹤框架 + 舊評分表（只供參考，唔會影響交易）。
 
-    三層框架（2026-11-11 使用者提供嘅框架，`regime.py`）：第一層均線定方向
-    （多頭／空頭／震盪三種模式），第二層 BOLL 定位置（回踩中軌低吸／反彈至中軌受阻），
-    第三層 MACD 定動能（零軸上方金叉可信、零軸下方金叉只係超跌修復）；分層出場
-    MA20／MA60／MA120／MA250。呢個 bot 唔做空，空頭模式只係「不抄底」。
-    雙 regime 驗證（2025 升市＋2022 跌市）話框架改善咗回報，最大係跌市保護
-    （進取型 2022 年由 -44.72% 變 +0.60%），但升市嗰啲改善對手續費敏感
-    （進取型 2025 年 0.1% 手續費下由 +1.87pp 變 -3.61pp），所以框架預設關閉、
-    只做追蹤顯示，交易繼續用固定權重規則。詳細數字見 README「三層跟蹤框架規則」一節。
-    舊評分制（總分 -3..+3）保留喺下面做對照——嗰套趨勢過濾驗證係失敗嘅
-    （進取型 2025 年由 +41.04% 跌到 +9.37%），所以唔用。
+    買賣規則（2026-11-11 使用者定，`trade_rules.py`）：半手規則已經刪除，
+    買賣由 BOLL 布林線穿越 + 葛蘭碧八大法則觸發，MACD 金叉／死叉做確認
+    （代替 TRIX）。BUY / ADD 買到目標權重，SELL 清倉，HOLD 唔郁；
+    整手同檔位價照舊。目標權重仍然由訓練期計出，成個 2025 年都唔變。
+
+    三層框架（`regime.py`）同舊評分制（總分 -3..+3）只做追蹤顯示，
+    唔會影響交易。詳細數字見 README「買賣規則」一節。
     """
     st.subheader("📶 技術訊號追蹤")
     st.caption(
-        "三層跟蹤框架：均線定方向（多頭／空頭／震盪）→ BOLL 定位置 → MACD 定動能。"
-        "**呢個 tab 只供追蹤參考，框架唔會影響任何交易**（預設關閉；詳細驗證見下面）。"
-        "呢個 bot 唔做空，空頭模式只係「不抄底」。"
+        "**買賣規則（2025 年回測用呢套落單）**：BOLL 布林線 + 葛蘭碧八大法則，"
+        "MACD 金叉／死叉做確認。BUY／ADD 買到目標權重，SELL 清倉，HOLD 唔郁；"
+        "半手規則已經刪除。三層框架同舊評分表只供參考，唔會影響交易。"
     )
     try:
         test_data = du.load_test_prices(force_mock=config.force_mock)
@@ -1312,7 +1329,21 @@ def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
         st.error("價格數據為空，請先跑 `python download_data.py`。")
         return
     st.caption(f"日線數據：{len(full)} 行，{full.index[0].date()} → {full.index[-1].date()}。")
-    st.markdown("**三層跟蹤框架：最新模式與動作**")
+    st.markdown("**買賣規則：最新 BOLL + 葛蘭碧動作（2025 年回測用呢套）**")
+    trade_latest = tr.latest_trade_rules(full)
+    st.dataframe(
+        trade_latest.style.format({"close": "{:.2f}", "BOLL_upper": "{:.2f}", "BOLL_mid": "{:.2f}", "BOLL_lower": "{:.2f}", "%B": "{:.2f}", "MA20": "{:.2f}", "DIF": "{:.2f}", "DEA": "{:.2f}"}),
+        width="stretch",
+    )
+    st.caption(
+        "BOLL：收市價穿越上軌 + MACD 低位金叉 = BUY（突破買入）；穿越下軌 = BUY（超賣）；"
+        "由下向上穿越中線 = ADD；由上向下穿越中線 = SELL。"
+        "葛蘭碧：收市價穿越 MA20（MA 唔跌）= BUY；貼近 MA20 守得住再升 = ADD；"
+        "遠低於 MA20（> 5%）= BUY；穿越 MA20 向下（MA 唔升）= SELL；"
+        "喺 MA20 下面反彈失敗 = SELL；遠高於 MA20（> 5%）= SELL。"
+        "兩邊衝突就 HOLD；有 MACD 金叉確認嘅突破買入優先，壓過葛蘭碧賣出。"
+    )
+    st.markdown("**三層跟蹤框架：最新模式與動作（只供參考）**")
     regime_latest = rg.latest_regime(full)
     st.dataframe(
         regime_latest.style.format({"收市價": "{:.2f}", "BOLL %B": "{:.2f}", "MACD DIF": "{:.2f}"}),
