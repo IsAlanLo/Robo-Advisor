@@ -1,20 +1,19 @@
-# 港股 Robo-Advisor & Portfolio Optimisation Dashboard — 依賴
-# 安裝：pip install -r requirements.txt
-# 建議用 venv：python -m venv .venv && .venv\Scripts\activate (Windows)
-#            或 source .venv/bin/activate (macOS / Linux)
+# Hong Kong stock Robo-Advisor and Portfolio Optimisation Dashboard dependencies
+# Install with: pip install -r requirements.txt
+# Recommended: python -m venv .venv && .venv\Scripts\activate (Windows)
+#               or source .venv/bin/activate (macOS / Linux)
 #
-# IMPROVED: 原版只有下限 (>=)，在新機安裝時可能裝到互不兼容的大版本。
-# 改為兼容範圍，並在 2026-11-10 用以下版本驗證過全部 4 個驗收腳本
-# (mock 模式)：streamlit 1.67.0 / pandas 3.1.1 /
-# numpy 2.5.4 / scipy 1.18.1 / scikit-learn 1.9.1 / matplotlib 3.11.2。
-# 2026-11-11 返用 yfinance（之前短暫轉過富途，但富途 K_60M 小時線令 MA5 變階梯狀，
-# 真實 yfinance 小時線 MA5 平滑）。唔使裝 futu-api，唔使開 OpenD。Python 建議 3.11–3.12。
+# Compatibility ranges were verified on 2026-11-10 with the mock checks.
+# streamlit 1.67.0 / pandas 3.1.1 / numpy 2.5.4 / scipy 1.18.1 /
+# scikit-learn 1.9.1 / matplotlib 3.11.2.
+# yfinance is used for daily and hourly market data. futu-api and OpenD are not required.
+# Python 3.11-3.12 is recommended.
 
 streamlit>=1.32,<2
-yfinance>=0.2.40,<2  # Yahoo Finance 數據（日線 auto_adjust=True；小時線再用日線調整價校正）
+yfinance>=0.2.40,<2  # Yahoo Finance data; hourly prices are adjusted with daily prices
 pandas>=2.0,<4
 numpy>=1.24,<3
 matplotlib>=3.7,<4
 scipy>=1.10,<2
 scikit-learn>=1.3,<2
-plotly>=5.0,<7  # K 線圖（富途式互動圖，st.plotly_chart）
+plotly>=5.0,<7  # Interactive candlestick charts via st.plotly_chart
