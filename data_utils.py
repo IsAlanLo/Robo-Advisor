@@ -211,6 +211,116 @@ def fetch_ohlc_hourly(
     return out.loc[out.index < pd.to_datetime(end) + pd.Timedelta(days=1)]
 
 
+def _ohlc_json_path(ticker: str, hourly: bool, data_dir: str = "data") -> "_Path":
+    from pathlib import Path as _Path
+
+    name = f"ohlc_hourly_{ticker}.json" if hourly else f"ohlc_{ticker}.json"
+    return _Path(data_dir) / name
+
+
+def ohlc_to_json(df: pd.DataFrame, ticker: str, start: str, end: str, source: str) -> str:
+    """把 OHLC DataFrame 轉成 JSON 字串（日K 日期用 %Y-%m-%d，小時K 用 %Y-%m-%d %H:%M）。"""
+    import json
+
+    rows = []
+    for ts, row in df.iterrows():
+        fmt = "%Y-%m-%d %H:%M" if (ts.hour or ts.minute) else "%Y-%m-%d"
+        rows.append({
+            "date": ts.strftime(fmt),
+            "Open": float(row["Open"]),
+            "High": float(row["High"]),
+            "Low": float(row["Low"]),
+            "Close": float(row["Close"]),
+            "Volume": float(row["Volume"]),
+        })
+    payload = {"ticker": ticker, "start": start, "end": end, "source": source, "ohlc": rows}
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def ohlc_from_json(text: str) -> pd.DataFrame:
+    """由 ohlc_to_json() 的 JSON 字串還原 OHLC DataFrame。"""
+    import json
+
+    payload = json.loads(text)
+    rows = payload.get("ohlc", [])
+    if not rows:
+        return pd.DataFrame()
+    frame = pd.DataFrame(rows)
+    frame["date"] = pd.to_datetime(frame["date"])
+    frame = frame.set_index("date").sort_index()
+    frame.index.name = "Date"
+    return frame[["Open", "High", "Low", "Close", "Volume"]].astype(float)
+
+
+def load_ohlc_cached(
+    ticker: str,
+    start: str = TRAIN_START,
+    end: str = TEST_END,
+    force_mock: bool = False,
+    data_dir: str = "data",
+) -> pd.DataFrame:
+    """讀本地日K OHLC 快取（data/ohlc_<ticker>.json），冇檔先至由富途下載並存檔。
+    快取按（ticker, start, end）認；壞檔或唔啱請求就重新下載。force_mock 時唔讀唔寫檔。
+    第一次開某隻股票會下載一次（存檔），之後開 app（甚至 restart）都直接讀檔，唔使再上網。
+    """
+    import json
+
+    ticker = str(ticker).strip().upper()
+    if force_mock:
+        return fetch_ohlc(ticker, start=start, end=end, force_mock=True)
+    path = _ohlc_json_path(ticker, hourly=False, data_dir=data_dir)
+    if path.exists():
+        try:
+            text = path.read_text(encoding="utf-8")
+            payload = json.loads(text)
+            if (payload.get("ticker") == ticker
+                    and payload.get("start") == start
+                    and payload.get("end") == end):
+                df = ohlc_from_json(text)
+                if not df.empty and list(df.columns) == ["Open", "High", "Low", "Close", "Volume"]:
+                    return df
+        except (ValueError, KeyError, OSError):
+            pass  # 壞檔就當冇，重新下載
+    df = fetch_ohlc(ticker, start=start, end=end)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(ohlc_to_json(df, ticker, start, end, source="futu"), encoding="utf-8")
+    return df
+
+
+def load_ohlc_hourly_cached(
+    ticker: str,
+    start: str = TEST_START,
+    end: str = TEST_END,
+    force_mock: bool = False,
+    data_dir: str = "data",
+) -> pd.DataFrame:
+    """讀本地小時線 OHLC 快取（data/ohlc_hourly_<ticker>.json），冇檔先至由富途下載並存檔。
+    規則同 load_ohlc_cached 一樣：第一次開某隻股票會下載一次，之後直接讀檔。
+    """
+    import json
+
+    ticker = str(ticker).strip().upper()
+    if force_mock:
+        return fetch_ohlc_hourly(ticker, start=start, end=end, force_mock=True)
+    path = _ohlc_json_path(ticker, hourly=True, data_dir=data_dir)
+    if path.exists():
+        try:
+            text = path.read_text(encoding="utf-8")
+            payload = json.loads(text)
+            if (payload.get("ticker") == ticker
+                    and payload.get("start") == start
+                    and payload.get("end") == end):
+                df = ohlc_from_json(text)
+                if not df.empty and list(df.columns) == ["Open", "High", "Low", "Close", "Volume"]:
+                    return df
+        except (ValueError, KeyError, OSError):
+            pass  # 壞檔就當冇，重新下載
+    df = fetch_ohlc_hourly(ticker, start=start, end=end)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(ohlc_to_json(df, ticker, start, end, source="futu-1h-qfq"), encoding="utf-8")
+    return df
+
+
 def resample_ohlc(ohlc: pd.DataFrame, freq: str) -> pd.DataFrame:
     """將日線 OHLC 轉做週期 K 線：D=日K、W=周K（星期五收週）、ME=月K、QE=季K、YE=年K。
     開 = 期內第一個開市價，高 = 最高，低 = 最低，收 = 最後一個收市價，成交量 = 總和。"""

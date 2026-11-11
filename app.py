@@ -1039,14 +1039,14 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
 # ---------------------------------------------------------------------------
 @st.cache_data(show_spinner=False)
 def _load_ohlc(ticker: str, force_mock: bool) -> pd.DataFrame:
-    """下載一隻股票 2020-01-01 → 2025-12-31 嘅 OHLCV（K 線用），有 cache，唔會每次撳都重新下載。"""
-    return du.fetch_ohlc(ticker, start=du.TRAIN_START, end=du.TEST_END, force_mock=force_mock)
+    """讀本地日K OHLC 快取（data/ohlc_<ticker>.json），冇檔先至由富途下載並存檔；有 cache，唔會每次撳都重新下載。"""
+    return du.load_ohlc_cached(ticker, start=du.TRAIN_START, end=du.TEST_END, force_mock=force_mock)
 
 
 @st.cache_data(show_spinner=False)
 def _load_ohlc_hourly(ticker: str, force_mock: bool) -> pd.DataFrame:
-    """下載一隻股票 2025 年嘅小時線 OHLCV（K_60M，富途），有 cache，唔會每次撳都重新下載。"""
-    return du.fetch_ohlc_hourly(ticker, start=du.TEST_START, end=du.TEST_END, force_mock=force_mock)
+    """讀本地小時線 OHLC 快取（data/ohlc_hourly_<ticker>.json），冇檔先至由富途下載並存檔；有 cache，唔會每次撳都重新下載。"""
+    return du.load_ohlc_hourly_cached(ticker, start=du.TEST_START, end=du.TEST_END, force_mock=force_mock)
 
 
 def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:

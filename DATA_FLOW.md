@@ -188,6 +188,20 @@ python backtest_2025.py            # 第 3 步：2025 年樣本外驗證，讀 J
   （進取型 2022 年 -44.72% → +0.60%）；0.1% 手續費下 4 個仍然改善，
   進取型 2025 年（+1.87pp → -3.61pp）同保守型 2022 年（+1.98pp → -1.76pp）轉負。
   決定：框架只做「📶 技術訊號」tab 追蹤顯示，唔用嚟交易。驗收：`check_regime.py` 16/16。
+## K 線 OHLC 本地快取 (2026-11-11 新增)
+- K 線圖嘅 OHLC 而家唔再每次開 app 都由富途下載：第一次開某隻股票嗰陣下載一次，存成
+  （日K）／（小時K），之後開 app
+  （甚至 restart）都直接讀檔，唔使再上網。邏輯同訓練／測試價一樣：有檔就讀檔，冇檔先下載。
+- 入口：／（app.py 經 ／
+   用佢哋）。快取按（ticker, start, end）認；壞檔或唔啱請求就重新下載；
+  mock 模式唔讀唔寫檔。
+- 檔名例子：、。格式同價格 JSON 一致
+  （ticker／start／end／source／ohlc 行，日K 日期 ，小時K ）。
+- 驗證：假 Futu server（stub）18/18 通過（首次下載＋存檔、Futu 斷線下第二次照讀檔、
+  壞檔重新下載、mock 唔寫檔、JSON round-trip 一致、唔同股票唔會用錯檔）；全套驗收
+  check_data PASS、check_portfolio 45/45、check_ml 42/42、check_backtest 52/52、
+  check_signals 14/14、check_regime 16/16、backtest_2025 --mock 8/8、5-tab render（日K＋小時K 預設）OK。
+
 ## 小時K (2026-11-11 新增)
 - 2025 年回測 tab 嘅 K 線圖加咗**小時K**：週期選項而家係日K／周K／月K／季K／年K／小時K。
   小時K 用富途 K_60M 真實 OHLC（`data_utils.fetch_ohlc_hourly`，唔係由小時線收市價合成），
