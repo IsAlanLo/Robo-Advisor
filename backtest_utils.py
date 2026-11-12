@@ -936,4 +936,5 @@ def trade_display_columns() -> Dict[str, str]:
         "amount": "成交金額",
         "fee": "手續費",
         "reason": "原因",
+        "detail": "觸發訊號",
     }

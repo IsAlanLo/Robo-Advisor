@@ -295,6 +295,48 @@ def granville_multi_ma_action(close: pd.Series) -> pd.Series:
     return out
 
 
+def _granville_rule_names(close: pd.Series, ma_period: int = GRANVILLE_MA) -> pd.Series:
+    """每條 MA 各自嘅葛蘭碧子規則名（同 granville_action 同一套 mask + 優先次序）。
+    回傳：""（HOLD）或子規則名，例如「上穿 MA20」「跌穿 MA250」「遠低於 MA20」。
+    用途：panel_trade_reasons 組裝買賣原因（例如「突破 MA250」）。
+    註：呢個函數只用嚟命名，動作本身仍然由 granville_action 決定——
+    就算命名邏輯有偏差，都唔會影響交易，只會影響顯示嘅原因文字。"""
+    ind = compute_trade_indicators(close)
+    out = pd.Series("", index=close.index, dtype=object)
+    close = close.astype(float)
+    ma = ind[f"MA{ma_period}"]
+    slope = ma.diff(MA_SLOPE_LOOKBACK)
+    cross_up_ma = _cross_up(close, ma)
+    buy_cross = cross_up_ma & (slope >= 0)
+    near_ma = (close - ma).abs() / ma < NEAR_MA_THRESHOLD
+    add_bounce = (
+        (close.shift(1) > ma.shift(1))
+        & near_ma.shift(1, fill_value=False)
+        & (close > close.shift(1))
+        & (close > ma)
+    )
+    deviation = (ma - close) / ma
+    buy_oversold = deviation > DEVIATION_THRESHOLD
+    cross_down_ma = _cross_down(close, ma)
+    sell_cross = cross_down_ma & (slope <= 0)
+    failed_rally = (
+        (close.shift(2) < close.shift(1))
+        & (close < close.shift(1))
+        & (close.shift(1) < ma.shift(1))
+        & ((ma.shift(1) - close.shift(1)) / ma.shift(1) < 0.02)
+        & (close < ma)
+    )
+    sell_overbought = ((close - ma) / ma) > DEVIATION_THRESHOLD
+    # 優先次序同 granville_action 一致：後面嘅 .where 會覆蓋前面嘅。
+    out = out.where(~buy_oversold, f"遠低於 MA{ma_period}")
+    out = out.where(~add_bounce, f"貼近 MA{ma_period} 回升")
+    out = out.where(~buy_cross, f"上穿 MA{ma_period}")
+    out = out.where(~sell_overbought, f"遠高於 MA{ma_period}")
+    out = out.where(~failed_rally, f"升唔到 MA{ma_period}")
+    out = out.where(~sell_cross, f"跌穿 MA{ma_period}")
+    return out
+
+
 def combine_actions(boll: pd.Series, granville: pd.Series) -> pd.Series:
     """合併 BOLL 同葛蘭碧兩個動作：
     - BOLL 突破買入（有 MACD 金叉確認）優先，壓過葛蘭碧賣出。
@@ -427,6 +469,138 @@ def panel_trade_actions(
     if regime_gate and modes is not None:
         actions = apply_regime_gate(actions, modes)
     return actions
+
+
+def _stock_trade_reason(
+    close: pd.Series,
+    volume: "pd.Series | None" = None,
+    mode: "pd.Series | None" = None,
+    regime_gate: bool = REGIME_GATE_DEFAULT,
+) -> pd.Series:
+    """一隻股票每日買賣原因（一句中文），同 stock_trade_action 對齊。
+    HOLD 嗰日係空字串（冇交易，唔使解釋）。
+    組成：BOLL 子規則（突破上軌／跌穿下軌／穿中軌）＋ 葛蘭碧投票
+    （幾票買入 vs 幾票賣出，邊條 MA 上穿／跌穿，例如「上穿 MA250」）。
+    最終動作本身用返 stock_trade_action 計（保證原因對得上動作），
+    呢度只係將觸發嗰條規則翻譯做文字。"""
+    # 最終動作（用返同一組函數，保證原因對得上動作）
+    final = stock_trade_action(close, volume=volume, mode=mode)
+    mode_s = pd.Series(mode).reindex(close.index).ffill() if mode is not None else None
+    if regime_gate and mode_s is not None:
+        final = final.where(~((mode_s == "bull") & (final == SELL)), HOLD)
+    is_range = (
+        (mode_s == "range").fillna(False)
+        if mode_s is not None
+        else pd.Series(False, index=close.index)
+    )
+
+    # --- BOLL 子規則原因（優先次序同 boll_action 一致：突破 > 超賣 > 加碼 > 賣出）---
+    ind = compute_trade_indicators(close)
+    close_f = close.astype(float)
+    breakout = _breakout_buy_mask(close_f, ind, volume)
+    oversold = _cross_down(close_f, ind["BOLL_lower"])
+    add = _cross_up(close_f, ind["BOLL_mid"])
+    sell = _cross_down(close_f, ind["BOLL_mid"])
+    vol_checked = _volume_confirmed(volume, close.index) is not None
+    boll_reason = pd.Series("", index=close.index, dtype=object)
+    boll_reason = boll_reason.where(~sell, "收市價跌穿 BOLL 中軌")
+    boll_reason = boll_reason.where(~add, "收市價上穿 BOLL 中軌（加碼）")
+    boll_reason = boll_reason.where(~oversold, "收市價跌穿 BOLL 下軌（超賣買入）")
+    _breakout_txt = (
+        "BOLL 突破上軌＋MACD 低位金叉＋量能確認（當日量＞20 日均量）"
+        if vol_checked
+        else "BOLL 突破上軌＋MACD 低位金叉"
+    )
+    boll_reason = boll_reason.where(~breakout, _breakout_txt)
+
+    # --- 葛蘭碧投票原因（邊條 MA 點樣投票）---
+    per_ma_act = {p: granville_action(close, ma_period=p) for p in MA_PERIODS}
+    per_ma_name = {p: _granville_rule_names(close, ma_period=p) for p in MA_PERIODS}
+    frame = pd.DataFrame(per_ma_act, index=close.index)
+    buy_votes = (frame == BUY).sum(axis=1) + (frame == ADD).sum(axis=1)
+    sell_votes = (frame == SELL).sum(axis=1)
+    gran_act = granville_multi_ma_action(close)
+    gran_reason = pd.Series("", index=close.index, dtype=object)
+    for dt in close.index:
+        ga = gran_act.loc[dt]
+        if ga == HOLD:
+            continue
+        bv = int(buy_votes.loc[dt])
+        sv = int(sell_votes.loc[dt])
+        buy_parts = [
+            per_ma_name[p].loc[dt]
+            for p in MA_PERIODS
+            if per_ma_act[p].loc[dt] in (BUY, ADD) and per_ma_name[p].loc[dt]
+        ]
+        sell_parts = [
+            per_ma_name[p].loc[dt]
+            for p in MA_PERIODS
+            if per_ma_act[p].loc[dt] == SELL and per_ma_name[p].loc[dt]
+        ]
+        if ga in (BUY, ADD):
+            gran_reason.loc[dt] = f"葛蘭碧 {bv} 票買入 vs {sv} 票賣出（{'、'.join(buy_parts)}）"
+        elif ga == SELL:
+            gran_reason.loc[dt] = f"葛蘭碧 {sv} 票賣出 vs {bv} 票買入（{'、'.join(sell_parts)}）"
+
+    # --- 組裝：STRONG_BUY 只講 BOLL 突破（佢壓過一切）；
+    # 其餘按最終動作方向，將 BOLL＋葛蘭碧非空嘅原因合併；
+    # range 模式只講 BOLL（葛蘭碧被忽略）。HOLD 唔使解釋。---
+    out = pd.Series("", index=close.index, dtype=object)
+    for dt in close.index:
+        f = final.loc[dt]
+        if f == HOLD:
+            continue
+        if f == STRONG_BUY:
+            out.loc[dt] = boll_reason.loc[dt]
+            continue
+        parts = [boll_reason.loc[dt]]
+        if not bool(is_range.loc[dt]):
+            parts.append(gran_reason.loc[dt])
+        out.loc[dt] = "；".join(p for p in parts if p)
+    return out
+
+
+def panel_trade_reasons(
+    prices: pd.DataFrame,
+    volume: Optional[pd.DataFrame] = None,
+    regime_gate: bool = REGIME_GATE_DEFAULT,
+) -> pd.DataFrame:
+    """成個資產池每日買賣原因（index = 日期，columns = 股票代碼），
+    同 panel_trade_actions 對齊（同一組規則、同一日線重抽樣、同一成交量對齊、
+    同一市場狀態路由）。每格係一句中文原因，解釋嗰日點解出
+    BUY / STRONG_BUY / SELL / ADD；HOLD 嗰格係空字串（冇交易，唔使解釋）。
+    用途：K 線圖撳 B／S 標記嗰陣顯示買賣原因（click 先出，唔係 hover tooltip）。
+    注意：原因對應嘅係訊號日（收市計出嗰日）；回測執行滯後一日，
+    app.py 會將原因同 actions 一齊 shift(1)，先至對得上交易日。"""
+    if prices.empty:
+        return pd.DataFrame(index=prices.index, columns=prices.columns)
+    daily = prices
+    if len(prices.index) and ((prices.index.hour != 0) | (prices.index.minute != 0)).any():
+        daily = prices.resample("D").last().dropna(how="all")
+
+    volume_daily: Optional[pd.DataFrame] = None
+    if volume is not None and not volume.empty:
+        volume_daily = volume.reindex(columns=daily.columns)
+        if len(prices.index) and ((prices.index.hour != 0) | (prices.index.minute != 0)).any():
+            volume_daily = volume_daily.resample("D").sum().reindex(daily.index).fillna(0.0)
+        else:
+            volume_daily = volume_daily.reindex(daily.index).ffill()
+
+    modes = rg.panel_modes(daily) if regime_gate else None
+
+    reasons = pd.DataFrame(
+        {
+            ticker: _stock_trade_reason(
+                daily[ticker],
+                volume=volume_daily[ticker] if volume_daily is not None else None,
+                mode=modes[ticker] if modes is not None else None,
+                regime_gate=regime_gate,
+            )
+            for ticker in daily.columns
+        },
+        index=daily.index,
+    )
+    return reasons
 
 
 def execution_actions(actions: pd.DataFrame, lag: int = 1) -> pd.DataFrame:

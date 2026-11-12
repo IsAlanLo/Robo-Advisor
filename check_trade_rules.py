@@ -257,6 +257,43 @@ def main() -> int:
     if bull_sell.any():
         check("多頭模式嗰日最終動作唔係 SELL", bool((latest_g.loc[bull_sell, "動作"] != "SELL").all()))
 
+    print("== 買賣原因（撳 B／S 顯示用，2026-11-12 新增） ==")
+    panel_r = pd.DataFrame({"0941.HK": close, "0005.HK": close * 5.0}, index=close.index)
+    acts_r = tr.panel_trade_actions(panel_r, regime_gate=True)
+    reasons_r = tr.panel_trade_reasons(panel_r, regime_gate=True)
+    check("原因表同動作表 shape / index / columns 一致",
+          reasons_r.shape == acts_r.shape and bool((reasons_r.index == acts_r.index).all())
+          and list(reasons_r.columns) == list(acts_r.columns))
+    check("非 HOLD 動作一定有原因",
+          int(((acts_r != "HOLD") & (reasons_r == "")).sum().sum()) == 0,
+          f"n={int(((acts_r != 'HOLD') & (reasons_r == '')).sum().sum())}")
+    check("HOLD 一定冇原因",
+          int(((acts_r == "HOLD") & (reasons_r != "")).sum().sum()) == 0)
+    sb_r = acts_r == "STRONG_BUY"
+    if sb_r.sum().sum() > 0:
+        check("STRONG_BUY 原因提及 BOLL 突破上軌",
+              bool(reasons_r.where(sb_r).stack().str.contains("BOLL 突破上軌").all()),
+              f"n={int(sb_r.sum().sum())}")
+    else:
+        print("  SKIP STRONG_BUY 原因（合成數據冇 STRONG_BUY）")
+    # 子規則名同動作方向一致（_granville_rule_names 唔可以同 granville_action 拗撬）
+    for p in tr.MA_PERIODS:
+        gp = tr.granville_action(close, ma_period=p)
+        nm = tr._granville_rule_names(close, ma_period=p)
+        buy_names = nm.str.contains("上穿|回升|遠低於")
+        sell_names = nm.str.contains("跌穿|升唔到|遠高於")
+        ok = bool(((gp == "BUY") & ~buy_names).sum() == 0 and ((gp == "ADD") & ~buy_names).sum() == 0
+                  and ((gp == "SELL") & ~sell_names).sum() == 0 and ((gp == "HOLD") & (nm != "")).sum() == 0)
+        check(f"MA{p} 子規則名同動作方向一致", ok)
+    # 原因無 look-ahead：截短重計，overlapping 原因唔變
+    trunc_r = close.iloc[:-20]
+    panel_trunc = pd.DataFrame({"0941.HK": trunc_r, "0005.HK": trunc_r * 5.0}, index=trunc_r.index)
+    r_full = tr.panel_trade_reasons(panel_r, regime_gate=True)
+    r_trunc = tr.panel_trade_reasons(panel_trunc, regime_gate=True)
+    common_r = r_trunc.index.intersection(r_full.index)
+    check("原因無 look-ahead（截短重計唔變）",
+          bool((r_trunc.loc[common_r] == r_full.loc[common_r]).all().all()))
+
     print("== 訊號回測 ==")
     if args.mock:
         # 模擬數據：用合成價做兩隻股票
@@ -287,6 +324,17 @@ def main() -> int:
               set(res.trade_records["reason"].unique())
               <= {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL_PARTIAL", "SIGNAL_STRONG_BUY"}
               if not res.trade_records.empty else True)
+        # 買賣原因（2026-11-12 新增）：每單真實交易都要有原因，
+        # 原因要同 app.py 一樣滯後一日（t 日訊號嘅原因，t+1 日執行嗰陣先用得）。
+        reasons_full = tr.panel_trade_reasons(full_prices, volume=volume)
+        reasons_lagged = reasons_full.shift(1).fillna("").loc[prices.index]
+        if not res.trade_records.empty:
+            _days = pd.to_datetime(res.trade_records["date"]).dt.normalize()
+            _has = [bool(reasons_lagged.loc[d, t]) if d in reasons_lagged.index and t in reasons_lagged.columns else False
+                    for d, t in zip(_days, res.trade_records["ticker"])]
+            check("每單真實交易都有買賣原因", all(_has), f"n={len(_has)}, missing={_has.count(False)}")
+        else:
+            check("每單真實交易都有買賣原因", True, "無交易")
         check("訊號回測有交易", len(res.trade_records) > 0, f"n={len(res.trade_records)}")
         # 預設關閉等價：唔傳 trade_actions 就係原本嘅固定權重回測
         res_old = bt.run_fixed_weight_rebalance_backtest(
@@ -315,6 +363,15 @@ def main() -> int:
     valid_reasons = {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL_PARTIAL", "SIGNAL_STRONG_BUY"}
     check("訊號交易原因係 SIGNAL_*（mock）", set(res.trade_records["reason"].unique()) <= valid_reasons if not res.trade_records.empty else True)
     check("整手：所有交易股數都係手數倍數", bool(((res.trade_records["shares"] % res.trade_records["ticker"].map(du.lot_size)) == 0).all()) if not res.trade_records.empty else True)
+    # 買賣原因（mock）：每單交易都要有原因（mock 冇滯後，原因直接對返交易日）。
+    _reasons_m = tr.panel_trade_reasons(prices)
+    if not res.trade_records.empty:
+        _days_m = pd.to_datetime(res.trade_records["date"]).dt.normalize()
+        _has_m = [bool(_reasons_m.loc[d, t]) if d in _reasons_m.index and t in _reasons_m.columns else False
+                  for d, t in zip(_days_m, res.trade_records["ticker"])]
+        check("每單 mock 交易都有買賣原因", all(_has_m), f"n={len(_has_m)}, missing={_has_m.count(False)}")
+    else:
+        check("每單 mock 交易都有買賣原因", True, "無交易")
 
     # ------------------------------------------------------------------
     # 執行層衞生檢查（2026-11-12 新增）

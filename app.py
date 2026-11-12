@@ -97,6 +97,21 @@ def _cached_trade_actions_2025(force_mock: bool):
 
 
 @st.cache_data(show_spinner=False)
+def _cached_trade_reasons_2025(force_mock: bool):
+    """2025 年買賣原因（同 _cached_trade_actions_2025 對齊：同一組規則、同一日滯後）。
+    每格係一句中文原因，解釋嗰日點解出 BUY / STRONG_BUY / SELL / ADD；
+    HOLD 嗰格係空字串。用途：交易記錄表「觸發訊號」欄。
+    注意：原因對應嘅係訊號日（收市計出嗰日），所以同 actions 一樣 shift(1)，
+    先至對得上交易日（t 日訊號嘅原因，t+1 日執行嗰陣先用得）。"""
+    train = du.load_locked_prices(force_mock=force_mock).prices
+    test = du.load_test_prices(force_mock=force_mock).prices
+    full = pd.concat([train, test])
+    volume = du.load_locked_volume(force_mock=force_mock)
+    reasons = tr.panel_trade_reasons(full, volume=volume)
+    return reasons.shift(1).fillna("").loc[test.index]
+
+
+@st.cache_data(show_spinner=False)
 def _cached_2025_backtest(weights, test_prices, initial_capital, fee_rate, rebalance_freq, trade_actions=None):
     """快取 2025 年固定權重回測結果：結果只由（權重、測試價、本金、手續費、再平衡頻率、買賣訊號）決定，
     拖動畫面日期 slider 嗰陣唔使重跑回測，個 slider 先至唔會 lag。
@@ -838,7 +853,21 @@ def render_2025_backtest(
 
     # --- 2025 年交易記錄：篩選日期預設就係 2025 年，呢度一定有交易睇 ---
     ui.section("交易記錄（2025 年）", "可按日期 / 資產 / 方向篩選")
-    trades = result.trade_records
+    trades = result.trade_records.copy()
+    # 買賣原因（2026-11-12 新增）：每單交易對返嗰日（已滯後）嘅訊號原因，
+    # 顯示喺交易記錄表「觸發訊號」欄（用家決定唔使撳 B／S，表入面列出原因就夠）。
+    # 注意：result.trade_records 係快取咗嘅物件，上面已經 .copy()，唔可以直接改佢。
+    if not trades.empty:
+        _trade_reasons_2025 = _cached_trade_reasons_2025(config.force_mock)
+        _detail = []
+        for _d, _t in zip(trades["date"], trades["ticker"]):
+            _day = pd.Timestamp(_d).normalize()
+            _detail.append(
+                str(_trade_reasons_2025.loc[_day, _t])
+                if _day in _trade_reasons_2025.index and _t in _trade_reasons_2025.columns
+                else ""
+            )
+        trades["detail"] = _detail
     if trades.empty:
         st.info("2025 年回測期間沒有產生任何交易。")
     else:
@@ -892,6 +921,7 @@ def render_2025_backtest(
     st.caption(
         "富途式互動 K 線，只顯示 **2025-01-01 → 2025-12-31**。升 = 紅色，跌 = 綠色；"
         "買入嗰支蠟燭下面有綠色 **B**，賣出嗰支蠟燭上面有紅色 **S**，滑鼠移到 B／S 會顯示嗰單交易嘅股數同成交價。"
+        "買賣原因可以喺上面「交易記錄」表嘅「觸發訊號」欄睇到，例如「上穿 MA250」。"
         "均線、MACD、BOLL 可以喺下面逐條勾嚟睇。週期有**小時K**／日K／周K／月K／季K／年K（小時K 每日 6 支，2025 年先有；預設係日K）。"
     )
     # 股票下拉按代碼升序排列（0005 → 6055），唔再將有交易嘅股票放前面（2026-11-12 用家要求）。
@@ -943,7 +973,7 @@ def render_2025_backtest(
                 f"{k25_freq}共 {n_candles} 支蠟燭（2025-01-02 10:30 → 2025-12-31 12:00），{k25_ticker} 喺 2025 年有 {n_bs} 單交易。"
                 "每隻股票每日 6 支（10:30／11:30／12:00／14:00／15:00／16:00），最後一支係收市價；"
                 "均線／BOLL／MACD 用 2025 年小時線計（MA250 要 250 支小時線，約 42 個交易日先出得到）。"
-                "B／S 標記喺嗰日最後一支（收市）蠟燭。"
+                "B／S 標記喺真正成交嗰支蠟燭（每小時再平衡多數係朝早第一支，每日再平衡係收市嗰支），唔係一律放喺收市嗰支。"
             )
         else:
             st.caption(
