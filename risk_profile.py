@@ -3,9 +3,9 @@
 問卷共 8 題，每題 1–4 分，總分 8–32 分（2026-11-11 使用者決定：由 5 題擴充到 8 題，
 加入銀行問卷嘅收入分配百分比、投資目標、最長投資年期、緊急備用資金四題；
 Q2 同 Q9（一年價格波動）實質係同一條問題，保留 Q2、刪 Q9）：
-    8  – 16  保守（Conservative）   objective = min_variance，單資產上限 0.20
-    17 – 24  平穩（Balanced）       objective = max_sharpe，  單資產上限 0.30
-    25 – 32  激進（Aggressive）     objective = max_return，  單資產上限 0.45
+    8  – 16  保守（Conservative）   objective = min_variance，單資產上限 0.15
+    17 – 24  平穩（Balanced）       objective = max_sharpe，  單資產上限 0.20
+    25 – 32  激進（Aggressive）     objective = max_return，  單資產上限 0.25
 
 題目覆蓋（銀行問卷常見次序：目標 → 年期 → 財務狀況 → 經驗 → 風險意願）：
 投資目標、投資期限、最長投資年期、收入分配百分比、緊急備用資金、投資經驗、
@@ -143,13 +143,13 @@ RISK_PROFILES: Dict[str, RiskProfile] = {
         key="conservative",
         name="保守型（Conservative）",
         objective="min_variance",
-        max_weight=0.20,
+        max_weight=0.15,
         min_score=8,
         max_score=16,
         headline="優先控制波動與回撤",
         strategy=(
             "目標函數 **min_variance**：在可行範圍內最小化組合年化變異數，令淨值曲線盡量平順。\n\n"
-            "單一資產權重上限 **20%**（10 隻股票最多分散到 10 檔），避免任何一隻股票主導整個組合；"
+            "單一資產權重上限 **15%**（最少要分散到 7 檔），避免任何一隻股票主導整個組合；"
             "預期會偏向香港電訊、中電控股、中國移動等低波動防守型標的。\n\n"
             "適合投資期限較短、對本金損失容忍度低的投資者。代價是長期預期收益通常低於進取型組合。"
         ),
@@ -159,13 +159,13 @@ RISK_PROFILES: Dict[str, RiskProfile] = {
         key="balanced",
         name="平穩型（Balanced）",
         objective="max_sharpe",
-        max_weight=0.30,
+        max_weight=0.20,
         min_score=17,
         max_score=24,
         headline="在收益與風險之間取得平衡",
         strategy=(
             "目標函數 **max_sharpe**：最大化風險調整後報酬（以無風險利率 3% 計算超額收益）。\n\n"
-            "單一資產權重上限 **30%**，容許適度集中於高 Sharpe 標的，同時保留分散效果。\n\n"
+            "單一資產權重上限 **20%**，容許適度集中於高 Sharpe 標的，同時保留分散效果。\n\n"
             "適合投資期限 2–5 年、能承受中等波動的投資者。這也是多數 Robo-Advisor 的預設檔位。"
         ),
         risk_note="Sharpe 最大化依賴歷史平均收益估計，估計誤差會直接影響權重。",
@@ -174,13 +174,13 @@ RISK_PROFILES: Dict[str, RiskProfile] = {
         key="aggressive",
         name="進取型（Aggressive）",
         objective="max_return",
-        max_weight=0.45,
+        max_weight=0.25,
         min_score=25,
         max_score=32,
         headline="以追求預期收益為目標，接受較大波動",
         strategy=(
             "目標函數 **max_return**：在權重上限內最大化組合預期年化收益。\n\n"
-            "單一資產權重上限 **45%**，允許較高集中度，預期會重倉歷史收益最高的標的。\n\n"
+            "單一資產權重上限 **25%**，容許適度集中，預期會偏重歷史收益最高的標的。\n\n"
             "適合投資期限 5 年以上、有實戰經驗、能承受 30% 以上回撤的投資者。"
             "注意：最大化歷史收益本質上是在押注「過去的贏家會延續」，並不保證未來回報。"
         ),
