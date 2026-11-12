@@ -151,6 +151,24 @@ _MA_COLORS = {
 _MA_PERIODS = {"MA5": 5, "MA10": 10, "MA20": 20, "MA30": 30, "MA60": 60, "MA120": 120, "MA250": 250}
 
 
+def _trade_label_date(trade_date, is_hourly: bool) -> str:
+    """K 線 tooltip 入面交易嗰行嘅日期文字。
+    日K（或更粗）：只顯示日期（2026-11-12 用家要求，每日再平衡唔需要鐘數）。
+    小時K：顯示日期＋鐘數，而且要轉返 HKT——交易記錄嘅時間戳係 UTC（yfinance
+    小時線 index：01:30 UTC = 09:30 HKT），但 K 線蠟燭係 HKT（data_utils 轉咗），
+    唔轉嘅話 09:30 買入會顯示做 01:30，令人誤會係凌晨。"""
+    import pandas as pd
+
+    ts = pd.to_datetime(trade_date)
+    if not is_hourly:
+        return ts.strftime("%Y-%m-%d")
+    if getattr(ts, "tz", None) is not None:
+        ts = ts.tz_convert("Asia/Hong_Kong").tz_localize(None)
+    else:
+        ts = ts + pd.Timedelta(hours=8)  # UTC -> HKT
+    return ts.strftime("%Y-%m-%d %H:%M")
+
+
 def _period_candle_index(resampled_index, trade_date):
     """搵出 trade_date 屬於邊支週期蠟燭（日K = 當日，月K = 當月最後一支，年K = 當年最後一支）。
 
@@ -160,20 +178,29 @@ def _period_candle_index(resampled_index, trade_date):
     所以先將 trade 時間 normalize 返做當日 00:00，再搵第一支 >= 嗰日嘅蠟燭：
     日K 係返當日，月K／季K／年K 係嗰段期嘅最後一支，周K 係嗰個星期嘅星期五。
 
-    小時K (2026-11-11 新增)：蠟燭 index 帶住鐘數（10:30 / 11:30 / 12:00 / 14:00 /
-    15:00 / 16:00）。交易一定係喺嗰日最後一枝（每日再平衡收市先郁），所以直接搵
-    嗰日最後一枝蠟燭。咁樣就算 trade 時間戳係 yfinance 年代嘅 15:30（富途係 16:00），
-    都會對返同一日嘅收市蠟燭。
+    小時K (2026-11-11 新增，2026-11-12 改)：搵返真正成交嗰支蠟燭，唔係一律嗰日最後一枝。
+    交易記錄嘅時間戳係 UTC（yfinance 小時線 index：01:30 UTC = 09:30 HKT），
+    而蠟燭 index 係 HKT（data_utils 轉咗），所以先將 trade 時間轉返 HKT 再對。
+    每日再平衡嗰陣交易係喺收市嗰支（15:30），每小時再平衡嗰陣係喺嗰日第一枝（09:30）——
+    之前一律放喺收市嗰支，marker 位置同 tooltip 嘅時間對唔上。搵唔到嗰支
+    （例如 OHLC 缺咗）就退返去嗰日最後一枝。
     """
     import pandas as pd
 
     ts = pd.to_datetime(trade_date)
+    # 交易記錄嘅時間戳係 UTC（naive）；帶時區嘅話先轉做 HKT。
     if getattr(ts, "tz", None) is not None:
-        ts = ts.tz_localize(None)
+        ts = ts.tz_convert("Asia/Hong_Kong").tz_localize(None)
+        ts_is_hkt = True
+    else:
+        ts_is_hkt = False
     idx = pd.to_datetime(resampled_index)
-    # 小時K：index 帶鐘數，搵嗰日最後一枝蠟燭
+    # 小時K：index 帶鐘數，搵返真正成交嗰支蠟燭
     if len(idx) and ((idx.hour != 0) | (idx.minute != 0)).any():
-        same_day = idx[idx.date == ts.date()]
+        ts_bar = ts if ts_is_hkt else ts + pd.Timedelta(hours=8)  # UTC -> HKT
+        if ts_bar in idx:
+            return ts_bar
+        same_day = idx[idx.date == ts_bar.date()]
         if len(same_day) == 0:
             return None
         return same_day[-1]
@@ -280,7 +307,7 @@ def kline_animated(
             side = str(row.side).upper()
             key = (candle_date, side)
             grouped.setdefault(key, []).append(
-                f"{pd.to_datetime(row.date).strftime('%Y-%m-%d %H:%M')} "
+                f"{_trade_label_date(row.date, is_hourly)} "
                 f"{'買入' if side == 'BUY' else '賣出'} {int(row.shares):,} 股 @ {float(row.price):.2f}"
                 f"（HK${float(row.amount):,.2f}）"
             )
@@ -307,7 +334,7 @@ def kline_animated(
                     continue
                 _side = str(_row.side).upper()
                 _grouped.setdefault((_cd, _side), []).append(
-                    f"{pd.to_datetime(_row.date).strftime('%Y-%m-%d %H:%M')} "
+                    f"{_trade_label_date(_row.date, is_hourly)} "
                     f"{'買入' if _side == 'BUY' else '賣出'} {int(_row.shares):,} 股 @ {float(_row.price):.2f}"
                     f"（HK${float(_row.amount):,.2f}）"
                 )
@@ -478,6 +505,8 @@ def kline_figure(
     if show_macd and has_vol:
         heights = [0.60, 0.12, 0.28]
     # --- 買賣點文字（綁喺蠟燭上面，唔係綁喺 B/S 標記上面）---
+    # 交易文字嘅日期格式見 _trade_label_date：日K 只顯示日期（2026-11-12 用家要求，
+    # 每日再平衡唔需要鐘數）；小時K 顯示日期＋鐘數（轉返 HKT，先至對得上蠟燭嘅時間）。
     # 原因：hovermode="x unified" 會將每個 trace 離滑鼠最近嗰點都拉入同一個 tooltip，
     # B/S 標記得返幾點，hover 邊支蠟燭都會顯示最近嗰個標記嘅交易（例如 hover 1 月 27 號
     # 嗰支蠟燭，tooltip 底都會出「2025-02-06 16:00 賣出」——日期對唔上，令人誤會）。
@@ -494,7 +523,7 @@ def kline_figure(
                     continue
                 _side = str(_row.side).upper()
                 _grouped.setdefault((_cd, _side), []).append(
-                    f"{pd.to_datetime(_row.date).strftime('%Y-%m-%d %H:%M')} "
+                    f"{_trade_label_date(_row.date, is_hourly)} "
                     f"{'買入' if _side == 'BUY' else '賣出'} {int(_row.shares):,} 股 @ {float(_row.price):.2f}"
                     f"（HK${float(_row.amount):,.2f}）"
                 )
@@ -576,7 +605,7 @@ def kline_figure(
                 side = str(row.side).upper()
                 key = (candle_date, side)
                 grouped.setdefault(key, []).append(
-                    f"{pd.to_datetime(row.date).strftime('%Y-%m-%d %H:%M')} "
+                    f"{_trade_label_date(row.date, is_hourly)} "
                     f"{'買入' if side == 'BUY' else '賣出'} {int(row.shares):,} 股 @ {float(row.price):.2f}"
                     f"（HK${float(row.amount):,.2f}）"
                 )

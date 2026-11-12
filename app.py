@@ -892,10 +892,10 @@ def render_2025_backtest(
     st.caption(
         "富途式互動 K 線，只顯示 **2025-01-01 → 2025-12-31**。升 = 紅色，跌 = 綠色；"
         "買入嗰支蠟燭下面有綠色 **B**，賣出嗰支蠟燭上面有紅色 **S**，滑鼠移到 B／S 會顯示嗰單交易嘅股數同成交價。"
-        "均線、MACD、BOLL 可以喺下面逐條勾嚟睇。週期有**小時K**／日K／周K／月K／季K／年K（小時K 每日 6 支，2025 年先有，預設就係小時K）。"
+        "均線、MACD、BOLL 可以喺下面逐條勾嚟睇。週期有**小時K**／日K／周K／月K／季K／年K（小時K 每日 6 支，2025 年先有；預設係日K）。"
     )
-    traded_tickers = list(dict.fromkeys(trades["ticker"])) if not trades.empty else []
-    k_options = traded_tickers + [c for c in test_prices.columns if c not in traded_tickers]
+    # 股票下拉按代碼升序排列（0005 → 6055），唔再將有交易嘅股票放前面（2026-11-12 用家要求）。
+    k_options = sorted(test_prices.columns)
     kc1, kc2 = st.columns([1, 1])
     with kc1:
         k25_ticker = st.selectbox(
@@ -907,7 +907,7 @@ def render_2025_backtest(
         )
     with kc2:
         k25_freq = st.radio(
-            "週期", options=["小時K", "日K", "周K", "月K", "季K", "年K"], index=0, horizontal=True, key="kline2025_freq",
+            "週期", options=["小時K", "日K", "周K", "月K", "季K", "年K"], index=1, horizontal=True, key="kline2025_freq",
         )
     k25_mas = st.multiselect(
         "均線（勾邊條睇邊條）",
@@ -1353,8 +1353,8 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
     with k_col1:
         k_ticker = st.selectbox(
             "股票",
-            options=list(prices.columns),
-            index=0,  # 預設選資產池第一隻（0981.HK 中芯國際）
+            options=sorted(prices.columns),
+            index=0,  # 預設選代碼最小嗰隻（0005.HK 匯豐控股）
             format_func=lambda c: f"{c} {du.ASSET_UNIVERSE.get(c, '')}",
             key="kline_ticker",
         )
