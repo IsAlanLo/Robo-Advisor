@@ -34,6 +34,19 @@ MIN_ROWS = 150              # 可用樣本少於此值 → fallback 到歷史平
 MIN_TEST_ROWS = 20          # 測試集樣本少於此值 → 同樣 fallback
 ANNUALISE_FACTOR = du.TRADING_DAYS / HORIZON   # 250 / 5 = 50
 
+# 5 日預測截尾 (winsorise，2026-11-10 加入，2026-11-12 恢復——組員版刪咗呢段，
+# 但無截尾嗰陣 2025 實測 ML 年化預測出過 -128%（1177.HK）同 +98%（6055.HK），
+# 會扭曲 optimizer 嘅權重。截尾到 5 日 ±1.2%（年化 ±60%），detail 同時保留原始值。）
+ML_PRED_5D_CLIP_LOW = -0.012
+ML_PRED_5D_CLIP_HIGH = 0.012
+ML_ANNUAL_CLIP_LOW = ML_PRED_5D_CLIP_LOW * ANNUALISE_FACTOR   # -60%
+ML_ANNUAL_CLIP_HIGH = ML_PRED_5D_CLIP_HIGH * ANNUALISE_FACTOR  # +60%
+
+
+def clip_pred_5d(value: float) -> float:
+    """把 5 日預測截尾到 [ML_PRED_5D_CLIP_LOW, ML_PRED_5D_CLIP_HIGH]。"""
+    return float(min(max(float(value), ML_PRED_5D_CLIP_LOW), ML_PRED_5D_CLIP_HIGH))
+
 N_ESTIMATORS = 120
 MAX_DEPTH = 3
 RANDOM_STATE = 42
@@ -175,6 +188,7 @@ def predict_annual_returns(
                     "股票代碼": ticker,
                     "名稱": du.ASSET_UNIVERSE.get(ticker, ""),
                     "ML 5 日預測": np.nan,
+                    "ML 5 日預測（原始）": np.nan,
                     "ML 年化預測": hist_value,
                     "測試集 RMSE (5 日)": rmse,
                     "測試集 R²": r2,
@@ -219,7 +233,8 @@ def predict_annual_returns(
             _fallback("最新特徵不足，無法預測", rmse=rmse, r2=r2)
             continue
 
-        pred_5d = float(model.predict(latest_features.iloc[[-1]].to_numpy(dtype=float))[0])
+        pred_5d_raw = float(model.predict(latest_features.iloc[[-1]].to_numpy(dtype=float))[0])
+        pred_5d = clip_pred_5d(pred_5d_raw)
         pred_annual = pred_5d * ANNUALISE_FACTOR
         annual[ticker] = pred_annual
         used_ml.append(ticker)
@@ -231,6 +246,7 @@ def predict_annual_returns(
                 "股票代碼": ticker,
                 "名稱": du.ASSET_UNIVERSE.get(ticker, ""),
                 "ML 5 日預測": pred_5d,
+                "ML 5 日預測（原始）": pred_5d_raw,
                 "ML 年化預測": pred_annual,
                 "測試集 RMSE (5 日)": rmse,
                 "測試集 R²": r2,

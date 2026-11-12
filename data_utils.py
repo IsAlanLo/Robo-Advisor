@@ -1098,7 +1098,16 @@ def load_test_hourly_prices(force_mock: bool = False, data_dir: str = "data") ->
 
     hourly_path = _Path(data_dir) / HOURLY_TEST_FILE
     if force_mock:
-        return download_hourly_prices_json(TEST_START, TEST_END, hourly_path, force_mock=True)
+        # 模擬數據只回傳、唔寫檔（2026-11-12 修）：舊寫法經 download_hourly_prices_json
+        # 會將 mock 小時線寫入 data/test_prices_2025_hourly.json，覆蓋真實數據——
+        # 之後 load 嗰陣見到 source=mock-hourly 又會觸發重新下載，但 2025 年初嘅
+        # 1h 數據已經唔可以完整攞返（實測只攞到 9 月之後），等於永久抌咗成個 2025 年頭嘅小時線。
+        data = fetch_market_data(start=TEST_START, end=TEST_END, force_mock=True)
+        hourly = _daily_to_hourly_mock(data.prices)
+        return MarketData(prices=hourly, source="mock-hourly",
+                          start=hourly.index[0].strftime("%Y-%m-%d %H:%M") if len(hourly) else "",
+                          end=hourly.index[-1].strftime("%Y-%m-%d %H:%M") if len(hourly) else "",
+                          messages=["模擬小時數據 (每日收盤價重複 7 個小時 bar)。"])
     if hourly_path.exists():
         # 防靜默用錯數據（2026-11-12 修）：如果 JSON 係 mock-hourly（把日收盤價重複 7 次），
         # 價格同真實日線完全脫節（實測差 40–93%），用佢跑回測等於用假價交易。

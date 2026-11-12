@@ -113,6 +113,19 @@ def main() -> int:
         )
     )
     checks.append(_check("日收益率樣本數 = 價格樣本數 - 1", len(returns) == len(prices) - 1))
+    # 回歸測試（2026-11-12 修）：模擬數據載入唔可以覆寫真實數據檔。
+    # 舊版 load_test_hourly_prices(force_mock=True) 經 download_hourly_prices_json
+    # 將 mock 小時線寫入 data/test_prices_2025_hourly.json，抌咗成個 2025 年頭嘅真實 1h 數據
+    # （重新下載都攞唔返完整年份）。呢度驗證檔案 hash 喺 mock 載入前後唔變。
+    hourly_path = Path("data") / du.HOURLY_TEST_FILE
+    if hourly_path.exists():
+        import hashlib as _hashlib
+        before = _hashlib.sha256(hourly_path.read_bytes()).hexdigest()
+        mock_hourly = du.load_test_hourly_prices(force_mock=True)
+        after = _hashlib.sha256(hourly_path.read_bytes()).hexdigest()
+        checks.append(_check("模擬小時線載入唔會覆寫真實 JSON 檔",
+                             before == after and mock_hourly.source == "mock-hourly",
+                             f"hash 相同={before == after}，mock source={mock_hourly.source}"))
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)

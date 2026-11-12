@@ -17,7 +17,7 @@ yfinance (Yahoo Finance)
         ▼
   download_data.py          ← 唯一會 call yfinance 嘅腳本
         │
-        ├─► data/train_prices_2020_2024.json   (858 日，2020-01-01 → 2024-12-31)
+        ├─► data/train_prices_2020_2024.json   (1,230 日，2020-01-02 → 2024-12-31，新資產池 10 隻全部 2020 年前上市)
         │         │
         │         ├─► app.py                    (Dashboard，經 data_utils.load_locked_prices)
         │         ├─► check_data.py / check_portfolio.py / check_ml.py / check_backtest.py
@@ -27,7 +27,11 @@ yfinance (Yahoo Finance)
                   │
                   └─► backtest_2025.py          (評估用，絕對唔用嚟訓練)
         │
-        └─► data/test_prices_2025_hourly.json  (1,710 個小時 bar，2025 年，1h)
+        └─► data/test_prices_2025_hourly.json  (1,707 個小時 bar，2025 年，1h)
+        │
+        └─► data/volume_2020_2025.json          (1,476 日成交量，2020-01-02 → 2025-12-31，BOLL 突破量能確認用)
+                  │
+                  └─► trade_rules.py（突破上軌要「當日量 > 20 日均量」先算 STRONG_BUY）
                   │
                   └─► app.py「2025 年樣本外回測」tab（2025 年回測專用；訓練繼續用日線）
                       注意：yfinance 1h 返嚟嘅係未調整股息嘅 raw 價，要用
@@ -39,7 +43,7 @@ yfinance (Yahoo Finance)
 
 | 腳本 | 會唔會 call yfinance？ | 讀咩 | 寫咩 |
 | --- | --- | --- | --- |
-| `download_data.py` | **會，唯一一個** | yfinance | `data/train_prices_2020_2024.json`、`data/test_prices_2025.json` |
+| `download_data.py` | **會，唯一一個** | yfinance | `data/train_prices_2020_2024.json`、`data/test_prices_2025.json`、`data/test_prices_2025_hourly.json`、`data/volume_2020_2025.json`、`data/hsi_2025.json` |
 | `app.py` | 唔會 | `data/train_prices_2020_2024.json`（經 `load_locked_prices()`） | —（畫面顯示） |
 | `check_data.py` 等 4 個 | 唔會（`--mock` 除外，mock 係離線模擬數據） | 同上 | `reports/` 圖表同 CSV |
 | `backtest_2025.py` | 唔會（JSON 唔存在時先至會經 `load_locked_prices()` 下載一次） | train JSON（訓練）、test JSON（評估） | `reports_2025/`、`data/` |
@@ -65,13 +69,15 @@ python backtest_2025.py            # 第 3 步：2025 年樣本外驗證，讀 J
    程式碼入面搵唔到 `test_prices_2025.json`。
 3. `backtest_2025.py` 會印出檢查：`Train / test 日期無重疊`
   （2024-12-31 < 2025-01-02），8/8 通過先至算數。
-## 整手交易 (2026-11-10 新增)
+## 整手交易 (2026-11-10 新增，2026-11-12 換新資產池)
 - 買賣以「手」為單位，唔可以買碎股。每手股數見 `data_utils.LOT_SIZES`（港交所規定）：
-  1024 快手 100、6823 香港電訊 1,000、0002 中電 500、0941 中移動 500、1299 友邦 200、
-  0883 中海油 1,000、9868 小鵬 100、3690 美團 100、0005 匯豐 400、0700 騰訊 100。
+  0981 中芯國際 500、0005 匯豐 400、1299 友邦 200、0883 中海油 1,000、0823 領展 100、
+  1177 中生製藥 1,000、6055 中煙香港 1,000、2638 港燈 500、0941 中移動 500、1211 比亞迪 100。
+  注意：1211.HK 每手 2025-09-19 起由 500 改為 100，2020–2024 樣本期仍為 500——
+  現時 LOT_SIZES 全期用 100，2025 年 9 月前嘅回測會比真實情況易買（每手細咗），數字有輕微高估，待組別決定係咪要做時變手數。
 - `backtest_utils._rebalance_to_target` 買賣股數一定係手數倍數；差半手以上先買／賣多一手。
-- 後果（HK$100,000 本金）：1 手匯豐約 HK$47,000，佔組合約 47%，所以實際權重可以同目標權重
-  差幾個百分點，細權重股票（例如保守型 0700 目標 1.35%）會變成 0 手。`check_backtest.py`
+- 後果（HK$1,000,000 本金）：1 手匯豐約 HK$47,000，佔組合約 4.7%，所以實際權重可以同目標權重
+  差幾個百分點，細權重股票會變成 0 手。`check_backtest.py`
   嘅權重上限檢查容差改為「最大 1 手權重」，由數據即時計出。
 - 2025 年整手回測（小時線、手續費 $0）：每月 — 保守 $119,199（+19.20%）、平衡 $130,803（+30.80%）、
   進取 $130,568（+30.57%）；每日 — 保守 $119,199、平衡 $137,169（+37.17%）、進取 $130,235。
@@ -449,3 +455,59 @@ python backtest_2025.py            # 第 3 步：2025 年樣本外驗證，讀 J
   而家 14/14（真數據）。
 - 注意：如果你部機仲見到 2025-01-02 有建倉交易，代表仲跑緊舊版 app（未 restart Streamlit）
   或者睇緊「投資記錄」tab（嗰個用固定權重回測，唔用訊號）。2025 tab 用新版先至係訊號交易。
+
+## 2026-11-12 — 新資產池 + 量能確認 + 市場狀態路由 + 執行層兩條鐵律（組員版，經核對）
+
+### 新資產池（`data_utils.ASSET_UNIVERSE`，行業分散 10 隻）
+0981 中芯國際（半導體）、0005 匯豐（銀行）、1299 友邦（保險）、0883 中海油（能源）、
+0823 領展（房地產）、1177 中生製藥（醫療保健）、6055 中煙香港（煙草消費）、
+2638 港燈（公用事業）、0941 中移動（電訊）、1211 比亞迪（新能源車）。
+同舊池（1024／6823／0002／9868／3690／0700）只重疊 0005／1299／0883／0941 四隻。
+10 隻全部 2020 年前上市，訓練面板由舊 858 行變 1,230 行（2020-01-02 → 2024-12-31）。
+`data/*.json` 已隨新池重新下載（train 1,230 行、test 246 行、hourly 1,707 bar、volume 1,476 行）。
+換池後要重跑 `python download_data.py --force` 先至有啱欄位嘅 JSON。
+
+### 買賣規則 2026-11-12 版（`trade_rules.py`）
+- **量能確認**：BOLL 突破上軌要「當日成交量 > 20 日均量」先算數，通過嘅標記 **STRONG_BUY**，
+  回測買到目標權重 × 1.15；冇量配合當假突破忽略。成交量嚟自 `data/volume_2020_2025.json`
+  （`download_data.py` 下載，2020 → 2025 全段，因為計 20 日均量要用訓練期歷史）。
+  冇成交量數據時自動跳過量能條件，退化成舊行為。
+- **市場狀態路由**（`panel_trade_actions(regime_gate=True)` 預設開）：
+  bull → SELL 改 HOLD（同 2026-11-11 趨勢閘一樣）；**range（震盪市）→ 忽略葛蘭碧 MA 穿越訊號，
+  只保留 BOLL**（震盪市最易被 MA 雙巴）；bear → 正常合併。全部只改合併後動作，冇 look-ahead。
+- **執行層**（`backtest_utils._trade_on_signal`）：STRONG_BUY 買到 1.15 倍目標權重；
+  BUY／ADD 買到目標權重；**SELL 減碼 50%（唔再清倉，原因 `SIGNAL_SELL_PARTIAL`）**；
+  整手向下取整，唔夠一手就賣一手。
+- **兩條執行鐵律**：① **訊號滯後一日執行**（`trade_rules.execution_actions(lag=1)`）——
+  t 日收市先計出訊號，t+1 日先落單，消除 look-ahead bias（舊版同一日 09:30 就用當日收市價計出嘅訊號交易）；
+  ② **同一隻股票同一交易日只執行一次動作**——小時線一日 7 個 bar，唔去重嘅話一個 SELL 會被連續減碼 7 次
+  （組員實測 2638.HK 一日由 13,000 股減到 500 股）。
+
+### 2026-11-12 版實測（HK$1,000,000、整手、檔位價、手續費 $0，歷史權重）
+- 2025 年固定權重（日線）：保守 +36.11%、平穩 +37.44%、進取 +67.73%；恆指 +30.61%。
+- 2025 年訊號版（app 預設每小時）：保守 +37.53%、平穩 +25.99%、進取 +31.03%；
+  日線版訊號：保守 +37.57%、平穩 +27.27%、進取 +35.41%。
+- 2022 年驗證（2021 年訓練，僅 247 日）：訊號保守 -9.50%／平穩 -6.79%／進取 +4.47%，
+  固定權重保守 -5.33%／平穩 +1.18%／進取 +7.65%——新池本身 2022 年已經抗跌，
+  訊號喺呢個池兩年都跑輸固定權重，價值係減回撤同減交易，唔係加回報。詳見 README。
+- 2025-01-02 仍然 0 單交易、全數現金（滯後一日執行後，第一日動作一定係 HOLD）。
+
+### 模擬數據覆寫真實數據檔 bug — 已修（2026-11-12，驗收時發現）
+- 舊版 `load_test_hourly_prices(force_mock=True)` 經 `download_hourly_prices_json` 將 mock 小時線
+  （日收盤價重複 7 次，source=`mock-hourly`）**寫入** `data/test_prices_2025_hourly.json`，覆蓋真實 1,707 bar。
+  之後 load 嗰陣觸發自動重新下載，但 2025 年初嘅 1h 數據已經攞唔返完整年份（實測只攞到 9 月之後 503 bar）。
+- 修法：`load_test_hourly_prices(force_mock=True)` 而家直接起 mock 回傳、唔寫檔（同 `load_locked_prices`／
+  `load_locked_volume` 一樣）。`check_data.py --mock` 加咗回歸檢查（檔案 hash 前後唔變）。
+  注意：`download_data.py --mock` 寫 mock 檔係刻意嘅（離線測試用），唔係 bug——唔好喺有真數據嘅 folder 跑佢。
+- 受影響檔案已由 zip 原始檔還原（1,707 bar，source=yfinance-1h）。如果你本地部機曾經撳過「模擬數據」，
+  你嘅 `data/test_prices_2025_hourly.json` 可能已經係 mock，請由 GitHub 重新下載或重跑 `download_data.py --force`。
+
+### ML 截尾恢復（2026-11-12）
+- 組員版刪咗 2026-11-10 加入嘅 ML 5 日預測截尾（±1.2%／年化 ±60%）；無截尾嗰陣 2025 實測
+  1177.HK 年化預測 -128%、6055.HK +98%，會扭曲 optimizer 權重。已恢復 `ml_enhance.clip_pred_5d`，
+  `check_ml.py`（42/42）同 `backtest_2025.py`（9/9）嘅截尾檢查亦已恢復。
+  截尾後 ML 年化預測：1177 -60%、6055 +60%；平穩型 ML 版 2025 年 +47.91%（未截尾 +46.83%）。
+
+### UI 主題（2026-11-12 新增，`ui_theme.py`）
+- 全域 CSS：金融科技藍（#1E3A8A／#2563EB）+ 淺灰白背景 + 白色卡片；`ui.inject_css()`、
+  `ui.section()`、`ui.info_card()`、`ui.question_label()`。動態文字經 `html.escape()` 轉義。

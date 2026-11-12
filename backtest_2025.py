@@ -194,8 +194,9 @@ def main() -> int:
     cov_train = du.annualized_covariance(train_returns)
     ml_train = ml.predict_annual_returns(train_prices, history_returns=mu_train)
     print(f"歷史 mu (train)：{mu_train.round(4).to_dict()}")
-    print(f"ML 年化預測 (train 訓練)：{ml_train.annual_returns.round(4).to_dict()}")
-    # 注意：ml_enhance 目前不對預測值做 ±60% 截尾（與 check_ml.py 的斷言保持一致）。
+    print(f"ML 年化預測 (train 訓練，截尾 ±60%)：{ml_train.annual_returns.round(4).to_dict()}")
+    checks.append(_check("ML 年化預測已截尾到 ±60%",
+                         bool(ml_train.annual_returns.between(-0.60, 0.60).all())))
     checks.append(_check("ML 年化預測全部為有限值",
                          bool(np.isfinite(ml_train.annual_returns.to_numpy(dtype=float)).all())))
 

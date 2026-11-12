@@ -6,14 +6,15 @@
 
 檢查項目：
 1. BOLL 穿越：穿越下軌 → BUY；穿越中線向上 → ADD；穿越中線向下 → SELL；
-   穿越上軌 + MACD 低位金叉 → BUY（突破買入，取代舊 3.1 賣出）。
+   穿越上軌 + MACD 低位金叉 + 量能確認（當日量 > 20 日均量）→ STRONG_BUY（突破買入，取代舊 3.1 賣出）。
 2. 葛蘭碧：穿越 MA20（MA 唔跌）→ BUY；貼近 MA20 守得住再升 → ADD；
    遠低於 MA20（> 5%）→ BUY；穿越 MA20 向下（MA 唔升）→ SELL；
    MA20 下面反彈失敗 → SELL；遠高於 MA20（> 5%）→ SELL。
 3. 合併：兩邊一致就跟；衝突就 HOLD；突破買入優先，壓過葛蘭碧賣出。
 4. 無 look-ahead：截短數據重計， overlapping 嗰段動作唔變。
-5. 訊號回測：BUY/ADD 買到目標權重、SELL 清倉、HOLD 唔郁；交易原因係 SIGNAL_*；
-   唔用半手門檻；整手同檔位價照舊。
+5. 訊號回測：BUY/ADD 買到目標權重、STRONG_BUY 超配 1.15 倍、SELL 減碼 50%（唔再清倉）、
+   HOLD 唔郁；交易原因係 SIGNAL_*；唔用半手門檻；整手同檔位價照舊。
+   執行層：訊號滯後一日執行（t 日收市計出、t+1 日先落單）；同一隻股票同一交易日只執行一次動作。
 6. 預設關閉等價：唔傳 trade_actions 就係原本嘅固定權重回測（半手規則）。
 """
 
@@ -309,7 +310,6 @@ def main() -> int:
         prices, w, initial_capital=1_000_000, fee_rate=0.0, rebalance_freq="D", trade_actions=acts
     )
     check("訊號回測跑得完（mock）", not res.is_empty)
-    check("訊號交易原因係 SIGNAL_*（mock）", set(res.trade_records["reason"].unique()) <= {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL"} if not res.trade_records.empty else True)
     # 2026-11-12：SELL 由「清倉」改為「減碼 50%」，所以唔再檢查「持股 = 0」，
     # 改為檢查減碼單嘅股數唔超過當時持倉（唔可以賣凸），同埋整手。
     valid_reasons = {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL_PARTIAL", "SIGNAL_STRONG_BUY"}
