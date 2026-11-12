@@ -329,6 +329,9 @@ def portfolio_vs_hsi_animated(
     - 撳 ▶ 播放會由而家停嗰格繼續播（fromcurrent=True）：暫停之後撳佢會由暫停嗰日繼續，
       唔會跳返去頭。想由 2025-01-02 由頭播就撳 ↺ 由頭播（fromcurrent=False）。播完之後
       撳 ▶ 唔會郁（已經喺尾格），要撳 ↺ 由頭播先會重播。
+    - ▶ 同 ↺ 都要 mode="immediate"（2026-11-12 修正）：冇呢個設定嗰陣 Plotly 預設
+      mode="afterall"，撳掣會排隊等上一個動畫完先執行，播完之後撳 ↺ 會冇反應；
+      immediate 會即刻打斷而家嘅動畫（如果有）並即刻執行。⏸ 本來已經係 immediate。
     - 拖動日期唔用 Plotly 內置時間軸（喺 Streamlit 入面拖唔郁），改用 app 嘅
       Streamlit 日期 slider（可靠）；initial_index 就係嗰個 slider 揀嘅日子，
       圖一開就畫到嗰日為止。app 嘅 slider 預設第一日（2025-01-02），圖一開只係起點，
@@ -422,7 +425,7 @@ def portfolio_vs_hsi_animated(
                         dict(
                             label="▶ 播放", method="animate",
                             args=[None, {"frame": {"duration": frame_ms, "redraw": True},
-                                        "fromcurrent": True,
+                                        "fromcurrent": True, "mode": "immediate",
                                         "transition": {"duration": 0}}],
                         ),
                         dict(
@@ -434,7 +437,7 @@ def portfolio_vs_hsi_animated(
                         dict(
                             label="↺ 由頭播", method="animate",
                             args=[None, {"frame": {"duration": frame_ms, "redraw": True},
-                                        "fromcurrent": False,
+                                        "fromcurrent": False, "mode": "immediate",
                                         "transition": {"duration": 0}}],
                         ),
                     ],

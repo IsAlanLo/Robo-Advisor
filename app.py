@@ -706,6 +706,18 @@ def render_result(
 # ---------------------------------------------------------------------------
 # 3) 投資記錄：模擬持倉與交易明細
 # ---------------------------------------------------------------------------
+def _trade_row_background(row):
+    """交易記錄表行底色：BUY 綠底、SELL 紅底（用家 2026-11-12 要求）。
+    用喺 st.dataframe 嘅 Styler.apply（axis=1），row 係改咗中文表頭之後嘅行，
+    「方向」欄係 BUY／SELL。淺底色 + 深色字，淺色 Streamlit 主題都睇得清楚。"""
+    side = str(row.get("方向", "")).upper()
+    if side == "BUY":
+        return ["background-color: #c8e6c9; color: #1b5e20"] * len(row)
+    if side == "SELL":
+        return ["background-color: #ffcdd2; color: #7f0000"] * len(row)
+    return [""] * len(row)
+
+
 def render_2025_backtest(
     mean_returns: pd.Series,
     cov_matrix: pd.DataFrame,
@@ -854,6 +866,9 @@ def render_2025_backtest(
     # --- 2025 年交易記錄：篩選日期預設就係 2025 年，呢度一定有交易睇 ---
     ui.section("交易記錄（2025 年）", "可按日期 / 資產 / 方向篩選")
     trades = result.trade_records.copy()
+    # 手續費欄唔要（2026-11-12 用家要求）：而家手續費係 $0，成欄都係 0.00，冇資訊。
+    # 喺呢度 drop 埋，交易記錄表同 CSV 下載都唔會有呢欄。
+    trades = trades.drop(columns=["fee"], errors="ignore")
     # 買賣原因（2026-11-12 新增）：每單交易對返嗰日（已滯後）嘅訊號原因，
     # 顯示喺交易記錄表「觸發訊號」欄（用家決定唔使撳 B／S，表入面列出原因就夠）。
     # 注意：result.trade_records 係快取咗嘅物件，上面已經 .copy()，唔可以直接改佢。
@@ -904,9 +919,11 @@ def render_2025_backtest(
             st.info("沒有符合篩選條件的交易記錄。")
         else:
             st.dataframe(
-                filtered.rename(columns=bt.trade_display_columns()).style.format(
-                    {"價格": "{:,.2f}", "股數": "{:,.0f}", "成交金額": "{:,.2f}", "手續費": "{:,.2f}"}
-                ),
+                filtered.rename(columns=bt.trade_display_columns())
+                .style.format(
+                    {"價格": "{:,.2f}", "股數": "{:,.0f}", "成交金額": "{:,.2f}"}
+                )
+                .apply(_trade_row_background, axis=1),
                 hide_index=True,
             )
         st.download_button(
@@ -925,7 +942,9 @@ def render_2025_backtest(
         "均線、MACD、BOLL 可以喺下面逐條勾嚟睇。週期有**小時K**／日K／周K／月K／季K／年K（小時K 每日 6 支，2025 年先有；預設係日K）。"
     )
     # 股票下拉按代碼升序排列（0005 → 6055），唔再將有交易嘅股票放前面（2026-11-12 用家要求）。
-    k_options = sorted(test_prices.columns)
+    # 只列出 2025 年有交易嘅股票（冇買賣過嘅唔列出嚟；如果一單交易都冇，就列出全部）。
+    _traded = set(trades["ticker"]) if not trades.empty else set()
+    k_options = sorted(t for t in test_prices.columns if t in _traded) or sorted(test_prices.columns)
     kc1, kc2 = st.columns([1, 1])
     with kc1:
         k25_ticker = st.selectbox(
@@ -1013,6 +1032,22 @@ def render_2025_backtest(
         )
     except Exception as exc:  # noqa: BLE001
         st.error(f"讀取 {k25_ticker} 嘅 K 線數據失敗：{exc}。請檢查網絡後重試。")
+
+    # --- 買賣熱力圖（2025 年）：邊隻股票、邊日買／賣，一眼睇晒 ---
+    st.subheader("🗓️ 買賣熱力圖（2025 年）")
+    st.caption(
+        "每行一隻股票（淨係列出 2025 年有交易嘅股票，按代碼升序），每格一日"
+        "（2025-01-01 → 2025-12-31，淨係交易日）。綠色 = 買入，紅色 = 賣出，深灰 = 嗰日冇交易。"
+        "滑鼠移到邊格就會顯示嗰單交易嘅股數、成交價同原因（觸發訊號）。"
+    )
+    if trades.empty:
+        st.info("2025 年回測期間沒有產生任何交易。")
+    else:
+        # 注意：test_prices 係小時線（1,710 bar），index 有重複日期；heatmap 只要 246 個交易日。
+        heat_fig = eda.trade_heatmap_figure(
+            trades, pd.to_datetime(test_prices.index).normalize().unique(), names=du.ASSET_UNIVERSE,
+        )
+        st.plotly_chart(heat_fig, width="stretch")
 
 
 def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, config: SidebarConfig) -> None:

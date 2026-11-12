@@ -261,6 +261,9 @@ def kline_animated(
     - 撳 ▶ 播放會由而家停嗰格繼續播（fromcurrent=True）：暫停之後撳佢會由暫停嗰日繼續，
       唔會跳返去頭。想由 2025-01-02 由頭播就撳 ↺ 由頭播（fromcurrent=False）。播完之後
       撳 ▶ 唔會郁（已經喺尾格），要撳 ↺ 由頭播先會重播。
+    - ▶ 同 ↺ 都要 mode="immediate"（2026-11-12 修正）：冇呢個設定嗰陣 Plotly 預設
+      mode="afterall"，撳掣會排隊等上一個動畫完先執行，播完之後撳 ↺ 會冇反應；
+      immediate 會即刻打斷而家嘅動畫（如果有）並即刻執行。⏸ 本來已經係 immediate。
     - 拖動日期唔用 Plotly 內置時間軸（喺 Streamlit 入面拖唔郁），改用 app 嘅 Streamlit
       日期 slider；initial_index 就係嗰個 slider 揀嘅格，圖一開就畫到嗰格為止。
     - 每格嘅標題會更新做嗰格日期同到嗰刻為止嘅 B／S 數目。
@@ -430,7 +433,7 @@ def kline_animated(
                         dict(
                             label="▶ 播放", method="animate",
                             args=[None, {"frame": {"duration": frame_ms, "redraw": True},
-                                        "fromcurrent": True,
+                                        "fromcurrent": True, "mode": "immediate",
                                         "transition": {"duration": 0}}],
                         ),
                         dict(
@@ -442,12 +445,117 @@ def kline_animated(
                         dict(
                             label="↺ 由頭播", method="animate",
                             args=[None, {"frame": {"duration": frame_ms, "redraw": True},
-                                        "fromcurrent": False,
+                                        "fromcurrent": False, "mode": "immediate",
                                         "transition": {"duration": 0}}],
                         ),
                     ],
                 ),
             ],
+        ),
+    )
+    return fig
+
+
+def trade_heatmap_figure(
+    trades: pd.DataFrame,
+    trading_dates: pd.DatetimeIndex,
+    names: dict | None = None,
+    title: str = "買賣熱力圖（2025 年）",
+) -> "go.Figure":
+    """買賣熱力圖：行 = 股票，列 = 2025 年交易日（2025-01-01 → 2025-12-31）。
+    每格：BUY 綠色、SELL 紅色、冇交易深灰。滑鼠移到邊格就顯示嗰單交易嘅股數、
+    成交價同原因（觸發訊號）。深色底（#171717），同動畫圖一樣嘅富途式風格。
+    只列出有交易嘅股票（同 K 線下拉一樣：冇買賣過嘅唔列出嚟），按代碼升序排列。
+    trades：回測交易記錄（date / ticker / side / shares / price / amount / detail）。
+    trading_dates：2025 年交易日（例如 test_prices.index，246 日）。
+    注意：同一隻股票同一日最多一單交易（回測有去重），所以每格最多一個 BUY／SELL。"""
+    import plotly.graph_objects as go
+
+    names = names or {}
+    # 去重（如果傳入嘅係小時線 index，normalize 之後每日會有 7 個重複，要去重返 246 日）。
+    days = pd.to_datetime(trading_dates).normalize().drop_duplicates()
+    tickers = sorted(trades["ticker"].unique().tolist()) if not trades.empty else []
+    if not tickers or len(days) == 0:
+        # 冇交易：返一張得標題嘅空圖（app 嗰邊會顯示 st.info，呢個只係防禦）。
+        return go.Figure(
+            layout=go.Layout(
+                title=dict(text=title, x=0, xanchor="left",
+                           font=dict(color="#e0e0e0", size=15)),
+                template="plotly_dark",
+                paper_bgcolor="#171717", plot_bgcolor="#171717",
+                font=dict(color="#c8c8c8"),
+                height=220,
+                annotations=[dict(text="2025 年冇交易", x=0.5, y=0.5,
+                                  xref="paper", yref="paper", showarrow=False,
+                                  font=dict(color="#c8c8c8", size=14))],
+            )
+        )
+    labels = [f"{t} {names.get(t, '')}".strip() for t in tickers]
+    ticker_to_row = {t: r for r, t in enumerate(tickers)}
+    day_to_col = {d: j for j, d in enumerate(days)}
+    n_rows, n_cols = len(tickers), len(days)
+    z = [[0] * n_cols for _ in range(n_rows)]
+    text = [
+        [f"{d.strftime('%Y-%m-%d')} {labels[r]}<br>冇交易" for d in days]
+        for r in range(n_rows)
+    ]
+    for _, row in trades.iterrows():
+        t = str(row["ticker"])
+        d = pd.Timestamp(row["date"]).normalize()
+        if t not in ticker_to_row or d not in day_to_col:
+            continue
+        r, c = ticker_to_row[t], day_to_col[d]
+        side = str(row["side"]).upper()
+        z[r][c] = 1 if side == "BUY" else -1
+        side_cn = "買入" if side == "BUY" else "賣出"
+        detail = str(row.get("detail", "") or "")
+        reason = f"<br>原因：{detail}" if detail else ""
+        text[r][c] = (
+            f"{d.strftime('%Y-%m-%d')} {labels[r]}<br>"
+            f"{side_cn} {int(row['shares']):,} 股 @ {float(row['price']):.2f}<br>"
+            f"成交金額 HK${float(row['amount']):,.2f}{reason}"
+        )
+    # X 軸只標月份（每月第一個交易日），唔係逐日標，唔會擠埋一堆。
+    month_starts, month_labels, seen = [], [], set()
+    for d in days:
+        key = (d.year, d.month)
+        if key not in seen:
+            seen.add(key)
+            month_starts.append(d)
+            month_labels.append(f"{d.month}月")
+    fig = go.Figure(
+        data=go.Heatmap(
+            x=days, y=labels, z=z, text=text,
+            hovertemplate="%{text}<extra></extra>",
+            colorscale=[
+                [0.0, "#c62828"],   # SELL 紅
+                [0.5, "#262626"],   # 冇交易深灰
+                [1.0, "#2e7d32"],   # BUY 綠
+            ],
+            zmin=-1, zmax=1,
+            xgap=1, ygap=2,
+            colorbar=dict(
+                tickvals=[-1, 0, 1], ticktext=["賣出", "冇交易", "買入"],
+                tickfont=dict(color="#c8c8c8"),
+            ),
+            showscale=True,
+        ),
+        layout=go.Layout(
+            title=dict(text=title, x=0, xanchor="left",
+                       font=dict(color="#e0e0e0", size=15)),
+            template="plotly_dark",
+            paper_bgcolor="#171717", plot_bgcolor="#171717",
+            font=dict(color="#c8c8c8"),
+            height=max(220, 90 + 36 * n_rows),
+            margin=dict(l=180, r=70, t=70, b=50),
+            xaxis=dict(
+                tickmode="array", tickvals=month_starts, ticktext=month_labels,
+                gridcolor="rgba(255,255,255,0.07)", zeroline=False,
+            ),
+            yaxis=dict(
+                autorange="reversed",
+                gridcolor="rgba(255,255,255,0.07)", zeroline=False,
+            ),
         ),
     )
     return fig
