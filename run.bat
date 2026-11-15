@@ -35,12 +35,12 @@ echo Checking requirements.txt and installing only missing or incompatible packa
 if errorlevel 1 goto failed
 
 echo Opening the dashboard. Keep this window open. Press Ctrl+C to stop.
-"%APP_PYTHON%" -m streamlit run app.py --server.address 127.0.0.1 --server.port 8501 %*
+"%APP_PYTHON%" -m streamlit run app.py --server.address 127.0.0.1 %*
 if errorlevel 1 goto failed
 exit /b 0
 
 :failed
 echo.
-echo Startup failed. Check the error above. Downloads require an internet connection.
+echo Startup failed. Check the error above.
 pause
 exit /b 1
