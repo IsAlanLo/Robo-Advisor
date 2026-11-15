@@ -45,6 +45,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+import signals as sg
+
 MA_SHORT = (5, 10, 20, 60)
 SLOPE_LOOKBACK = 5  # 斜率 = 今日 MA − 5 個交易日前 MA
 MID_BREAK_DAYS = 2  # 中軌有效跌破／站回嘅確認日數
@@ -59,24 +61,16 @@ def _slope(series: pd.Series, lookback: int = SLOPE_LOOKBACK) -> pd.Series:
 def compute_features(close: pd.Series) -> pd.DataFrame:
     """由一日線收市價計出框架需要嘅全部特徵（MA／斜率／BOLL／MACD／連續日數）。"""
     close = close.astype(float)
-    out = pd.DataFrame(index=close.index)
-    out["close"] = close
-    for n in (5, 10, 20, 30, 60, 120, 250):
-        out[f"MA{n}"] = close.rolling(n).mean()
+    indicators = sg.compute_indicators(close)
+    out = indicators[["close"] + [f"MA{n}" for n in sg.MA_PERIODS]].copy()
     out["slope120"] = _slope(out["MA120"])
     out["slope250"] = _slope(out["MA250"])
-    mid = close.rolling(20).mean()
-    std = close.rolling(20).std()
-    out["BOLL_mid"] = mid
-    out["BOLL_upper"] = mid + 2.0 * std
-    out["BOLL_lower"] = mid - 2.0 * std
-    out["pct_b"] = (close - out["BOLL_lower"]) / (out["BOLL_upper"] - out["BOLL_lower"])
+    boll_columns = ["BOLL_mid", "BOLL_upper", "BOLL_lower", "pct_b"]
+    out[boll_columns] = indicators[boll_columns]
+    mid = out["BOLL_mid"]
     out["mid_slope"] = _slope(mid)
-    ema_fast = close.ewm(span=12, adjust=False).mean()
-    ema_slow = close.ewm(span=26, adjust=False).mean()
-    out["DIF"] = ema_fast - ema_slow
-    out["DEA"] = out["DIF"].ewm(span=9, adjust=False).mean()
-    out["MACD_hist"] = out["DIF"] - out["DEA"]
+    macd_columns = ["DIF", "DEA", "MACD_hist"]
+    out[macd_columns] = indicators[macd_columns]
     # 連續收於某條線下方嘅日數（用 rolling sum 計，唔使逐日 loop）
     for level in ("MA10", "MA20"):
         below = (close < out[level]).astype(int)

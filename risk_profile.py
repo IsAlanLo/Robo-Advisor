@@ -17,9 +17,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
 
-MIN_SCORE_PER_QUESTION = 1
-MAX_SCORE_PER_QUESTION = 4
-
 
 @dataclass(frozen=True)
 class Question:
@@ -206,20 +203,3 @@ def classify(score: int) -> RiskProfile:
 def profile_from_key(key: str) -> RiskProfile:
     """由 session_state 記錄的 key 取回風險等級。"""
     return RISK_PROFILES.get(key, RISK_PROFILES["balanced"])
-
-
-def score_bounds() -> Tuple[int, int]:
-    """(最低總分, 最高總分)。"""
-    return len(QUESTIONS) * MIN_SCORE_PER_QUESTION, len(QUESTIONS) * MAX_SCORE_PER_QUESTION
-
-
-def band_table() -> List[Tuple[str, str, str]]:
-    """給 UI 顯示的分檔規則表：(等級, 分數區間, 目標函數與上限)。"""
-    return [
-        (
-            profile.name,
-            f"{profile.min_score} – {profile.max_score} 分",
-            f"{profile.objective}，單資產上限 {profile.max_weight:.0%}",
-        )
-        for profile in RISK_PROFILES.values()
-    ]

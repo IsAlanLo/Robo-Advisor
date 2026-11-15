@@ -209,18 +209,9 @@ def boll_action(close: pd.Series, volume: "pd.Series | None" = None) -> pd.Serie
     return out
 
 
-def granville_action(close: pd.Series, ma_period: int = GRANVILLE_MA) -> pd.Series:
-    """葛蘭碧八大法則：每隻股票每日一個動作（BUY / SELL / ADD / HOLD）。
-
-    參考線用 MA{ma_period}（預設 MA20，佢就係 BOLL 中線）。MA 斜率用 5 日變化。
-    優先次序：新鮮穿越（G3.5/G3.6 跌穿、G3.1/G3.2 升穿）> 失敗反彈（G3.7）>
-    超買（G3.8）> 加碼（G3.3）> 超賣買入（G3.4）。
-    原因：G3.4（遠低於 MA 買入）同 G3.5/G3.6（跌穿 MA 賣出）會喺同一日撞——
-    一日之內由 MA 上面大跌到遠低於 MA，嗰日係新鮮跌穿，趨勢啱啱轉跌，賣出優先；
-    G3.4 買入只適用於已經喺 MA 下面、再跌遠嗰啲日子（等反彈）。
-    """
+def _granville_rules(close: pd.Series, ma_period: int) -> list[tuple[pd.Series, str, str]]:
+    """共用葛蘭碧條件、動作及名稱，按低至高優先次序排列。"""
     ind = compute_trade_indicators(close)
-    out = pd.Series(HOLD, index=close.index, dtype=object)
     close = close.astype(float)
     ma = ind[f"MA{ma_period}"]
     slope = ma.diff(MA_SLOPE_LOOKBACK)
@@ -256,14 +247,29 @@ def granville_action(close: pd.Series, ma_period: int = GRANVILLE_MA) -> pd.Seri
     )
     # G3.8：收市價遠高於 MA（乖離 > 5%）→ 賣出（預期跌返去）
     sell_overbought = ((close - ma) / ma) > DEVIATION_THRESHOLD
-    # 優先次序：賣出信號（穿越／失敗反彈／超買）> 買入穿越 > 加碼 > 超賣買入
-    # （同日唔會同時出現穿越上同穿越下；超賣買入同超買賣出互斥。）
-    out = out.where(~buy_oversold, BUY)
-    out = out.where(~add_bounce, ADD)
-    out = out.where(~buy_cross, BUY)
-    out = out.where(~sell_overbought, SELL)
-    out = out.where(~failed_rally, SELL)
-    out = out.where(~sell_cross, SELL)
+    return [
+        (buy_oversold, BUY, f"遠低於 MA{ma_period}"),
+        (add_bounce, ADD, f"貼近 MA{ma_period} 回升"),
+        (buy_cross, BUY, f"上穿 MA{ma_period}"),
+        (sell_overbought, SELL, f"遠高於 MA{ma_period}"),
+        (failed_rally, SELL, f"升唔到 MA{ma_period}"),
+        (sell_cross, SELL, f"跌穿 MA{ma_period}"),
+    ]
+
+
+def granville_action(close: pd.Series, ma_period: int = GRANVILLE_MA) -> pd.Series:
+    """葛蘭碧八大法則：每隻股票每日一個動作（BUY / SELL / ADD / HOLD）。
+
+    參考線用 MA{ma_period}（預設 MA20，佢就係 BOLL 中線）。MA 斜率用 5 日變化。
+    優先次序：新鮮穿越（G3.5/G3.6 跌穿、G3.1/G3.2 升穿）> 失敗反彈（G3.7）>
+    超買（G3.8）> 加碼（G3.3）> 超賣買入（G3.4）。
+    原因：G3.4（遠低於 MA 買入）同 G3.5/G3.6（跌穿 MA 賣出）會喺同一日撞——
+    一日之內由 MA 上面大跌到遠低於 MA，嗰日係新鮮跌穿，趨勢啱啱轉跌，賣出優先；
+    G3.4 買入只適用於已經喺 MA 下面、再跌遠嗰啲日子（等反彈）。
+    """
+    out = pd.Series(HOLD, index=close.index, dtype=object)
+    for mask, action, _ in _granville_rules(close, ma_period):
+        out = out.where(~mask, action)
     return out
 
 
@@ -296,44 +302,10 @@ def granville_multi_ma_action(close: pd.Series) -> pd.Series:
 
 
 def _granville_rule_names(close: pd.Series, ma_period: int = GRANVILLE_MA) -> pd.Series:
-    """每條 MA 各自嘅葛蘭碧子規則名（同 granville_action 同一套 mask + 優先次序）。
-    回傳：""（HOLD）或子規則名，例如「上穿 MA20」「跌穿 MA250」「遠低於 MA20」。
-    用途：panel_trade_reasons 組裝買賣原因（例如「突破 MA250」）。
-    註：呢個函數只用嚟命名，動作本身仍然由 granville_action 決定——
-    就算命名邏輯有偏差，都唔會影響交易，只會影響顯示嘅原因文字。"""
-    ind = compute_trade_indicators(close)
+    """以交易動作共用的條件及優先次序產生葛蘭碧原因文字。"""
     out = pd.Series("", index=close.index, dtype=object)
-    close = close.astype(float)
-    ma = ind[f"MA{ma_period}"]
-    slope = ma.diff(MA_SLOPE_LOOKBACK)
-    cross_up_ma = _cross_up(close, ma)
-    buy_cross = cross_up_ma & (slope >= 0)
-    near_ma = (close - ma).abs() / ma < NEAR_MA_THRESHOLD
-    add_bounce = (
-        (close.shift(1) > ma.shift(1))
-        & near_ma.shift(1, fill_value=False)
-        & (close > close.shift(1))
-        & (close > ma)
-    )
-    deviation = (ma - close) / ma
-    buy_oversold = deviation > DEVIATION_THRESHOLD
-    cross_down_ma = _cross_down(close, ma)
-    sell_cross = cross_down_ma & (slope <= 0)
-    failed_rally = (
-        (close.shift(2) < close.shift(1))
-        & (close < close.shift(1))
-        & (close.shift(1) < ma.shift(1))
-        & ((ma.shift(1) - close.shift(1)) / ma.shift(1) < 0.02)
-        & (close < ma)
-    )
-    sell_overbought = ((close - ma) / ma) > DEVIATION_THRESHOLD
-    # 優先次序同 granville_action 一致：後面嘅 .where 會覆蓋前面嘅。
-    out = out.where(~buy_oversold, f"遠低於 MA{ma_period}")
-    out = out.where(~add_bounce, f"貼近 MA{ma_period} 回升")
-    out = out.where(~buy_cross, f"上穿 MA{ma_period}")
-    out = out.where(~sell_overbought, f"遠高於 MA{ma_period}")
-    out = out.where(~failed_rally, f"升唔到 MA{ma_period}")
-    out = out.where(~sell_cross, f"跌穿 MA{ma_period}")
+    for mask, _, name in _granville_rules(close, ma_period):
+        out = out.where(~mask, name)
     return out
 
 

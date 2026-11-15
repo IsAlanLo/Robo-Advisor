@@ -112,15 +112,6 @@ def portfolio_max_drawdown(returns: pd.DataFrame, weights: Sequence[float]) -> f
     return max_drawdown(cumulative_curve(returns, weights))
 
 
-def portfolio_annualized_return(returns: pd.DataFrame, weights: Sequence[float]) -> float:
-    """樣本內固定權重組合的年化幾何收益（由累積淨值反推，用於對照「預期收益」）。"""
-    nav = cumulative_curve(returns, weights, base=1.0)
-    if nav.empty:
-        return float("nan")
-    years = max(len(nav) / du.TRADING_DAYS, 1e-9)
-    return float(nav.iloc[-1] ** (1.0 / years) - 1.0)
-
-
 # ---------------------------------------------------------------------------
 # 權重投影（把 SLSQP 的數值解拉回可行域）
 # ---------------------------------------------------------------------------
