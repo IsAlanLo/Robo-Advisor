@@ -17,7 +17,10 @@ from matplotlib.ticker import FuncFormatter, PercentFormatter
 
 import data_utils as du
 
-_COLORMAP = plt.get_cmap("tab10")
+def _COLORMAP(i: int) -> str:
+    """分類色：跟 matplotlib 主題 (ui_theme.apply_chart_theme) 嘅 axes.prop_cycle。"""
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    return colors[i % len(colors)]
 
 
 def _simulated_suffix(simulated: bool) -> str:
@@ -67,9 +70,9 @@ def risk_return_chart(
     x = np.arange(len(labels))
 
     fig, ax = plt.subplots(figsize=figsize, dpi=120)
-    ax.bar(x - 0.2, ann_return.values, width=0.4, color="#1f77b4", label="Annualised mean return")
-    ax.bar(x + 0.2, ann_vol.values, width=0.4, color="#ff7f0e", label="Annualised volatility")
-    ax.axhline(0.0, color="black", linewidth=0.8)
+    ax.bar(x - 0.2, ann_return.values, width=0.4, color="#4C8DFF", label="Annualised mean return")
+    ax.bar(x + 0.2, ann_vol.values, width=0.4, color="#F2B84B", label="Annualised volatility")
+    ax.axhline(0.0, color="#5B6678", linewidth=0.8)
 
     ax.set_title("Annualised return vs annualised volatility" + _simulated_suffix(simulated), fontsize=11)
     ax.set_ylabel("Per annum")
@@ -390,7 +393,7 @@ def kline_animated(
             data=_traces(i),
             name=frame_labels[i].strftime("%Y-%m-%d"),
             layout=go.Layout(title=dict(text=_title(i), x=0, xanchor="left",
-                                        font=dict(color="#e0e0e0", size=15))),
+                                        font=dict(size=15))),
         ))
 
     rangebreaks = [
@@ -412,19 +415,13 @@ def kline_animated(
         frames=frames,
         layout=go.Layout(
             title=dict(text=_title(initial_index), x=0, xanchor="left",
-                       font=dict(color="#e0e0e0", size=15)),
-            template="plotly_dark",
-            paper_bgcolor="#171717", plot_bgcolor="#171717",
-            font=dict(color="#c8c8c8"),
+                       font=dict(size=15)),
             hovermode="x unified",
-            hoverlabel=dict(bgcolor="#262626", bordercolor="#444444", font=dict(color="#ffffff")),
             height=560,
             margin=dict(l=20, r=60, t=90, b=40),
-            legend=dict(orientation="h", y=1.02, x=0, font=dict(color="#c8c8c8")),
-            xaxis=dict(range=[df.index[0], df.index[-1]], rangebreaks=rangebreaks,
-                       gridcolor="rgba(255,255,255,0.07)", zeroline=False),
-            yaxis=dict(range=[y_lo, y_hi], title_text="價格 (HKD)", side="right",
-                       gridcolor="rgba(255,255,255,0.07)", zeroline=False),
+            legend=dict(orientation="h", y=1.02, x=0),
+            xaxis=dict(range=[df.index[0], df.index[-1]], rangebreaks=rangebreaks, zeroline=False),
+            yaxis=dict(range=[y_lo, y_hi], title_text="價格 (HKD)", side="right", zeroline=False),
             updatemenus=[
                 dict(
                     type="buttons", showactive=False,
@@ -464,7 +461,7 @@ def trade_heatmap_figure(
 ) -> "go.Figure":
     """買賣熱力圖：行 = 股票，列 = 2025 年交易日（2025-01-01 → 2025-12-31）。
     每格：BUY 綠色、SELL 紅色、冇交易深灰。滑鼠移到邊格就顯示嗰單交易嘅股數、
-    成交價同原因（觸發訊號）。深色底（#171717），同動畫圖一樣嘅富途式風格。
+    成交價同原因（觸發訊號）。底色跟 ui_theme 嘅 Plotly 模板（深色 / 淺色）。
     只列出有交易嘅股票（同 K 線下拉一樣：冇買賣過嘅唔列出嚟），按代碼升序排列。
     trades：回測交易記錄（date / ticker / side / shares / price / amount / detail）。
     trading_dates：2025 年交易日（例如 test_prices.index，246 日）。
@@ -480,14 +477,11 @@ def trade_heatmap_figure(
         return go.Figure(
             layout=go.Layout(
                 title=dict(text=title, x=0, xanchor="left",
-                           font=dict(color="#e0e0e0", size=15)),
-                template="plotly_dark",
-                paper_bgcolor="#171717", plot_bgcolor="#171717",
-                font=dict(color="#c8c8c8"),
+                           font=dict(size=15)),
                 height=220,
                 annotations=[dict(text="2025 年冇交易", x=0.5, y=0.5,
                                   xref="paper", yref="paper", showarrow=False,
-                                  font=dict(color="#c8c8c8", size=14))],
+                                  font=dict(size=14))],
             )
         )
     labels = [f"{t} {names.get(t, '')}".strip() for t in tickers]
@@ -529,32 +523,26 @@ def trade_heatmap_figure(
             hovertemplate="%{text}<extra></extra>",
             colorscale=[
                 [0.0, "#c62828"],   # SELL 紅
-                [0.5, "#262626"],   # 冇交易深灰
+                [0.5, "rgba(128, 128, 128, 0.14)"],   # 冇交易：中性灰（深淺主題都適用）
                 [1.0, "#2e7d32"],   # BUY 綠
             ],
             zmin=-1, zmax=1,
             xgap=1, ygap=2,
             colorbar=dict(
                 tickvals=[-1, 0, 1], ticktext=["賣出", "冇交易", "買入"],
-                tickfont=dict(color="#c8c8c8"),
             ),
             showscale=True,
         ),
         layout=go.Layout(
             title=dict(text=title, x=0, xanchor="left",
-                       font=dict(color="#e0e0e0", size=15)),
-            template="plotly_dark",
-            paper_bgcolor="#171717", plot_bgcolor="#171717",
-            font=dict(color="#c8c8c8"),
+                       font=dict(size=15)),
             height=max(220, 90 + 36 * n_rows),
             margin=dict(l=180, r=70, t=70, b=50),
             xaxis=dict(
-                tickmode="array", tickvals=month_starts, ticktext=month_labels,
-                gridcolor="rgba(255,255,255,0.07)", zeroline=False,
+                tickmode="array", tickvals=month_starts, ticktext=month_labels, zeroline=False,
             ),
             yaxis=dict(
-                autorange="reversed",
-                gridcolor="rgba(255,255,255,0.07)", zeroline=False,
+                autorange="reversed", zeroline=False,
             ),
         ),
     )
@@ -779,16 +767,12 @@ def kline_figure(
     change_color = "#ef5350" if change >= 0 else "#26a69a"
     title = f"{title}  {last_close:.2f}  {change:+.2%}"
     fig.update_layout(
-        title=dict(text=title, font=dict(color="#e0e0e0", size=15)),
-        template="plotly_dark",
-        paper_bgcolor="#171717", plot_bgcolor="#171717",
-        font=dict(color="#c8c8c8"),
+        title=dict(text=title, font=dict(size=15)),
         xaxis_rangeslider_visible=False,
         hovermode="x unified",
-        hoverlabel=dict(bgcolor="#262626", bordercolor="#444444", font=dict(color="#ffffff")),
         height=620 if show_macd else 560,
         margin=dict(l=20, r=60, t=50, b=40),
-        legend=dict(orientation="h", y=1.02, x=0, font=dict(color="#c8c8c8")),
+        legend=dict(orientation="h", y=1.02, x=0),
     )
     # 最新價虛線（似富途右邊嗰條現價線）
     fig.add_hline(y=last_close, line_dash="dash", line_color=change_color, line_width=1,
@@ -820,16 +804,12 @@ def kline_figure(
     fig.update_xaxes(rangebreaks=rangebreaks)
     # 價格／成交量／MACD 軸放右邊（富途做法），十字光標（spike）跟住滑鼠
     fig.update_xaxes(showspikes=True, spikemode="across", spikesnap="cursor",
-                     spikethickness=1, spikecolor="#888888",
-                     gridcolor="rgba(255,255,255,0.07)", zeroline=False)
+                     spikethickness=1, spikecolor="#888888", zeroline=False)
     fig.update_yaxes(title_text="價格 (HKD)", row=1, col=1, side="right",
                      showspikes=True, spikemode="across", spikesnap="cursor",
-                     spikethickness=1, spikecolor="#888888",
-                     gridcolor="rgba(255,255,255,0.07)", zeroline=False)
+                     spikethickness=1, spikecolor="#888888", zeroline=False)
     if has_vol:
-        fig.update_yaxes(title_text="成交量", row=vol_row, col=1, side="right",
-                         gridcolor="rgba(255,255,255,0.07)", zeroline=False)
+        fig.update_yaxes(title_text="成交量", row=vol_row, col=1, side="right", zeroline=False)
     if show_macd:
-        fig.update_yaxes(title_text="MACD", row=macd_row, col=1, side="right",
-                         gridcolor="rgba(255,255,255,0.07)", zeroline=False)
+        fig.update_yaxes(title_text="MACD", row=macd_row, col=1, side="right", zeroline=False)
     return fig

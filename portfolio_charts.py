@@ -15,7 +15,10 @@ import numpy as np
 import pandas as pd
 from matplotlib.ticker import FuncFormatter, PercentFormatter
 
-_PALETTE = plt.get_cmap("tab10")
+def _PALETTE(i: int) -> str:
+    """分類色：跟 matplotlib 主題 (ui_theme.apply_chart_theme) 嘅 axes.prop_cycle。"""
+    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
+    return colors[i % len(colors)]
 
 
 def weight_pie_chart(
@@ -38,7 +41,7 @@ def weight_pie_chart(
         counterclock=False,
         pctdistance=0.75,
         autopct=lambda pct: (f"{pct:.0f}%" if pct >= 6 else ""),
-        wedgeprops={"linewidth": 0.8, "edgecolor": "white"},
+        wedgeprops={"linewidth": 0.8, "edgecolor": plt.rcParams["axes.facecolor"]},
         textprops={"fontsize": 9, "color": "white", "weight": "bold"},
     )
     for text in autotexts:
@@ -108,7 +111,7 @@ def efficient_frontier_chart(
         ax.plot(
             envelope["annual_volatility"],
             envelope["annual_return"],
-            color="#444444",
+            color=plt.rcParams["text.color"],
             linewidth=1.4,
             linestyle="--",
             label="Efficient frontier (approx.)",
@@ -187,8 +190,8 @@ def drawdown_chart(
     drawdown = series / series.cummax() - 1.0
 
     fig, ax = plt.subplots(figsize=figsize, dpi=120)
-    ax.fill_between(drawdown.index, drawdown.to_numpy(dtype=float), 0.0, color="#d62728", alpha=0.35)
-    ax.plot(drawdown.index, drawdown.to_numpy(dtype=float), color="#d62728", linewidth=1.0)
+    ax.fill_between(drawdown.index, drawdown.to_numpy(dtype=float), 0.0, color="#F87171", alpha=0.35)
+    ax.plot(drawdown.index, drawdown.to_numpy(dtype=float), color="#F87171", linewidth=1.0)
     ax.set_title(title, fontsize=11)
     ax.set_ylabel("Drawdown")
     ax.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
@@ -210,11 +213,11 @@ def ml_vs_history_chart(
     ml_aligned = ml_returns.reindex(history_returns.index)
 
     fig, ax = plt.subplots(figsize=figsize, dpi=120)
-    ax.bar(x - 0.2, history_returns.to_numpy(dtype=float), width=0.4, color="#1f77b4",
+    ax.bar(x - 0.2, history_returns.to_numpy(dtype=float), width=0.4, color="#4C8DFF",
            label="Historical annualised return")
-    ax.bar(x + 0.2, ml_aligned.to_numpy(dtype=float, na_value=np.nan), width=0.4, color="#9467bd",
+    ax.bar(x + 0.2, ml_aligned.to_numpy(dtype=float, na_value=np.nan), width=0.4, color="#A78BFA",
            label="ML prediction (5-day x 50)")
-    ax.axhline(0.0, color="black", linewidth=0.8)
+    ax.axhline(0.0, color="#5B6678", linewidth=0.8)
 
     ax.set_title(title, fontsize=11)
     ax.set_ylabel("Per annum")
@@ -248,10 +251,10 @@ def portfolio_value_chart(
         holdings_value,
         cash,
         labels=["Holdings market value", "Cash"],
-        colors=["#1f77b4", "#ff7f0e"],
+        colors=["#4C8DFF", "#F2B84B"],
         alpha=0.75,
     )
-    ax.plot(dates, total_value, color="#111111", linewidth=1.3, label="Total portfolio value")
+    ax.plot(dates, total_value, color=plt.rcParams["text.color"], linewidth=1.3, label="Total portfolio value")
 
     ax.set_title(f"{title} — final value {total_value[-1]:,.0f} HKD", fontsize=11)
     ax.set_ylabel("HKD")
@@ -296,10 +299,10 @@ def portfolio_vs_hsi_chart(
         verdict = f"HSI beats Portfolio by {abs(diff) * 100:.1f}pp"
 
     fig, ax = plt.subplots(figsize=figsize, dpi=120)
-    ax.plot(dates, port_ret, color="#1f77b4", linewidth=1.6, label=f"Portfolio (Bot suggestion) {port_final:+.1%}")
-    ax.plot(dates, hsi_ret, color="#ff7f0e", linewidth=1.6, linestyle="--",
+    ax.plot(dates, port_ret, color="#4C8DFF", linewidth=1.6, label=f"Portfolio (Bot suggestion) {port_final:+.1%}")
+    ax.plot(dates, hsi_ret, color="#F2B84B", linewidth=1.6, linestyle="--",
             label=f"Hang Seng Index (HSI) {hsi_final:+.1%}")
-    ax.axhline(0.0, color="black", linewidth=0.8)
+    ax.axhline(0.0, color="#5B6678", linewidth=0.8)
 
     ax.set_title(f"{title} — Portfolio {port_final:+.1%} vs HSI {hsi_final:+.1%}, {verdict}", fontsize=11)
     ax.set_ylabel("Cumulative return")
@@ -395,7 +398,7 @@ def portfolio_vs_hsi_animated(
             data=_traces(i),
             name=dates[i].strftime("%Y-%m-%d"),
             layout=go.Layout(title=dict(text=_title(i), x=0, xanchor="left",
-                                        font=dict(color="#e0e0e0", size=15))),
+                                        font=dict(size=15))),
         ))
 
     fig = go.Figure(
@@ -403,19 +406,15 @@ def portfolio_vs_hsi_animated(
         frames=frames,
         layout=go.Layout(
             title=dict(text=_title(initial_index), x=0, xanchor="left",
-                       font=dict(color="#e0e0e0", size=15)),
-            template="plotly_dark",
-            paper_bgcolor="#171717", plot_bgcolor="#171717",
-            font=dict(color="#c8c8c8"),
+                       font=dict(size=15)),
             hovermode="x unified",
-            hoverlabel=dict(bgcolor="#262626", bordercolor="#444444", font=dict(color="#ffffff")),
             height=560,
             margin=dict(l=20, r=60, t=90, b=40),
-            legend=dict(orientation="h", y=1.02, x=0, font=dict(color="#c8c8c8")),
-            xaxis=dict(range=[dates[0], dates[-1]], gridcolor="rgba(255,255,255,0.07)", zeroline=False),
+            legend=dict(orientation="h", y=1.02, x=0),
+            xaxis=dict(range=[dates[0], dates[-1]], zeroline=False),
             yaxis=dict(
                 range=[lo, hi], tickformat=".0%", title_text="累計回報",
-                side="right", gridcolor="rgba(255,255,255,0.07)", zeroline=False,
+                side="right", zeroline=False,
             ),
             updatemenus=[
                 dict(
