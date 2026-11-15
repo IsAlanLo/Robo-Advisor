@@ -1,13 +1,23 @@
-# Streamlit 全域主題配置：金融科技藍 + 乾淨淺灰白
+# Streamlit 預設主題（黑色）。使用者可喺側邊欄「介面主題」轉白色，執行期由 ui_theme.use_theme() 改寫 theme.*。
 # 生效方式：放在專案根目錄的 .streamlit/config.toml，重新啟動 `streamlit run app.py`
 
 [theme]
-base = "light"
-primaryColor = "#1E3A8A"              # 金融科技藍（主色）
-backgroundColor = "#F8FAFC"           # 乾淨淺灰白（頁面背景）
-secondaryBackgroundColor = "#FFFFFF"  # 卡片 / 側邊欄底色
-textColor = "#0F172A"                 # 深藍黑字
-font = "sans serif"
+base = "dark"
+primaryColor = "#5B97FF"              # 電光藍（主色 / 互動）
+backgroundColor = "#0B0E14"           # 頁面底色
+secondaryBackgroundColor = "#161C27"  # 輸入框 / 卡片底色
+textColor = "#E7ECF3"
+borderColor = "#252E3D"
+showWidgetBorder = true
+baseRadius = "10px"
+font = "'IBM Plex Sans', 'Noto Sans TC', sans-serif"
+codeFont = "'IBM Plex Mono', monospace"
+chartCategoricalColors = ["#4C8DFF", "#F2B84B", "#2DD4BF", "#F472B6", "#A78BFA", "#FB923C", "#60A5FA", "#A3E635", "#F87171", "#94A3B8"]
+
+[theme.sidebar]
+backgroundColor = "#0E121A"
+secondaryBackgroundColor = "#161C27"
+borderColor = "#1A2130"
 
 # 隱藏右上角的預設功能表與 Deploy 按鈕
 # toolbarMode = "minimal" 只保留最少控制項；其餘殘留按鈕由 ui_theme.py 的 CSS 隱藏
