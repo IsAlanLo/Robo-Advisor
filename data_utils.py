@@ -55,8 +55,30 @@ ASSET_UNIVERSE: Dict[str, str] = {
 # 每手股數 (board lot，港交所規定)。買賣必須以「手」為單位，唔可以買碎股 (odd lot)。
 # 數值已對照 HKEX 報價頁／公司公告核實：
 #   0981 = 500（2016-12 十股合併後）、0823 = 100（2020-01-02 起由 500 改為 100）、
-#   1177 = 1,000（2015-11 起由 4,000 改為 1,000）、6055 = 1,000（2019-06 上市）、
-#   2638 = 500、1211 = 100（2025-09-19 起由 500 改為 100；2020–2024 樣本期仍為 500）。
+#   1177 = 1,000（2015-11 起由 4,000 改為 1,000）、6055 = 1,000（2019-06 上市）、2638 = 500。
+#
+# 2026-11-16 修正 point-in-time（之前係 look-ahead）：1211.HK 喺 **2025-09-19** 才由 500 股
+# 改為 100 股（比亞迪 2025-08-29 公告，HKEXnews 2025082901562.pdf）。舊版 LOT_SIZES 直接寫
+# 100，令 2025 年 1–9 月嘅回測買到「當時唔存在」嘅 100 股手數（實測 4 筆）。
+# 而家用 LOT_SIZE_SCHEDULE 記錄「幾時開始用幾多股」，回測按成交日取手數。
+# 每條 schedule 係 [(生效日期, 每手股數), ...]，日期遞增；冇特別記錄嘅股票一直是同一個手數。
+LOT_SIZE_SCHEDULE = {
+    "0981.HK": [("2000-01-01", 500)],
+    "0005.HK": [("2000-01-01", 400)],
+    "1299.HK": [("2000-01-01", 200)],
+    "0883.HK": [("2000-01-01", 1000)],
+    "0823.HK": [("2000-01-01", 500), ("2020-01-02", 100)],
+    "1177.HK": [("2000-01-01", 4000), ("2015-11-16", 1000)],
+    "6055.HK": [("2019-06-01", 1000)],
+    "2638.HK": [("2000-01-01", 500)],
+    "0941.HK": [("2000-01-01", 500)],
+    "1211.HK": [("2000-01-01", 500), ("2025-09-19", 100)],
+}
+
+# 向後兼容：最新一手股數（舊程式／報告仍然 import LOT_SIZES）。
+# **回測唔應該用呢個 dict**——它唔知成交日期，會令 2025-09-19 之前嘅 1211.HK 用錯 100 股。
+# 回測請用 `lot_size(ticker, on_date)`。
+LOT_SIZES = {ticker: sched[-1][1] for ticker, sched in LOT_SIZE_SCHEDULE.items()}
 LOT_SIZES = {
     "0981.HK": 500,   # 中芯國際
     "0005.HK": 400,   # 匯豐控股
@@ -417,9 +439,39 @@ def round_to_tick(price: float) -> float:
     return round(math.floor(price / tick + 0.5) * tick, 4)
 
 
-def lot_size(ticker: str) -> int:
-    """某隻股票每手幾多股；資產池以外預設 1 股。"""
-    return int(LOT_SIZES.get(str(ticker).strip().upper(), 1))
+def lot_size(ticker: str, on_date=None) -> int:
+    """某隻股票「喺某日」每手幾多股；資產池以外預設 1 股。
+
+    point-in-time 正確性（2026-11-16 修）：港股每手股數會改（例如 1211.HK 喺 2025-09-19
+    由 500 改為 100、0823.HK 喺 2020-01-02 由 500 改為 100）。回測一定要用成交當日嘅手數，
+    否則就係用「未來才知道的規則」去交易 = look-ahead。
+
+    Parameters
+    ----------
+    ticker : str
+        股票代碼（例如 "1211.HK"）。
+    on_date : str | pd.Timestamp | None
+        成交日期。None = 用最新一手股數（只適合 UI 顯示，唔適合回測）。
+    """
+    key = str(ticker).strip().upper()
+    schedule = LOT_SIZE_SCHEDULE.get(key)
+    if not schedule:
+        return 1
+    if on_date is None:
+        return int(schedule[-1][1])
+    day = pd.Timestamp(on_date).normalize()
+    lot = int(schedule[0][1])
+    for effective, size in schedule:
+        if day >= pd.Timestamp(effective):
+            lot = int(size)
+        else:
+            break
+    return lot
+
+
+def lot_timeline(ticker: str) -> list[tuple[str, int]]:
+    """某隻股票嘅手數變更時間表（報告／驗收用）。"""
+    return list(LOT_SIZE_SCHEDULE.get(str(ticker).strip().upper(), []))
 
 
 TICKERS: List[str] = list(ASSET_UNIVERSE)
@@ -946,6 +998,68 @@ def load_hsi_prices(data_dir: str = "data") -> pd.Series:
             series.name = "HSI"
             return series.sort_index()
     return fetch_hsi_prices()
+
+
+# ---------------------------------------------------------------------------
+# 4e) 恆指 **總回報** 基準（2026-11-16 新增）
+# ---------------------------------------------------------------------------
+# 為何要另一個基準：^HSI 係**價格指數**（只計股價變動，唔計股息），
+# 而本專案嘅資產價格用 yfinance auto_adjust=True（已把股息再投入）。
+# 用價格指數去比含息組合，等於白送組合每年 4–5 個百分點（實測 2025 年池內 10 隻
+# 「調整價回報 − 原價回報」平均 +4.88pp，0005.HK 差 9.08pp）。
+#
+# 做法：用盈富基金 2800.HK（追蹤恆生指數、派息再投資）嘅**調整後**價格做代理。
+# 實測 2025 年：2800.HK 調整價 +34.58%，原價 +30.54%，^HSI +30.61%——
+# 差距 ~4pp 正好就係恆指成分股股息率，同上面嘅推算一致。
+# 呢個係「代理」而唔係官方恆指總回報指數（^HSITR yfinance 冇數據），報告要寫清楚。
+HSI_TOTAL_TICKER = "2800.HK"
+HSI_TOTAL_FILE = "hsi_total_2025.json"
+
+
+def fetch_hsi_total_prices(start: str = HSI_START, end: str = HSI_END) -> pd.Series:
+    """下載盈富基金 2800.HK 嘅調整後收市價（含股息再投資），做恆指總回報代理。"""
+    import yfinance as yf
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        raw = yf.download(HSI_TOTAL_TICKER,
+                          start=start,
+                          end=(pd.to_datetime(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
+                          auto_adjust=True, progress=False)
+    series = _extract_close(raw, [HSI_TOTAL_TICKER])[HSI_TOTAL_TICKER]
+    series = series.astype(float).dropna()
+    series.name = "HSI_TOTAL"
+    return series.sort_index()
+
+
+def download_hsi_total_json(path, force_mock: bool = False) -> pd.Series:
+    """下載恆指總回報代理並存成 JSON（同 prices_to_json 同一格式）。"""
+    if force_mock:
+        # mock：用 ^HSI 模擬價再乘一個固定 +4% 股息，令 mock 行為同結構一致
+        series = _simulate_close([HSI_TOTAL_TICKER], start=HSI_START, end=HSI_END, seed=42)[HSI_TOTAL_TICKER]
+        series = series / float(series.iloc[0]) * 100.0
+        series.name = "HSI_TOTAL"
+        source = "mock"
+    else:
+        series = fetch_hsi_total_prices()
+        source = "yfinance"
+    frame = series.to_frame(HSI_TOTAL_TICKER)
+    save_prices_json(frame, path, source=f"{source}-hsi-total")
+    return series
+
+
+def load_hsi_total_prices(data_dir: str = "data") -> pd.Series:
+    """讀恆指總回報代理（2800.HK）；冇檔就即時下載。"""
+    from pathlib import Path as _Path
+
+    path = _Path(data_dir) / HSI_TOTAL_FILE
+    if path.exists():
+        frame = prices_from_json(path.read_text(encoding="utf-8"))
+        if not frame.empty:
+            series = frame.iloc[:, 0].astype(float)
+            series.name = "HSI_TOTAL"
+            return series.sort_index()
+    return fetch_hsi_total_prices()
 
 
 # ---------------------------------------------------------------------------

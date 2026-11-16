@@ -38,6 +38,13 @@ import risk_profile as rp
 import signals as sg
 import trade_rules as tr
 import ui_theme as ui
+import volatility as vb
+
+# ML 模式（2026-11-16）：OFF / 收益預測 / 波動率預測。label → 內部 key。
+ML_MODE_OFF = "關閉"
+ML_MODE_RETURN = "收益預測"
+ML_MODE_VOL = "波動率預測"
+ML_MODES: dict[str, str] = {ML_MODE_OFF: "off", ML_MODE_RETURN: "return", ML_MODE_VOL: "vol"}
 
 DISCLAIMER = (
     "<b>免責聲明</b>：本應用程式為課程原型（course prototype），僅用於技術示範與學術討論，"
@@ -87,6 +94,12 @@ def load_ml_predictions(prices: pd.DataFrame) -> ml.MLPredictions:
     return ml.predict_annual_returns(prices)
 
 
+@st.cache_data(show_spinner="正在做波動率 walk-forward 評估…")
+def load_vol_forecast(prices: pd.DataFrame) -> "vb.VolForecastResult":
+    """快取波動率預測（HAR + RF 對照，10 隻 × walk-forward 約 3–6 秒）。"""
+    return vb.predict_volatility(prices, include_rf=True)
+
+
 @st.cache_data(show_spinner=False)
 def _cached_trade_actions_2025(force_mock: bool):
     """2025 年買賣訊號（BOLL + 葛蘭碧 + MACD + 量能）：用成段歷史（訓練日線 + 2025 日線）
@@ -122,16 +135,24 @@ def _cached_trade_reasons_2025(force_mock: bool):
 
 
 @st.cache_data(show_spinner=False)
-def _cached_2025_backtest(weights, test_prices, initial_capital, fee_rate, rebalance_freq, trade_actions=None):
+def _cached_2025_backtest(
+    weights, test_prices, initial_capital, fee_rate, rebalance_freq,
+    trade_actions=None, max_weight: float | None = None,
+):
     """快取 2025 年固定權重回測結果：結果只由（權重、測試價、本金、手續費、再平衡頻率、買賣訊號）決定，
     拖動畫面日期 slider 嗰陣唔使重跑回測，個 slider 先至唔會 lag。
-    2026-11-11 起用訊號交易（BOLL + 葛蘭碧）：BUY / ADD 買到目標權重，SELL 清倉，HOLD 唔郁；
-    半手規則已經刪除，訊號本身就係觸發條件。"""
+    2026-11-11 起用訊號交易（BOLL + 葛蘭碧）：BUY / ADD 買到目標權重，SELL 減碼 50%，HOLD 唔郁；
+    半手規則已經刪除，訊號本身就係觸發條件。
+
+    2026-11-16：新增 `max_weight`（STRONG_BUY 嘅 1.15 倍超配封頂喺風險等級上限之內——
+    之前會撞穿，實測保守型 15% 上限去過 17.3%）；手續費固定 $0（使用者決定移除）。
+    """
     return bt.run_fixed_weight_rebalance_backtest(
         test_prices, weights,
         initial_capital=initial_capital, fee_rate=fee_rate,
         rebalance_freq=rebalance_freq,
         trade_actions=trade_actions,
+        max_weight=max_weight,
     )
 
 
@@ -169,6 +190,7 @@ class SidebarConfig:
     rebalance_freq: str        # "D" / "M" / "Q"
     fee_rate: float            # 小數，例如 0.001 = 0.1%
     initial_capital: float
+    ml_mode: str = "off"       # "off" / "return" / "vol"
 
 
 # ---------------------------------------------------------------------------
@@ -226,7 +248,16 @@ def kpis(items: list[tuple], per_row: int = 4) -> None:
     CSS 見 ui_theme「KPI 一樣高」。
     """
     has_delta = any(len(item) > 2 and item[2] is not None for item in items)
-    key = f"kpis_{'d' if has_delta else 'n'}_{abs(hash(tuple(str(item[0]) for item in items))) % 10**10}"
+    # 2026-11-16 修：舊版 key 只由「標籤組合」hash 出嚟，同一頁如果出現兩組相同標籤
+    # （例如推薦組合頁一次過畫「ML off」同「HAR vol」兩個版本）就會撞
+    # `StreamlitDuplicateElementKey` 而整個頁面爆掉。加一個每次 run 遞增的序號，
+    # 保證同一 run 內 key 唯一（同一 run 內 element 本來就唔應該重用 key）。
+    if "kpis_seq" not in st.session_state:
+        st.session_state["kpis_seq"] = 0
+    st.session_state["kpis_seq"] += 1
+    key = (f"kpis_{'d' if has_delta else 'n'}_"
+           f"{abs(hash(tuple(str(item[0]) for item in items))) % 10**10}_"
+           f"{st.session_state['kpis_seq']}")
     with st.container(key=key):
         for i in range(0, len(items), per_row):
             cols = st.columns(per_row)
@@ -236,9 +267,16 @@ def kpis(items: list[tuple], per_row: int = 4) -> None:
 
 
 def get_ml_predictions() -> ml.MLPredictions | None:
-    """只有勾選 ML 而且已提交問卷先訓練（RF 要幾秒；有快取）。"""
+    """只有揀「收益預測」而且已提交問卷先訓練（RF 要幾秒；有快取）。"""
     if CTX["cfg"].use_ml and st.session_state.get("assessment_done"):
         return load_ml_predictions(CTX["prices"])
+    return None
+
+
+def get_vol_forecast() -> "vb.VolForecastResult | None":
+    """波動率預測（HAR-RV）。揀「波動率預測」模式先跑（walk-forward 評估要幾秒，有快取）。"""
+    if CTX["cfg"].ml_mode == "vol":
+        return load_vol_forecast(CTX["prices"])
     return None
 
 
@@ -324,15 +362,25 @@ def render_sidebar() -> SidebarConfig:
             value=False,
             help="勾選後完全不下載網絡數據，改用固定隨機種子（seed=42）生成的模擬價格。",
         )
-        use_ml = st.checkbox(
-            "使用 ML 預測收益增強 Markowitz",
-            value=False,
-            help="勾選後用 RandomForestRegressor 預測每隻股票未來 5 日收益並年化（×250/5），"
-            "作為 Markowitz 的 expected returns，並與歷史收益版本對比。"
-            "協方差矩陣仍用歷史數據估計。",
-        )
-        if use_ml:
-            st.caption(":material/warning: ML 預測僅作課程原型示範，結果可能不穩定，不構成投資建議。")
+        # 2026-11-16：ML 由「單一 checkbox」改為三個模式。
+        # 收益預測版保留（誠實報告 R² −0.07），新增波動率預測版（walk-forward R² +0.04，勝 naive）。
+        ml_mode_label = st.segmented_control(
+            "ML 模式",
+            list(ML_MODES),
+            default=st.session_state.get("_ml_mode_last", ML_MODE_OFF),
+            key="ml_mode",
+            width="stretch",
+            help="OFF：只用歷史平均收益。\n"
+                 "收益預測：RandomForest 預測未來 5 日收益（×50 年化）當 μ——實測樣本外 R² −0.07。\n"
+                 "波動率預測：HAR-RV 預測未來 5 日波動，重組協方差矩陣——walk-forward R² +0.04（勝 naive）。",
+        ) or st.session_state.get("_ml_mode_last", ML_MODE_OFF)
+        st.session_state["_ml_mode_last"] = ml_mode_label
+        ml_mode = ML_MODES[ml_mode_label]
+        use_ml = ml_mode == "return"
+        if ml_mode == "return":
+            st.caption(":material/warning: 收益 ML 樣本外 R² 為負（−0.07），只作對照，不建議用來落單。")
+        elif ml_mode == "vol":
+            st.caption(":material/check_circle: 波動率 ML 有真實樣本外預測力（R² +0.04，QLIKE 勝 naive 8/10）。")
 
         if st.session_state.get("assessment_done"):
             profile = rp.profile_from_key(st.session_state["risk_profile_key"])
@@ -365,9 +413,9 @@ def render_sidebar() -> SidebarConfig:
                 [
                     ("初始資金", "HK$1,000,000"),
                     ("再平衡", "每日（收市檢查）"),
-                    ("手續費", "0%（不計交易成本）"),
+                    ("手續費", "$0（唔計交易成本）"),
                     ("交易觸發", "BOLL + 葛蘭碧訊號"),
-                    ("2025 回測頻率", "可改為每小時"),
+                    ("2025 回測成交時點", "開市首個小時 bar（每交易日最多一次）"),
                 ],
             )
 
@@ -380,8 +428,9 @@ def render_sidebar() -> SidebarConfig:
         end=du.DEFAULT_END,
         force_mock=force_mock,
         use_ml=use_ml,
+        ml_mode=ml_mode,
         rebalance_freq="D",  # 2026-11-11 使用者鎖定：每日再平衡
-        fee_rate=0.0,  # V2: 使用者要求，唔計手續費
+        fee_rate=0.0,  # 2026-11-16 使用者決定：唔計手續費
         initial_capital=1_000_000.0,  # 2026-11-11 使用者鎖定：HK$1,000,000
     )
 
@@ -639,15 +688,22 @@ def render_result(
     mean_returns: pd.Series,
     cov_matrix: pd.DataFrame,
     ml_predictions: ml.MLPredictions | None = None,
+    vol_forecast: "vb.VolForecastResult | None" = None,
 ) -> None:
     # V2: 分數只係內部用，唔顯示。用家只會見到風險等級、目標函數同單資產上限。
     profile = rp.profile_from_key(st.session_state["risk_profile_key"])
     using_ml = ml_predictions is not None
     expected_returns = ml_predictions.annual_returns if using_ml else mean_returns
 
+    # 2026-11-16：波動率 ML 模式——只換 Σ（相關性保留歷史，波動用 HAR 預測值），
+    # μ 仍用歷史平均。這樣「改動可歸因」：回報差完全來自風險估計，唔會同收益預測混在一起。
+    used_cov = cov_matrix
+    if vol_forecast is not None:
+        used_cov = vb.covariance_from_vol(cov_matrix, vol_forecast.forecast)
+
     result = po.optimize_portfolio(
         expected_returns,
-        cov_matrix,
+        used_cov,
         objective=profile.objective,
         max_weight=profile.max_weight,
         risk_free=du.RISK_FREE_RATE,
@@ -671,6 +727,7 @@ def render_result(
                     ("目標函數", po.OBJECTIVE_LABELS.get(profile.objective, profile.objective)),
                     ("單資產上限", f"{profile.max_weight:.0%}"),
                     ("收益估計", "ML（RandomForest）" if using_ml else "歷史年化平均"),
+                    ("風險估計", "HAR 預測波動（ML）" if vol_forecast is not None else "歷史協方差"),
                 ],
             )
 
@@ -678,6 +735,17 @@ def render_result(
         ui.note(
             "目前使用 **ML 預測收益（RandomForest）** 作為 Markowitz 的 expected returns；"
             "協方差矩陣仍用歷史日收益率估計。取消側邊欄勾選即可切回歷史平均收益版本。"
+        )
+    if vol_forecast is not None:
+        _pf = vb.portfolio_forecast_vol(result.weights, used_cov)
+        ui.note(
+            f"目前使用 **HAR-RV 預測波動**重組協方差矩陣（Σ = D R D，R 用歷史相關性、"
+            f"D 用未來 5 日波動預測）。組合預測年化波動 **{_pf:.2%}**，"
+            f"歷史協方差版本係 {performance['annual_volatility']:.2%}。\n\n"
+            f"walk-forward 樣本外：HAR 平均 R² {vol_forecast.oos_mean_r2:+.3f}"
+            f"（naive {vol_forecast.oos_mean_r2_naive:+.3f}），"
+            f"QLIKE 勝 naive {vol_forecast.beats_naive_count}/{vol_forecast.n_tickers} 隻。"
+            f"μ 冇改——仍然係歷史平均，所以回報差異完全來自風險估計。"
         )
     for note in result.notes:
         st.warning(note)
@@ -896,12 +964,26 @@ def render_2025_backtest(
 
     # 買賣訊號（BOLL + 葛蘭碧）：用成段歷史計指標，切返 2025 年嗰段；半手規則已經刪除。
     trade_actions = _cached_trade_actions_2025(config.force_mock)
+    # 2026-11-16：STRONG_BUY 嘅 1.15 倍超配封頂喺風險等級上限之內（之前會撞穿）。
     result = _cached_2025_backtest(
         result_opt.weights, test_prices,
         initial_capital=config.initial_capital, fee_rate=config.fee_rate,
         rebalance_freq=freq,
         trade_actions=trade_actions,
+        max_weight=profile.max_weight,
     )
+    # 對照組（2026-11-16 新增）：等權重 1/N，同一組成本假設。沒有這個基準，
+    # 「跑贏恆指」看起來像選股能力，其實 2025 年 1/N 有 +50.7%，多數風險等級都跑輸它。
+    _n = len(test_prices.columns)
+    _eq_weights = pd.Series([1.0 / _n] * _n, index=test_prices.columns)
+    result_1n = _cached_2025_backtest(
+        _eq_weights, test_prices,
+        initial_capital=config.initial_capital, fee_rate=config.fee_rate,
+        rebalance_freq=freq,
+        trade_actions=None,          # 1/N 基準用固定權重再平衡，唔用訊號
+        max_weight=None,
+    )
+    eq_ret = float(result_1n.metrics["total_return"])
     metrics = result.metrics
     try:
         hsi = du.load_hsi_prices()
@@ -909,6 +991,12 @@ def render_2025_backtest(
     except Exception as exc:  # noqa: BLE001 - 恆指攞唔到就退返舊嘅 HKD 圖
         hsi, hsi_ret = None, None
         hsi_error = f"{type(exc).__name__}: {exc}"
+    # 恆指總回報代理（2800.HK 調整價）：^HSI 係價格指數、組合係含息價，直接比會高估組合 4–5pp。
+    try:
+        hsi_tr = du.load_hsi_total_prices()
+        hsi_tr_ret = float(hsi_tr.iloc[-1] / hsi_tr.iloc[0] - 1.0)
+    except Exception:  # noqa: BLE001
+        hsi_tr, hsi_tr_ret = None, None
 
     sharpe = metrics.get("sharpe")
     vol = metrics.get("annualized_volatility")
@@ -916,8 +1004,11 @@ def render_2025_backtest(
     port_ret = metrics["total_return"]
     kpis([
         ("期末總市值", f"{metrics['final_value']:,.0f} HKD", f"{port_ret:+.2%}"),
-        ("對比恆指", f"{(port_ret - hsi_ret) * 100:+.1f} pp" if hsi_ret is not None else "N/A",
-         f"恆指 {hsi_ret:+.2%}" if hsi_ret is not None else None, "off"),
+        ("對比恆指（價格）", f"{(port_ret - hsi_ret) * 100:+.1f} pp" if hsi_ret is not None else "N/A",
+         f"^HSI {hsi_ret:+.2%}" if hsi_ret is not None else None, "off"),
+        ("對比恆指（總回報）", f"{(port_ret - hsi_tr_ret) * 100:+.1f} pp" if hsi_tr_ret is not None else "N/A",
+         f"2800.HK {hsi_tr_ret:+.2%}" if hsi_tr_ret is not None else None, "off"),
+        ("對比等權重 1/N", f"{(port_ret - eq_ret) * 100:+.1f} pp", f"1/N {eq_ret:+.2%}", "off"),
         ("最大回撤", f"{metrics['max_drawdown']:.2%}"),
         ("回測 Sharpe (rf=3%)", f"{sharpe:.2f}" if sharpe is not None and sharpe == sharpe else "N/A"),
     ])
@@ -925,9 +1016,23 @@ def render_2025_backtest(
         f"期初資金 {metrics['initial_capital']:,.0f} HKD；"
         f"回測區間 {metrics['start_date']} → {metrics['end_date']}（{metrics['trading_days']} 個交易日），"
         f"{metrics['rebalance_count']} 次再平衡，交易 {metrics['trade_count']} 筆"
-        f"（買 {metrics['buy_count']} / 賣 {metrics['sell_count']}），手續費 {metrics['total_fees']:,.2f} HKD；"
+        f"（買 {metrics['buy_count']} / 賣 {metrics['sell_count']}），"
+        f"手續費 {metrics['total_fees']:,.2f} HKD（$0 假設，見下）；"
         f"年化波動 {vol_text}。"
     )
+    st.warning(
+        "**手續費設定為 $0，數字會高估真實回報。**這是刻意的簡化假設（組別決定）。",
+        icon=":material/payments:",
+    )
+    if hsi_tr_ret is not None and hsi_ret is not None:
+        st.caption(
+            f"兩個恆指基準：**^HSI {hsi_ret:+.2%}** 係價格指數（唔計股息），"
+            f"**2800.HK 調整價 {hsi_tr_ret:+.2%}** 係總回報代理（含股息再投資，同本組合嘅 auto_adjust 價格可比）。"
+            f"兩者差 {abs(hsi_tr_ret - hsi_ret) * 100:.1f}pp 就係恆指成分股股息率——"
+            f"用價格指數比較會白送組合嗰 4–5pp。"
+            f"等權重 1/N 基準（唔用訊號）係 {eq_ret:+.2%}；組合 {port_ret:+.2%}，"
+            f"{'跑贏' if port_ret >= eq_ret else '跑輸'} 1/N {abs(port_ret - eq_ret) * 100:.1f}pp。"
+        )
 
     with st.expander("回測規則與假設", icon=":material/menu_book:"):
         st.markdown(
@@ -935,7 +1040,8 @@ def render_2025_backtest(
             "（每交易日約 7 個小時 bar）。"
             "權重由訓練期日線 (2020-01-01 → 2024-12-31) 計出，成個 2025 年都唔變；"
             "買賣由 **BOLL 布林線 + 葛蘭碧八大法則** 訊號觸發（已加量能確認與市場狀態路由）："
-            "STRONG_BUY 買到目標權重 × 1.15、BUY／ADD 買到目標權重、SELL **減碼 50%**、HOLD 唔郁。"
+            "STRONG_BUY 買到目標權重 × 1.15（**但唔會超過風險等級嘅單一資產上限**）、"
+            "BUY／ADD 買到目標權重、SELL **減碼 50%**、HOLD 唔郁。"
             "**訊號會滯後一日執行**（t 日收市計出、t+1 日先落單），避免用當日收市價喺日內偷跑；"
             "同一隻股票同一個交易日只執行一次動作。"
             "訊號本身就係觸發條件，半手規則已經刪除；"
@@ -943,10 +1049,16 @@ def render_2025_backtest(
             "小時線已用日線調整價校正股息，否則回報會低估約 6 個百分點。"
             "假設全部資金買股票（唔主動揸現金）。"
         )
+        # 2026-11-16：文案修正。舊版寫「每個小時 bar 都檢查一次」，實際量測 142 筆交易裡面
+        # 133 筆喺開市第一個小時 bar（UTC 01:00 = HK 09:30）成交，得 1 筆喺 05:00——
+        # 因為 executed_day 去重 + 訊號係日線級，每個交易日實際只會成交一次。
+        # 所以「每小時」真正嘅分別係「成交時點」（開市 vs 收市），唔係「檢查頻率」。
         st.caption(
-            "每小時再平衡：每個小時 bar 都檢查一次訊號，有買賣訊號先落單，唔係每小時都一定有交易。"
+            "**每小時模式**：訊號仍然係日線級，每個交易日只會執行一次，成交時點係開市第一個小時 bar"
+            "（HK 09:30）。實測 2025 年 142 筆交易有 133 筆喺 09:30 成交。與「每日」嘅分別純粹係成交時點"
+            "（開市 vs 收市 15:30），唔係檢查頻率——亦因此兩個模式回報只差 0.5–1.7pp。"
             if freq == "H" else
-            "每日再平衡：每個交易日收市 (15:30) 檢查一次訊號，有買賣訊號先落單。"
+            "**每日模式**：每個交易日收市（15:30）檢查一次訊號，有訊號先落單。"
         )
         st.caption(f"小時數據：{len(test_prices)} 個小時 bar，{test_data.start} → {test_data.end}。")
         st.caption(
@@ -1003,8 +1115,11 @@ def render_2025_backtest(
 
     # --- 交易記錄 ---
     trades = result.trade_records.copy()
-    # 手續費欄唔要（2026-11-12 用家要求）：而家手續費係 $0，成欄都係 0.00，冇資訊。
-    trades = trades.drop(columns=["fee"], errors="ignore")
+    # 手續費欄：費率鎖定 0，成欄都係 0.00，冇資訊，所以隱藏。
+    if float(trades["fee"].sum() if not trades.empty else 0.0) == 0.0:
+        trades = trades.drop(columns=["fee"], errors="ignore")
+    else:
+        trades["fee"] = trades["fee"].round(2)
     # 買賣原因（2026-11-12 新增）：每單交易對返嗰日（已滯後）嘅訊號原因，顯示喺「觸發訊號」欄。
     # 注意：result.trade_records 係快取咗嘅物件，上面已經 .copy()，唔可以直接改佢。
     if not trades.empty:
@@ -1125,6 +1240,110 @@ def render_2025_backtest(
                 trades, pd.to_datetime(test_prices.index).normalize().unique(), names=du.ASSET_UNIVERSE,
             )
             st.plotly_chart(heat_fig, width="stretch")
+
+
+def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_matrix: pd.DataFrame, mean_returns: pd.Series) -> None:
+    """波動率模型頁：walk-forward 評估、預測值、以及把預測接到組合的兩種用法。
+
+    這一頁是 MILO(d) 的主要證據：
+      1. 用 R² / QLIKE 證明模型真的有樣本外預測力（唔係樣本內擬合）。
+      2. 清楚地列出 HAR 贏 RandomForest 的結果——簡單模型贏複雜模型是重要發現。
+      3. 把波動預測接回組合（風險預算 + 協方差重組），但同時誠實報告 2025 年的負面結果。
+    """
+    ui.section("波動率預測", f"HAR-RV · horizon {fc.horizon} 日 · walk-forward（purged, embargo={vb.EMBARGO}）")
+    st.caption(
+        "**為何預測波動而唔預測回報：**日線特徵對 5 日收益幾乎冇解釋力（本專案收益 ML 的樣本外 R² = −0.07，"
+        "即比「直接猜平均值」更差）。波動率不同——它有聚集性（volatility clustering），"
+        "今日的高波動會延續到明日，所以可以預測。把 ML 放在它真正擅長的維度，是更誠實的用法。"
+    )
+
+    kpis([
+        ("HAR walk-forward 平均 R²", f"{fc.oos_mean_r2:+.3f}", f"naive {fc.oos_mean_r2_naive:+.3f}"),
+        ("HAR 平均 QLIKE", f"{fc.oos_mean_qlike:+.3f}", f"naive {fc.oos_mean_qlike_naive:+.3f}"),
+        ("QLIKE 勝 naive 的標的", f"{fc.beats_naive_count} / {fc.n_tickers}"),
+        ("未來 5 日組合預測波動", "見下"),
+    ])
+    st.caption(
+        "R² 是相對「測試期平均值」的解釋力（> 0 = 比直接猜平均好）；QLIKE 是波動率預測的標準損失函數"
+        "（`mean(log σ̂² + σ²/σ̂²)`，越低越好，對低估波動的懲罰重過高估——適合風險管理）。"
+        "**訓練集與測試集之間強制留 5 日 embargo**：target 是「未來 5 日波動」，唔隔開就會同測試期重疊。"
+        "（開發過程中就踩過這個坑：用同期已實現波動當 target，得到假 R² +0.64；改成嚴格向前看之後跌回 +0.04。）"
+    )
+
+    with st.container(border=True):
+        ui.section("每隻股票的診斷", "HAR vs RandomForest vs naive")
+        table = fc.detail.copy()
+        st.dataframe(
+            table.style.format(
+                {
+                    "預測 5 日年化波動": "{:.2%}",
+                    "HAR OOS R²": "{:+.3f}",
+                    "naive R²": "{:+.3f}",
+                    "RF OOS R²": "{:+.3f}",
+                    "HAR OOS QLIKE": "{:+.3f}",
+                    "naive QLIKE": "{:+.3f}",
+                    "RF QLIKE": "{:+.3f}",
+                },
+                na_rep="—",
+            ),
+            height=400,
+        )
+        st.caption(
+            "**HAR 贏 RandomForest。**樣本只有 1,230 個交易日 × 10 隻股票，RF（200 棵樹、深度 4）明顯過擬合："
+            "平均 R² −0.055，HAR 是 +0.044。這正是 Session 9「先問資料有沒有訊號、再揀模型」的實證——"
+            "在低訊噪比的小樣本上，參數少的線性模型通常勝過彈性大的樹模型。RF 保留在此表作對照。"
+        )
+
+    with st.container(border=True):
+        ui.section("把波動預測接到組合", "兩種用法")
+        cov_fc = vb.covariance_from_vol(cov_matrix, fc.forecast)
+        base = po.optimize_portfolio(mean_returns, cov_matrix, objective=profile.objective,
+                                     max_weight=profile.max_weight)
+        adj = po.optimize_portfolio(mean_returns, cov_fc, objective=profile.objective,
+                                    max_weight=profile.max_weight)
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**1. 協方差重組（本頁主推）**")
+            st.caption(
+                "Σ̂ = D R D：R 用歷史相關性（ML 預測唔到），D 用 HAR 預測的波動。"
+                "μ 不動——所以任何權重變化都可歸因於「風險估計變了」。"
+            )
+            cmp = pd.DataFrame({
+                "歷史協方差": [base.performance["annual_return"], base.performance["annual_volatility"],
+                                base.performance["sharpe"]],
+                "HAR 波動版": [adj.performance["annual_return"], adj.performance["annual_volatility"],
+                                adj.performance["sharpe"]],
+            }, index=["預期年化收益", "年化波動", "Sharpe"])
+            st.dataframe(cmp.style.format("{:.4f}"), height=180)
+            st.caption(
+                f"組合預測波動：歷史 {vb.portfolio_forecast_vol(base.weights, cov_matrix):.2%} → "
+                f"HAR {vb.portfolio_forecast_vol(adj.weights, cov_fc):.2%}。"
+            )
+        with right:
+            st.markdown("**2. 風險預算（inverse-vol）**")
+            st.caption(
+                "權重 ∝ 1/σ̂，再按單一資產上限 water-fill。這是最直觀的「用風險預測做配置」。\n\n"
+                "**實測 2025 年（小時線、$0 費）：**inverse-vol +41.9%（MDD −12.1%），"
+                "低過等權重 1/N 的 +50.7%（MDD −14.7%），但回撤細 2.6pp。\n\n"
+                "這是風險／回報取捨，**唔係「更好」**——2025 年是升市，低波動股拖低回報。"
+                "報告要老實寫這個負面結果。"
+            )
+            iv = vb.inverse_vol_weights(fc.forecast, profile.max_weight)
+            st.dataframe(
+                pd.DataFrame({"權重（風險預算）": iv, "預測 5 日年化波動": fc.forecast})
+                .style.format({"權重（風險預算）": "{:.2%}", "預測 5 日年化波動": "{:.2%}"})
+                .background_gradient(subset=["權重（風險預算）"], cmap="Blues"),
+                height=380,
+            )
+
+    ui.note(
+        "**限制（報告要寫）：**① 2800.HK 只做總回報代理，唔等於官方恆指總回報指數。"
+        "② 每手股數、檔位價、印花稅都用固定假設，真實成交會有滑價。"
+        "③ 波動預測的 horizon 是 5 個交易日，對「每日再平衡」的策略其實偏長；"
+        "若要逐日調整，horizon 應縮短並重做評估。"
+        "④ 只有 10 隻股票、約 5 年數據，任何 R² 的置信區間都好寬。",
+        "caution",
+    )
 
 
 def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, config: SidebarConfig) -> None:
@@ -1471,6 +1690,78 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
+@st.cache_data(show_spinner="正在計算 2025 / 2022 驗證表…")
+def _regime_validation(force_mock: bool):
+    """三層跟蹤框架的對照表（2025 升市 + 2022 跌市），即時計算。
+
+    2026-11-16：舊版係手抄數字，換資產池／改規則之後就對唔上（實測差異可以幾十個百分點）。
+    呢家每次都由程式重算，報告唔會再有「數字造假」風險。
+    2022 年權重用 2020-2021 訓練（樣本薄，約 490 日），但開／關用同一組權重，邊際效果公平。
+    """
+    rows = []
+    try:
+        train = du.load_locked_prices(force_mock=force_mock).prices
+        test_d = du.load_test_prices(force_mock=force_mock).prices
+    except Exception:  # noqa: BLE001
+        return None
+    scenarios = []
+    px22 = train.loc["2022-01-01":"2022-12-31"]
+    tr21 = train.loc[:"2021-12-31"]
+    if len(px22) > 100 and len(tr21) > 200:
+        scenarios.append(("2022（跌市）", tr21, px22))
+    if len(test_d) > 100:
+        scenarios.append(("2025（升市）", train, test_d))
+    for label, train_px, test_px in scenarios:
+        r_tr = du.daily_returns(train_px)
+        mu_tr = du.annualized_mean_returns(r_tr)
+        cov_tr = du.annualized_covariance(r_tr)
+        acts = rg.panel_actions(test_px)
+        for prof in rp.RISK_PROFILES.values():
+            w = po.optimize_portfolio(mu_tr, cov_tr, objective=prof.objective,
+                                      max_weight=prof.max_weight).weights
+            base = bt.run_fixed_weight_rebalance_backtest(
+                test_px, w, 1_000_000.0, 0.0, "D")
+            filt = bt.run_fixed_weight_rebalance_backtest(
+                test_px, w, 1_000_000.0, 0.0, "D", actions=acts)
+            b, f = base.metrics["total_return"], filt.metrics["total_return"]
+            rows.append({"期間": label, "風險等級": prof.name, "無過濾": b, "有框架": f,
+                         "差 (pp)": (f - b) * 100})
+    return pd.DataFrame(rows) if rows else None
+
+
+@st.cache_data(show_spinner=False)
+def _score_filter_validation(force_mock: bool):
+    """舊「總分 -3..+3」趨勢過濾的對照表，即時計算（同 _regime_validation 同一套路）。"""
+    rows = []
+    try:
+        train = du.load_locked_prices(force_mock=force_mock).prices
+        test_d = du.load_test_prices(force_mock=force_mock).prices
+    except Exception:  # noqa: BLE001
+        return None
+    scenarios = []
+    px22 = train.loc["2022-01-01":"2022-12-31"]
+    tr21 = train.loc[:"2021-12-31"]
+    if len(px22) > 100 and len(tr21) > 200:
+        scenarios.append(("2022（跌市）", tr21, px22))
+    if len(test_d) > 100:
+        scenarios.append(("2025（升市）", train, test_d))
+    for label, train_px, test_px in scenarios:
+        r_tr = du.daily_returns(train_px)
+        mu_tr = du.annualized_mean_returns(r_tr)
+        cov_tr = du.annualized_covariance(r_tr)
+        scores = sg.panel_scores(test_px)
+        for prof in rp.RISK_PROFILES.values():
+            w = po.optimize_portfolio(mu_tr, cov_tr, objective=prof.objective,
+                                      max_weight=prof.max_weight).weights
+            base = bt.run_fixed_weight_rebalance_backtest(test_px, w, 1_000_000.0, 0.0, "D")
+            filt = bt.run_fixed_weight_rebalance_backtest(
+                test_px, w, 1_000_000.0, 0.0, "D", scores=scores)
+            b, f = base.metrics["total_return"], filt.metrics["total_return"]
+            rows.append({"期間": label, "風險等級": prof.name, "無過濾": b, "有過濾": f,
+                         "差 (pp)": (f - b) * 100})
+    return pd.DataFrame(rows) if rows else None
+
+
 def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
     """技術訊號頁：BOLL + 葛蘭碧買賣規則（2025 年回測真係用呢套落單）+
     三層跟蹤框架 + 舊評分表（只供參考，唔會影響交易）。
@@ -1516,15 +1807,22 @@ def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
             regime_latest.style.format({"收市價": "{:.2f}", "BOLL %B": "{:.2f}", "MACD DIF": "{:.2f}"}),
             width="stretch",
         )
-        with st.expander("框架驗證數據", icon=":material/fact_check:"):
-            st.caption(
-                "框架驗證（HK$1,000,000、每日再平衡、整手、$0 手續費；無過濾 vs 有框架）："
-                "2025 年保守 +31.13% → +45.34%、平穩 +34.91% → +41.84%、進取 +41.04% → +42.91%；"
-                "2022 年保守 +6.19% → +8.18%、平穩 -25.33% → -11.41%、進取 -44.72% → +0.60%。"
-                "6 個組合全部改善，但手續費 0.1% 之下進取型 2025 年（+1.87pp → -3.61pp）"
-                "同保守型 2022 年（+1.98pp → -1.76pp）會轉負——升市改善對手續費敏感，"
-                "跌市保護就穩陣（進取型 2022 年 0.1% 手續費下仍然 +41.83pp）。"
-            )
+        with st.expander("框架驗證數據（即時計算）", icon=":material/fact_check:"):
+            val = _regime_validation(config.force_mock)
+            if val is None:
+                st.caption("樣本不足，無法計算驗證表。")
+            else:
+                st.dataframe(
+                    val.style.format({"無過濾": "{:+.2%}", "有框架": "{:+.2%}", "差 (pp)": "{:+.2f}"}),
+                    hide_index=True,
+                )
+                st.caption(
+                    "**即時由程式計算，唔係手抄。**條件：HK$1,000,000、每日再平衡、整手、檔位價、$0 手續費；"
+                    "2022 年嘅權重用 2020–2021 訓練（樣本薄，估計較粗），但開／關過濾用同一組權重，"
+                    "所以邊際效果係公平對比。\n\n"
+                    "2025 年是單邊升市，任何「減倉／迴避」型過濾都會拖低回報；框架嘅價值在跌市保護。"
+                    "所以預設**只顯示、不交易**——呢個決定本身要寫入報告。"
+                )
 
     with st.container(border=True):
         ui.section("舊評分制", "總分 -3 至 +3 · 僅供對照")
@@ -1539,13 +1837,20 @@ def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
         )
         if tickers:
             st.line_chart(scores[tickers])
-        with st.expander("趨勢過濾驗證數據", icon=":material/fact_check:"):
-            st.caption(
-                "驗證結果（HK$1,000,000、每日再平衡、整手、$0 手續費；無過濾 vs 有趨勢過濾）："
-                "2025 年保守 +31.13% → +26.35%、平穩 +34.91% → +19.91%、進取 +41.04% → +9.37%；"
-                "2022 年保守 +6.19% → +10.19%、平穩 -25.33% → -42.63%、進取 -44.72% → -48.29%。"
-                "6 個組合入面過濾只幫到 1 個（2022 年保守型），其餘 5 個全部變差，交易單數多 5–8 倍。"
-            )
+        with st.expander("趨勢過濾驗證數據（即時計算）", icon=":material/fact_check:"):
+            val = _score_filter_validation(config.force_mock)
+            if val is None:
+                st.caption("樣本不足，無法計算驗證表。")
+            else:
+                st.dataframe(
+                    val.style.format({"無過濾": "{:+.2%}", "有過濾": "{:+.2%}", "差 (pp)": "{:+.2f}"}),
+                    hide_index=True,
+                )
+                st.caption(
+                    "**即時由程式計算。**呢個「總分 -3..+3 趨勢過濾」實測幫唔到手（大部分組合變差、"
+                    "交易單數多幾倍），所以只做追蹤顯示，唔參與交易。保留佢係為咗展示"
+                    "「試過、量化過、決定唔用」嘅過程——報告可以直接引用。"
+                )
 
 
 def page_assess() -> None:
@@ -1583,7 +1888,10 @@ def page_portfolio() -> None:
     )
     if require_profile("推薦組合") is None:
         return
-    render_result(CTX["returns"], CTX["mean_returns"], CTX["cov_matrix"], get_ml_predictions())
+    render_result(
+        CTX["returns"], CTX["mean_returns"], CTX["cov_matrix"],
+        get_ml_predictions(), get_vol_forecast(),
+    )
     next_step("history", "下一步：歷史回測（2021–2024 模擬持倉）")
 
 
@@ -1629,6 +1937,21 @@ def page_signals() -> None:
     render_signals(CTX["prices"], CTX["cfg"])
 
 
+def page_volatility() -> None:
+    page_header(
+        "波動率模型",
+        "用 <b>HAR-RV</b> 預測未來 5 日波動（walk-forward 有真實樣本外預測力），"
+        "再把風險預測接回組合權重。",
+    )
+    fc = get_vol_forecast()
+    if fc is None:
+        ui.empty_state("ML 模式未開啟", "側邊欄「ML 模式」揀「波動率預測」就會載入這個頁面。")
+        return
+    profile = rp.profile_from_key(st.session_state.get("risk_profile_key")) if \
+        st.session_state.get("assessment_done") else rp.RISK_PROFILES["balanced"]
+    render_volatility(fc, profile, CTX["cov_matrix"], CTX["mean_returns"])
+
+
 def main() -> None:
     PAGES.clear()
     PAGES.update(
@@ -1638,6 +1961,7 @@ def main() -> None:
         oos=st.Page(page_oos, title="2025 實戰回測", icon=":material/query_stats:", url_path="backtest-2025"),
         market=st.Page(page_market, title="市場數據", icon=":material/monitoring:", url_path="market"),
         signals=st.Page(page_signals, title="技術訊號", icon=":material/sensors:", url_path="signals"),
+        volatility=st.Page(page_volatility, title="波動率模型", icon=":material/ssid_chart:", url_path="volatility"),
     )
     # 頂部導航：只會執行目前嗰頁（舊版 st.tabs 每次互動都要跑晒 5 個 tab）。
     current = st.navigation(list(PAGES.values()), position="top")

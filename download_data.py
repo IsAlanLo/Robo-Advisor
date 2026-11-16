@@ -133,6 +133,20 @@ def main() -> int:
         except Exception as exc:  # noqa: BLE001 - 恆指失敗唔阻下載
             print(f"[WARN] HSI 2025 下載失敗：{exc}（已跳過，舊檔如有會保留）")
 
+    # 恆指總回報代理 (2800.HK，2026-11-16)：^HSI 係價格指數、組合用含息調整價，
+    # 直接比會高估組合 4–5pp。用盈富基金調整價做總回報代理。失敗唔阻流程。
+    hsi_total_path = data_dir / du.HSI_TOTAL_FILE
+    if hsi_total_path.exists() and not args.force:
+        print(f"[SKIP] HSI total-return proxy: {hsi_total_path} already exists (use --force to re-download)")
+    else:
+        _backup(hsi_total_path)
+        try:
+            ht = du.download_hsi_total_json(hsi_total_path, force_mock=args.mock)
+            print(f"[OK] HSI total-return proxy (2800.HK): {ht.shape[0]} days | "
+                  f"{ht.index[0].date()} -> {ht.index[-1].date()} | saved to {hsi_total_path}")
+        except Exception as exc:  # noqa: BLE001 - 代理失敗唔阻下載
+            print(f"[WARN] HSI total-return proxy 下載失敗：{exc}（2025 tab 會退回只用 ^HSI）")
+
     print("\nDone. Other scripts now read these JSON files (they do not call yfinance):")
     print(f"  - app.py, check_data.py, check_portfolio.py, check_ml.py, check_backtest.py")
     print(f"      → data_utils.load_locked_prices() → {train_path}")

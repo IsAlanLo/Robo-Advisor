@@ -559,7 +559,12 @@ def note(text: str, kind: str = "info") -> None:
     圖示用 Material Symbols，唔用 emoji。
     """
     icon = ":material/warning:" if kind == "caution" else ":material/info:"
-    with st.container(key=f"note_{kind}_{abs(hash(text)) % 10**10}"):
+    # 2026-11-16 修：舊版 key 只由 text 的 hash 決定，同一 run 內畫兩次同一段提示
+    # （例如推薦組合頁同時畫「ML off」同「HAR vol」兩版）就會撞
+    # StreamlitDuplicateElementKey 而整個頁面爆掉。加 run 內遞增序號保證唯一。
+    counter = st.session_state.get("_ui_note_seq", 0) + 1
+    st.session_state["_ui_note_seq"] = counter
+    with st.container(key=f"note_{kind}_{abs(hash(text)) % 10**10}_{counter}"):
         st.markdown(f"{icon} {text}")
 
 

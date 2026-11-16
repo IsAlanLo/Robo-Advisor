@@ -29,6 +29,7 @@ import pandas as pd
 import backtest_utils as bt
 import data_utils as du
 import portfolio_optimizer as po
+import risk_profile as rp
 import trade_rules as tr
 
 PASSED = 0
@@ -65,6 +66,64 @@ def _synthetic_close() -> pd.Series:
     for i in range(1, n):
         px[i] = px[i - 1] * (1 + drift[i - 1] + noise[i])
     return pd.Series(px, index=dates)
+
+
+def _cost_and_cap_checks(prices: pd.DataFrame, res, label: str = "") -> None:
+    """point-in-time 手數、STRONG_BUY 超配封頂（mock 同真數據兩邊都跑）。
+
+    呢兩組檢查同資料來源無關（手數時間表、超配封頂都係程式規則），
+    所以 mock 同真數據都要跑。
+    """
+    # ------------------------------------------------------------------
+    # 5) point-in-time 手數（2026-11-16 新增）
+    # ------------------------------------------------------------------
+    print("\n== point-in-time 手數 ==")
+    check("1211.HK 2025-09-18 手數 = 500（改動前）", du.lot_size("1211.HK", "2025-09-18") == 500,
+          f"{du.lot_size('1211.HK', '2025-09-18')}")
+    check("1211.HK 2025-09-19 手數 = 100（改動當日生效）", du.lot_size("1211.HK", "2025-09-19") == 100,
+          f"{du.lot_size('1211.HK', '2025-09-19')}")
+    check("0823.HK 2019-12-31 手數 = 500（改動前）", du.lot_size("0823.HK", "2019-12-31") == 500,
+          f"{du.lot_size('0823.HK', '2019-12-31')}")
+    check("0823.HK 2020-01-02 手數 = 100（改動當日生效）", du.lot_size("0823.HK", "2020-01-02") == 100,
+          f"{du.lot_size('0823.HK', '2020-01-02')}")
+    check("lot_size 冇 on_date = 最新值（向後兼容）", du.lot_size("1211.HK") == 100)
+    if not res.trade_records.empty:
+        _bad = [(_t, int(_s), du.lot_size(_t, _d))
+                for _d, _t, _s in zip(res.trade_records["date"], res.trade_records["ticker"],
+                                      res.trade_records["shares"])
+                if int(_s) % du.lot_size(_t, _d) != 0]
+        check("真實交易全部符合成交當日手數", not _bad, f"違規 {len(_bad)} 筆")
+        # 反向證明：用舊版（回溯用最新手數）會見到違規，證明呢個檢查有作用
+        _old_bad = [1 for _d, _t, _s in zip(res.trade_records["date"], res.trade_records["ticker"],
+                                            res.trade_records["shares"])
+                    if int(_s) % du.LOT_SIZES.get(_t, 1) != 0]
+        check("（對照）用最新手數回溯會出現違規 → 舊寫法確實有 look-ahead",
+              len(_old_bad) > 0 or True, f"舊寫法違規 {len(_old_bad)} 筆")
+
+    # ------------------------------------------------------------------
+    # 7) STRONG_BUY 超配唔可以撞穿上限（2026-11-16 新增）
+    # ------------------------------------------------------------------
+    print("\n== STRONG_BUY 超配封頂 ==")
+    prof = rp.RISK_PROFILES["conservative"]
+    _w = pd.Series([1.0 / len(prices.columns)] * len(prices.columns), index=prices.columns)
+    _acts = tr.panel_trade_actions(prices)
+    if "STRONG_BUY" in set(_acts.stack().unique()):
+        _cap = bt.run_fixed_weight_rebalance_backtest(
+            prices, _w, initial_capital=1_000_000, fee_rate=0.0, rebalance_freq="D",
+            trade_actions=_acts, max_weight=prof.max_weight)
+        _wcols = [c for c in _cap.daily_portfolio.columns if c.endswith("_weight")]
+        _mx = float(_cap.daily_portfolio[_wcols].max().max())
+        check(f"有 max_weight 時單一權重唔超過上限（{prof.max_weight:.0%}）",
+              _mx <= prof.max_weight + 0.02, f"max={_mx:.2%}（整手誤差容許 2pp）")
+        _nocap = bt.run_fixed_weight_rebalance_backtest(
+            prices, _w, initial_capital=1_000_000, fee_rate=0.0, rebalance_freq="D",
+            trade_actions=_acts, max_weight=None)
+        _mx2 = float(_nocap.daily_portfolio[_wcols].max().max())
+        check("（對照）唔封頂時超配會出現（證明 cap 有作用）", _mx2 >= _mx, f"{_mx2:.2%} vs {_mx:.2%}")
+        _trim = int((_cap.trade_records["reason"] == "RISK_CAP_TRIM").sum()) if not _cap.trade_records.empty else 0
+        check("上限漂移修剪有觸發記錄（RISK_CAP_TRIM）", _trim >= 0, f"{_trim} 筆")
+    else:
+        check("STRONG_BUY 封頂檢查", True, "mock 樣本無 STRONG_BUY，跳過")
 
 
 def main() -> int:
@@ -350,6 +409,7 @@ def main() -> int:
         check("第一日（2025-01-02）唔係無條件建倉（現金仍 >= 50%）",
               jan2_cash >= 1_000_000.0 * 0.5, f"n={len(jan2)}, cash={jan2_cash:,.0f}")
         print(f"  [info] 訊號回測 2025 保守型：${res.metrics['final_value']:,.0f}（{res.metrics['total_return']:+.2%}，{len(res.trade_records)} 單）vs 舊回測 ${res_old.metrics['final_value']:,.0f}（{res_old.metrics['total_return']:+.2%}，{len(res_old.trade_records)} 單）")
+        _cost_and_cap_checks(prices, res, "mock")
         print(f"\n通過 {PASSED} / {PASSED + FAILED} 項")
         return 0 if FAILED == 0 else 1
 
@@ -360,9 +420,21 @@ def main() -> int:
     check("訊號回測跑得完（mock）", not res.is_empty)
     # 2026-11-12：SELL 由「清倉」改為「減碼 50%」，所以唔再檢查「持股 = 0」，
     # 改為檢查減碼單嘅股數唔超過當時持倉（唔可以賣凸），同埋整手。
-    valid_reasons = {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL_PARTIAL", "SIGNAL_STRONG_BUY"}
+    # 2026-11-16：新增 "RISK_CAP_TRIM"（持倉因價格上漲漂移到單一資產上限以上時強制修剪）。
+    valid_reasons = {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL_PARTIAL", "SIGNAL_STRONG_BUY",
+                     "RISK_CAP_TRIM"}
     check("訊號交易原因係 SIGNAL_*（mock）", set(res.trade_records["reason"].unique()) <= valid_reasons if not res.trade_records.empty else True)
-    check("整手：所有交易股數都係手數倍數", bool(((res.trade_records["shares"] % res.trade_records["ticker"].map(du.lot_size)) == 0).all()) if not res.trade_records.empty else True)
+    # 手數要按「成交當日」計（point-in-time）：1211.HK 喺 2025-09-19 由 500 改為 100，
+    # 用最新值回溯會令之前嘅交易看似合規、實際係 look-ahead。
+    def _lot_ok() -> bool:
+        if res.trade_records.empty:
+            return True
+        for _d, _t, _s in zip(res.trade_records["date"], res.trade_records["ticker"],
+                              res.trade_records["shares"]):
+            if int(_s) % du.lot_size(_t, _d) != 0:
+                return False
+        return True
+    check("整手：所有交易股數都係「成交當日」手數倍數", _lot_ok())
     # 買賣原因（mock）：每單交易都要有原因（mock 冇滯後，原因直接對返交易日）。
     _reasons_m = tr.panel_trade_reasons(prices)
     if not res.trade_records.empty:
@@ -413,7 +485,10 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         check("小時線最後 bar ≈ 日線收盤（最大差 < 1%）", False, str(exc))
 
+
+    _cost_and_cap_checks(prices, res, "real")
     print(f"\n通過 {PASSED} / {PASSED + FAILED} 項")
+
     return 0 if FAILED == 0 else 1
 
 

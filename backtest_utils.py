@@ -50,9 +50,10 @@ class BacktestConfig:
 
     initial_capital: float = 1_000_000.0  # 2026-11-11 使用者鎖定：HK$1,000,000，側邊欄唔可以再改
     rebalance_freq: str = "D"          # 2026-11-11 使用者鎖定：每個交易日再平衡
-    fee_rate: float = 0.0              # V2: 使用者要求，唔計手續費（預設 0）
+    fee_rate: float = 0.0              # 單一費率；已鎖定 0（2026-11-16 使用者決定：唔計手續費）
     min_history: int = 60              # 首次再平衡前所需的最少歷史交易日
     risk_free: float = du.RISK_FREE_RATE
+
     def validate(self) -> None:
         if self.rebalance_freq not in VALID_FREQS:
             raise ValueError(f"rebalance_freq 必須是 {VALID_FREQS} 之一")
@@ -60,6 +61,18 @@ class BacktestConfig:
             raise ValueError("initial_capital 必須大於 0")
         if not 0.0 <= self.fee_rate < 0.1:
             raise ValueError("fee_rate 必須介於 0 與 0.1 之間")
+
+    def compute_fee(self, amount: float) -> float:
+        """一筆成交嘅費用 = 成交金額 × fee_rate。fee_rate 鎖定 0，所以永遠 0。
+
+        2026-11-16 使用者決定：直接移除手續費（連同之前加的港股成本模型一併拎走）。
+        保留呢個函數係因為 check_backtest 仍然驗證「fee = 金額 × fee_rate」同現金守恒。
+        """
+        return float(amount) * float(self.fee_rate)
+
+    @property
+    def fee_description(self) -> str:
+        return "手續費 $0（唔計交易成本）"
 
 
 @dataclass
@@ -128,9 +141,12 @@ def _rebalance_to_target(
     portfolio_value: float,
     cash: float,
     shares: Dict[str, int],
-    fee_rate: float,
+    fee_fn,
 ) -> tuple[List[Dict[str, object]], float, Dict[str, int]]:
     """把持倉調整到目標權重，回傳 (交易明細, 更新後現金, 更新後持股)。
+
+    `fee_fn(amount) -> fee` 係計費函數：回測傳 `BacktestConfig.compute_fee`，
+    所以「單一費率」同「真實港股成本模型（印花稅取整 + 最低佣金）」用同一條路徑。
 
     傳入的 `shares` 不會被修改（內部先複製），方便用同一份交易前狀態重跑一遍。
     """
@@ -159,7 +175,7 @@ def _rebalance_to_target(
             continue
         # V2: 必須按「手」交易（唔可以買碎股）。每手股數見 data_utils.LOT_SIZES，
         # 例如騰訊每手 100 股、匯豐每手 400 股、中海油每手 1,000 股。賣出股數一定係手數嘅倍數。
-        lot = du.lot_size(ticker)
+        lot = du.lot_size(ticker, date)
         lot_value = price * lot
         sellable = min(shares[ticker], int(math.floor(-gap / lot_value)) * lot)
         # 如果賣 1 手會更接近目標 (excess > 半手價值)，就賣 1 手；否則留住更接近。
@@ -168,7 +184,7 @@ def _rebalance_to_target(
         if sellable <= 0:
             continue
         amount = sellable * price
-        fee = amount * fee_rate
+        fee = fee_fn(amount)
         shares[ticker] -= sellable
         cash += amount - fee
         trades.append(
@@ -196,9 +212,9 @@ def _rebalance_to_target(
         if gap <= 0 or cash <= 0:
             continue
         # 買入股數一定係手數嘅倍數。
-        lot = du.lot_size(ticker)
+        lot = du.lot_size(ticker, date)
         lot_value = price * lot
-        lot_cost = lot_value * (1.0 + fee_rate)
+        lot_cost = lot_value + fee_fn(lot_value)
         affordable_lots = int(math.floor(cash / lot_cost)) if lot_cost > 0 else 0
         buyable = min(int(math.floor(gap / lot_value)), affordable_lots) * lot
         # 同理，shortfall > 半手價值時買 1 手會更接近目標。
@@ -207,7 +223,7 @@ def _rebalance_to_target(
         if buyable <= 0:
             continue
         amount = buyable * price
-        fee = amount * fee_rate
+        fee = fee_fn(amount)
         shares[ticker] += buyable
         cash -= amount + fee
         trades.append(
@@ -249,6 +265,7 @@ def run_rebalance_backtest(
     """
     config = config or BacktestConfig()
     config.validate()
+    fee_fn = config.compute_fee
 
     if prices is None or prices.empty:
         raise ValueError("價格數據為空，無法執行回測")
@@ -297,13 +314,13 @@ def run_rebalance_backtest(
             # 避免手續費令總資產下降、實際權重輕微超出單資產上限。
             shares_before = dict(shares)
             trial_trades, _trial_cash, _trial_shares = _rebalance_to_target(
-                date, price_row, tickers, target_weights, portfolio_value, cash, shares_before, config.fee_rate
+                date, price_row, tickers, target_weights, portfolio_value, cash, shares_before, fee_fn
             )
             estimated_fees = float(sum(t["fee"] for t in trial_trades))
 
             investable = portfolio_value - estimated_fees
             trades, cash, shares = _rebalance_to_target(
-                date, price_row, tickers, target_weights, max(investable, 0.0), cash, shares_before, config.fee_rate
+                date, price_row, tickers, target_weights, max(investable, 0.0), cash, shares_before, fee_fn
             )
             trade_rows.extend(trades)
 
@@ -424,13 +441,15 @@ def _trade_on_signal(
     portfolio_value: float,
     cash: float,
     shares: Dict[str, int],
-    fee_rate: float,
+    fee_fn,
     action_row: pd.Series,
+    max_weight: float | None = None,
 ) -> tuple[List[Dict[str, object]], float, Dict[str, int]]:
     """訊號交易：按 trade_rules 嘅 STRONG_BUY / BUY / ADD / SELL / HOLD 落單。
 
     - **STRONG_BUY**（BOLL 突破上軌 + MACD 低位金叉 + 量能確認）：買到
-      `目標權重 × STRONG_BUY_WEIGHT_MULT`（1.15），允許短暫超配強勢股。
+      `目標權重 × STRONG_BUY_WEIGHT_MULT`（1.15），但 `max_weight` 有值時封頂在該比例，
+      唔會撞穿風險等級上限（2026-11-16 修：之前冇封頂，保守型 15% 上限實際去到 17.3%）。
     - **BUY / ADD**：買到目標權重（整手，唔夠現金就買到買得起為止；已達標就唔郁）。
     - **SELL**：**減碼 50%**（不是清倉）——保留一半倉位應對洗盤；
       減碼股數向下取整到整手，若不足一手則賣出一手（持有 >= 1 手時）。
@@ -445,16 +464,64 @@ def _trade_on_signal(
     target_value = {
         ticker: float(target_weights.get(ticker, 0.0)) * portfolio_value for ticker in tickers
     }
+    trimmed_today: set[str] = set()
+    # (0) 上限漂移修剪（2026-11-16 新增）：價升會令持倉自然超過單一資產上限，
+    # 就算買入時已經封頂都擋唔住（實測保守型 15% 上限，2025 年曾漂到 18.3%）。
+    # 真實 robo-advisor 嘅做法係「硬性風險限額」：超過上限就在下一個檢查點減回上限。
+    # 只在超出 cap + 0.5pp 時修剪，避免每格都為咗零點幾個百分點而交易。
+    if max_weight is not None and portfolio_value > 0:
+        for position, ticker in enumerate(tickers):
+            price = float(price_row[position])
+            if price <= 0 or shares[ticker] <= 0:
+                continue
+            price = du.round_to_tick(price)
+            lot = du.lot_size(ticker, date)
+            cap_value = float(max_weight) * portfolio_value
+            held_value = shares[ticker] * price
+            if held_value <= cap_value * 1.005:
+                continue
+            lot_value = price * lot
+            excess = held_value - cap_value
+            sell_lots = int(math.floor(excess / lot_value)) + 1   # 多賣一手確保落返上限之內
+            sellable = min(shares[ticker], sell_lots * lot)
+            if sellable <= 0:
+                continue
+            # 唔可以為咗修剪而把整個倉位賣光（除非本來就只持一手）
+            if shares[ticker] - sellable <= 0 and shares[ticker] > lot:
+                sellable = max(lot, shares[ticker] - lot)
+            if sellable <= 0:
+                continue
+            amount = sellable * price
+            fee = fee_fn(amount)
+            shares[ticker] -= sellable
+            cash += amount - fee
+            trimmed_today.add(ticker)
+            trades.append(
+                {
+                    "date": date,
+                    "ticker": ticker,
+                    "name": du.ASSET_UNIVERSE.get(ticker, ""),
+                    "side": "SELL",
+                    "price": price,
+                    "shares": sellable,
+                    "amount": amount,
+                    "fee": fee,
+                    "reason": "RISK_CAP_TRIM",
+                }
+            )
+
     # (1) 先賣出：SELL 減碼 SELL_SCALE_OUT（預設 50%），唔再清倉
     for position, ticker in enumerate(tickers):
         price = float(price_row[position])
         if price <= 0 or shares[ticker] <= 0:
             continue
         price = du.round_to_tick(price)
+        if ticker in trimmed_today:      # 同一交易日同一隻股票只執行一次動作
+            continue
         action = str(action_row.get(ticker, "HOLD")).upper()
         if action != "SELL":
             continue
-        lot = du.lot_size(ticker)
+        lot = du.lot_size(ticker, date)
         held = shares[ticker]
         # 減碼 50%，向下取整到整手；若算出 0 手（例如只持 1 手或 3 手），
         # 就賣出最少一手，確保 SELL 訊號一定減到風險，唔會因整手限制而完全冇動作。
@@ -465,7 +532,7 @@ def _trade_on_signal(
         if sellable <= 0:
             continue
         amount = sellable * price
-        fee = amount * fee_rate
+        fee = fee_fn(amount)
         shares[ticker] = held - sellable
         cash += amount - fee
         trades.append(
@@ -487,23 +554,30 @@ def _trade_on_signal(
         if price <= 0:
             continue
         price = du.round_to_tick(price)
+        if ticker in trimmed_today:      # 啱啱修剪完，唔好即刻買返
+            continue
         action = str(action_row.get(ticker, "HOLD")).upper()
         if action not in ("STRONG_BUY", "BUY", "ADD"):
             continue
         multiplier = STRONG_BUY_WEIGHT_MULT if action == "STRONG_BUY" else 1.0
         desired_value = target_value[ticker] * multiplier
+        # 2026-11-16：超配唔可以撞穿風險等級嘅單一資產上限。原本 1.15 倍冇封頂，
+        # 實測保守型（cap 15%）實際持倉去到 17.3%、平穩型 25.4%、進取型 33.7%——
+        # UI 寫「上限 15%」但實際超標，係 MILO(a)/(c) 都會被抓嘅一致性問題。
+        if max_weight is not None:
+            desired_value = min(desired_value, float(max_weight) * portfolio_value)
         gap = desired_value - shares[ticker] * price
         if gap <= 0 or cash <= 0:
             continue
-        lot = du.lot_size(ticker)
+        lot = du.lot_size(ticker, date)
         lot_value = price * lot
-        lot_cost = lot_value * (1.0 + fee_rate)
+        lot_cost = lot_value + fee_fn(lot_value)
         affordable_lots = int(math.floor(cash / lot_cost)) if lot_cost > 0 else 0
         buyable = min(int(math.floor(gap / lot_value)), affordable_lots) * lot
         if buyable <= 0:
             continue
         amount = buyable * price
-        fee = amount * fee_rate
+        fee = fee_fn(amount)
         shares[ticker] += buyable
         cash -= amount + fee
         trades.append(
@@ -535,6 +609,7 @@ def run_fixed_weight_rebalance_backtest(
     scores: pd.DataFrame | None = None,
     actions: pd.DataFrame | None = None,
     trade_actions: pd.DataFrame | None = None,
+    max_weight: float | None = None,
 ) -> BacktestResult:
     """固定權重 + 定期再平衡：權重永遠唔變，只係定期將持倉拉返去目標權重。
 
@@ -567,6 +642,13 @@ def run_fixed_weight_rebalance_backtest(
     - 第一個交易日建倉，之後每個週期最後一個交易日再平衡
       （每月 = 每月最後一個交易日；每季 = 每季最後一個交易日）。
     - 回傳同 run_rebalance_backtest 一樣嘅 BacktestResult。
+
+    max_weight（2026-11-16 新增）：單一資產硬上限。STRONG_BUY 嘅 1.15 倍超配以前可以
+    突破風險等級上限（實測保守型 15% 上限曾去到 17.3%），呢個參數令超配封頂喺 cap 之內。
+    None = 唔封頂（舊行為）。
+
+    手續費：**固定 $0**（2026-11-16 使用者決定移除）。`fee_rate` 仍然存在但鎖定 0，
+    交易記錄的 `fee` 欄全為 0，現金守恒仍然成立。
     """
     if prices is None or prices.empty:
         raise ValueError("價格數據為空，無法執行回測")
@@ -579,6 +661,7 @@ def run_fixed_weight_rebalance_backtest(
 
     config = BacktestConfig(initial_capital=float(initial_capital), fee_rate=float(fee_rate),
                             rebalance_freq=rebalance_freq)
+    fee_fn = config.compute_fee
     cash = float(initial_capital)
     shares: Dict[str, int] = {ticker: 0 for ticker in tickers}
     trade_rows: List[Dict[str, object]] = []
@@ -623,12 +706,13 @@ def run_fixed_weight_rebalance_backtest(
                         action_row[tk] = "HOLD"
                 shares_before = dict(shares)
                 trial_trades, _tc, _ts = _trade_on_signal(
-                    date, price_row, tickers, weights, portfolio_value, cash, shares_before, config.fee_rate, action_row
+                    date, price_row, tickers, weights, portfolio_value, cash, shares_before,
+                    fee_fn, action_row, max_weight,
                 )
                 estimated_fees = float(sum(tr["fee"] for tr in trial_trades))
                 trades, cash, shares = _trade_on_signal(
                     date, price_row, tickers, weights, max(portfolio_value - estimated_fees, 0.0),
-                    cash, shares_before, config.fee_rate, action_row,
+                    cash, shares_before, fee_fn, action_row, max_weight,
                 )
                 trade_rows.extend(trades)
                 for trade_row in trades:
@@ -661,12 +745,12 @@ def run_fixed_weight_rebalance_backtest(
                     shares_before = dict(shares)
                     # 兩階段下單：先試算手續費，再以「總值 − 預估手續費」為基數真正下單
                     trial_trades, _tc, _ts = _rebalance_to_target(
-                        date, price_row, tickers, eff_weights, portfolio_value, cash, shares_before, config.fee_rate
+                        date, price_row, tickers, eff_weights, portfolio_value, cash, shares_before, fee_fn
                     )
                     estimated_fees = float(sum(tr["fee"] for tr in trial_trades))
                     trades, cash, shares = _rebalance_to_target(
                         date, price_row, tickers, eff_weights, max(portfolio_value - estimated_fees, 0.0),
-                        cash, shares_before, config.fee_rate,
+                        cash, shares_before, fee_fn,
                     )
                     trade_rows.extend(trades)
                     rebalance_rows.append(
