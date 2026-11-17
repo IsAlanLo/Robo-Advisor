@@ -16,6 +16,39 @@ import pandas as pd
 from matplotlib.ticker import FuncFormatter, PercentFormatter
 
 import data_utils as du
+import i18n
+
+# 週期標籤（app 傳入嘅資料 key，唔改）→ 英文顯示
+_FREQ_EN = {"小時K": "Hourly", "日K": "Daily", "周K": "Weekly", "月K": "Monthly", "季K": "Quarterly", "年K": "Yearly"}
+
+
+def _freq(label: str) -> str:
+    return _FREQ_EN.get(label, label) if i18n.is_en() else label
+
+
+def _sep() -> str:
+    return i18n.T("：", ": ")
+
+
+def _date_hover(x_fmt: str) -> str:
+    """hovertemplate 開頭嘅「日期：」（x_fmt 係 Plotly 日期格式）。"""
+    return f"{i18n.T('日期', 'Date')}{_sep()}%{{x|{x_fmt}}}"
+
+
+def _ohlc_hover(x_fmt: str) -> str:
+    o, h, l, c = (i18n.T("開", "Open"), i18n.T("高", "High"), i18n.T("低", "Low"), i18n.T("收", "Close"))
+    return (
+        f"{_date_hover(x_fmt)}<br>{o}{_sep()}%{{open:.2f}}<br>{h}{_sep()}%{{high:.2f}}"
+        f"<br>{l}{_sep()}%{{low:.2f}}<br>{c}{_sep()}%{{close:.2f}}%{{customdata}}<extra></extra>"
+    )
+
+
+def _trade_line(date, side: str, shares, price, amount, is_hourly: bool) -> str:
+    """K 線 tooltip 入面一單交易：「2025-04-07 買入 1,000 股 @ 12.34（HK$12,340.00）」。"""
+    act = i18n.T("買入", "Buy") if side == "BUY" else i18n.T("賣出", "Sell")
+    if i18n.is_en():
+        return f"{_trade_label_date(date, is_hourly)} {act} {int(shares):,} sh @ {float(price):.2f} (HK${float(amount):,.2f})"
+    return f"{_trade_label_date(date, is_hourly)} {act} {int(shares):,} 股 @ {float(price):.2f}（HK${float(amount):,.2f}）"
 
 def _COLORMAP(i: int) -> str:
     """分類色：跟 matplotlib 主題 (ui_theme.apply_chart_theme) 嘅 axes.prop_cycle。"""
@@ -246,6 +279,13 @@ def kline_frame_dates(ohlc, display_from=None, display_to=None):
     return [d.date() for d in frame_labels]
 
 
+# 蠟燭顏色（2026-11-17 新增）：(升, 跌)。預設港股慣例紅升綠跌；歐美慣例綠升紅跌。
+CANDLE_SCHEMES: dict[str, tuple[str, str]] = {
+    "red_up": ("#ef5350", "#26a69a"),
+    "green_up": ("#26a69a", "#ef5350"),
+}
+
+
 def kline_animated(
     ohlc: pd.DataFrame,
     ticker: str,
@@ -256,6 +296,7 @@ def kline_animated(
     display_to: str | None = None,
     frame_ms: int | None = None,
     initial_index: int | None = None,
+    candle: str = "red_up",
 ) -> "go.Figure":
     """動畫版 K 線圖 + 買賣點：Plotly frames + 播放掣，蠟燭逐格畫出，B／S 標記喺交易嗰格出現。
 
@@ -275,6 +316,7 @@ def kline_animated(
       等個圖唔會太大、播得順。
     - 小時線輸入會先重抽樣做每日收市嘅問題唔存在：呢度直接用返傳入嘅 OHLC（已經係所選週期）。
     """
+    up_c, down_c = CANDLE_SCHEMES.get(candle, CANDLE_SCHEMES["red_up"])
     import bisect
 
     import plotly.graph_objects as go
@@ -286,7 +328,7 @@ def kline_animated(
     if display_to is not None:
         df = df[df.index < pd.to_datetime(display_to) + pd.Timedelta(days=1)]
     if df.empty:
-        raise ValueError("沒有 K 線數據")
+        raise ValueError(i18n.T("沒有 K 線數據", "No candlestick data"))
     frame_labels, frame_end_pos, is_hourly = _kline_frame_info(df)
     n_frames = len(frame_labels)
     if frame_ms is None:
@@ -313,9 +355,7 @@ def kline_animated(
             side = str(row.side).upper()
             key = (candle_date, side)
             grouped.setdefault(key, []).append(
-                f"{_trade_label_date(row.date, is_hourly)} "
-                f"{'買入' if side == 'BUY' else '賣出'} {int(row.shares):,} 股 @ {float(row.price):.2f}"
-                f"（HK${float(row.amount):,.2f}）"
+                _trade_line(row.date, side, row.shares, row.price, row.amount, is_hourly)
             )
         for (candle_date, side), lines in grouped.items():
             is_buy = side == "BUY"
@@ -340,9 +380,7 @@ def kline_animated(
                     continue
                 _side = str(_row.side).upper()
                 _grouped.setdefault((_cd, _side), []).append(
-                    f"{_trade_label_date(_row.date, is_hourly)} "
-                    f"{'買入' if _side == 'BUY' else '賣出'} {int(_row.shares):,} 股 @ {float(_row.price):.2f}"
-                    f"（HK${float(_row.amount):,.2f}）"
+                    _trade_line(_row.date, _side, _row.shares, _row.price, _row.amount, is_hourly)
                 )
             for (_cd, _side), _lines in _grouped.items():
                 _prev = trade_text_by_candle.get(_cd, "")
@@ -353,7 +391,7 @@ def kline_animated(
         d = frame_labels[i].strftime("%Y-%m-%d")
         n_b = sum(1 for m in markers if m[0] <= i and m[2] == "BUY")
         n_s = sum(1 for m in markers if m[0] <= i and m[2] == "SELL")
-        return f"{ticker} {name} {freq_label} — {d} | B {n_b} · S {n_s}".strip()
+        return f"{ticker} {i18n.tc(name)} {_freq(freq_label)} — {d} | B {n_b} · S {n_s}".strip()
 
     def _traces(i: int) -> list:
         end = frame_end_pos[i]
@@ -364,14 +402,11 @@ def kline_animated(
         traces = [
             go.Candlestick(
                 x=sub.index, open=sub["Open"], high=sub["High"], low=sub["Low"],
-                close=sub["Close"], name="K 線",
-                increasing_line_color="#ef5350", increasing_fillcolor="#ef5350",
-                decreasing_line_color="#26a69a", decreasing_fillcolor="#26a69a",
+                close=sub["Close"], name=i18n.T("K 線", "Candles"),
+                increasing_line_color=up_c, increasing_fillcolor=up_c,
+                decreasing_line_color=down_c, decreasing_fillcolor=down_c,
                 customdata=sub_trade,
-                hovertemplate=(
-                    f"日期：%{{x|{x_fmt}}}<br>開：%{{open:.2f}}<br>高：%{{high:.2f}}"
-                    f"<br>低：%{{low:.2f}}<br>收：%{{close:.2f}}%{{customdata}}<extra></extra>"
-                ),
+                hovertemplate=_ohlc_hover(x_fmt),
             ),
         ]
         for side, color, letter in (("BUY", "#43a047", "B"), ("SELL", "#e53935", "S")):
@@ -382,7 +417,7 @@ def kline_animated(
                 text=[letter] * len(pts), textposition="middle center",
                 textfont=dict(color="white", size=11),
                 marker=dict(size=20, color=color, line=dict(color="white", width=1)),
-                name="買入" if side == "BUY" else "賣出", showlegend=False,
+                name=i18n.T("買入", "Buy") if side == "BUY" else i18n.T("賣出", "Sell"), showlegend=False,
                 hoverinfo="skip",
             ))
         return traces
@@ -421,26 +456,26 @@ def kline_animated(
             margin=dict(l=20, r=60, t=90, b=40),
             legend=dict(orientation="h", y=1.02, x=0),
             xaxis=dict(range=[df.index[0], df.index[-1]], rangebreaks=rangebreaks, zeroline=False),
-            yaxis=dict(range=[y_lo, y_hi], title_text="價格 (HKD)", side="right", zeroline=False),
+            yaxis=dict(range=[y_lo, y_hi], title_text=i18n.T("價格 (HKD)", "Price (HKD)"), side="right", zeroline=False),
             updatemenus=[
                 dict(
                     type="buttons", showactive=False,
                     y=1.12, x=1.0, xanchor="right", yanchor="top",
                     buttons=[
                         dict(
-                            label="▶ 播放", method="animate",
+                            label=i18n.T("▶ 播放", "▶ Play"), method="animate",
                             args=[None, {"frame": {"duration": frame_ms, "redraw": True},
                                         "fromcurrent": True, "mode": "immediate",
                                         "transition": {"duration": 0}}],
                         ),
                         dict(
-                            label="⏸ 暫停", method="animate",
+                            label=i18n.T("⏸ 暫停", "⏸ Pause"), method="animate",
                             args=[[None], {"frame": {"duration": 0, "redraw": False},
                                             "mode": "immediate",
                                             "transition": {"duration": 0}}],
                         ),
                         dict(
-                            label="↺ 由頭播", method="animate",
+                            label=i18n.T("↺ 由頭播", "↺ Restart"), method="animate",
                             args=[None, {"frame": {"duration": frame_ms, "redraw": True},
                                         "fromcurrent": False, "mode": "immediate",
                                         "transition": {"duration": 0}}],
@@ -457,7 +492,7 @@ def trade_heatmap_figure(
     trades: pd.DataFrame,
     trading_dates: pd.DatetimeIndex,
     names: dict | None = None,
-    title: str = "買賣熱力圖（2025 年）",
+    title: str | None = None,
 ) -> "go.Figure":
     """買賣熱力圖：行 = 股票，列 = 2025 年交易日（2025-01-01 → 2025-12-31）。
     每格：BUY 綠色、SELL 紅色、冇交易深灰。滑鼠移到邊格就顯示嗰單交易嘅股數、
@@ -468,6 +503,9 @@ def trade_heatmap_figure(
     注意：同一隻股票同一日最多一單交易（回測有去重），所以每格最多一個 BUY／SELL。"""
     import plotly.graph_objects as go
 
+    if title is None:
+        title = i18n.T("買賣熱力圖（2025 年）", "Trade heatmap (2025)")
+    no_trade = i18n.T("冇交易", "No trade")
     names = names or {}
     # 去重（如果傳入嘅係小時線 index，normalize 之後每日會有 7 個重複，要去重返 246 日）。
     days = pd.to_datetime(trading_dates).normalize().drop_duplicates()
@@ -479,18 +517,18 @@ def trade_heatmap_figure(
                 title=dict(text=title, x=0, xanchor="left",
                            font=dict(size=15)),
                 height=220,
-                annotations=[dict(text="2025 年冇交易", x=0.5, y=0.5,
+                annotations=[dict(text=i18n.T("2025 年冇交易", "No trades in 2025"), x=0.5, y=0.5,
                                   xref="paper", yref="paper", showarrow=False,
                                   font=dict(size=14))],
             )
         )
-    labels = [f"{t} {names.get(t, '')}".strip() for t in tickers]
+    labels = [f"{t} {i18n.tc(names.get(t, ''))}".strip() for t in tickers]
     ticker_to_row = {t: r for r, t in enumerate(tickers)}
     day_to_col = {d: j for j, d in enumerate(days)}
     n_rows, n_cols = len(tickers), len(days)
     z = [[0] * n_cols for _ in range(n_rows)]
     text = [
-        [f"{d.strftime('%Y-%m-%d')} {labels[r]}<br>冇交易" for d in days]
+        [f"{d.strftime('%Y-%m-%d')} {labels[r]}<br>{no_trade}" for d in days]
         for r in range(n_rows)
     ]
     for _, row in trades.iterrows():
@@ -501,13 +539,13 @@ def trade_heatmap_figure(
         r, c = ticker_to_row[t], day_to_col[d]
         side = str(row["side"]).upper()
         z[r][c] = 1 if side == "BUY" else -1
-        side_cn = "買入" if side == "BUY" else "賣出"
+        side_cn = i18n.T("買入", "Buy") if side == "BUY" else i18n.T("賣出", "Sell")
         detail = str(row.get("detail", "") or "")
-        reason = f"<br>原因：{detail}" if detail else ""
+        reason = f"<br>{i18n.T('原因：', 'Reason: ')}{i18n.tc(detail)}" if detail else ""
         text[r][c] = (
             f"{d.strftime('%Y-%m-%d')} {labels[r]}<br>"
-            f"{side_cn} {int(row['shares']):,} 股 @ {float(row['price']):.2f}<br>"
-            f"成交金額 HK${float(row['amount']):,.2f}{reason}"
+            f"{side_cn} {int(row['shares']):,} {i18n.T('股', 'sh')} @ {float(row['price']):.2f}<br>"
+            f"{i18n.T('成交金額', 'Amount')} HK${float(row['amount']):,.2f}{reason}"
         )
     # X 軸只標月份（每月第一個交易日），唔係逐日標，唔會擠埋一堆。
     month_starts, month_labels, seen = [], [], set()
@@ -516,7 +554,7 @@ def trade_heatmap_figure(
         if key not in seen:
             seen.add(key)
             month_starts.append(d)
-            month_labels.append(f"{d.month}月")
+            month_labels.append(d.strftime("%b") if i18n.is_en() else f"{d.month}月")
     fig = go.Figure(
         data=go.Heatmap(
             x=days, y=labels, z=z, text=text,
@@ -529,7 +567,7 @@ def trade_heatmap_figure(
             zmin=-1, zmax=1,
             xgap=1, ygap=2,
             colorbar=dict(
-                tickvals=[-1, 0, 1], ticktext=["賣出", "冇交易", "買入"],
+                tickvals=[-1, 0, 1], ticktext=[i18n.T("賣出", "Sell"), no_trade, i18n.T("買入", "Buy")],
             ),
             showscale=True,
         ),
@@ -560,6 +598,7 @@ def kline_figure(
     trades: pd.DataFrame | None = None,
     display_from: str | None = None,
     display_to: str | None = None,
+    candle: str = "red_up",
 ) -> "go.Figure":
     """富途式互動 K 線圖：蠟燭 + 成交量，滑鼠移到邊支蠟燭就會顯示嗰日／嗰月／
     嗰年嘅開／高／低／收／成交量。港股習慣：升 = 紅色，跌 = 綠色。
@@ -572,6 +611,7 @@ def kline_figure(
     display_from / display_to：只顯示呢段日期嘅蠟燭（例如 2025 年回測 tab 只睇
     2025-01-01 → 2025-12-31），技術指標仍然用成段歷史計，
     唔會因為得 246 日就出唔到 MA250。"""
+    up_c, down_c = CANDLE_SCHEMES.get(candle, CANDLE_SCHEMES["red_up"])
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
@@ -591,7 +631,7 @@ def kline_figure(
     x_fmt = "%Y-%m-%d %H:%M" if is_hourly else "%Y-%m-%d"
     close = df["Close"]
     close_full = df_full["Close"]
-    title = f"{ticker} {name} {freq_label}".strip()
+    title = f"{ticker} {i18n.tc(name)} {_freq(freq_label)}".strip()
     # 成交量：有數據先至有副圖；冇數據（例如 mock 嘅 Volume 全部係 0）就成個副圖都唔畫。
     has_vol = "Volume" in df.columns and bool((df["Volume"] > 0).any())
     vol_row = 2 if has_vol else None
@@ -619,9 +659,7 @@ def kline_figure(
                     continue
                 _side = str(_row.side).upper()
                 _grouped.setdefault((_cd, _side), []).append(
-                    f"{_trade_label_date(_row.date, is_hourly)} "
-                    f"{'買入' if _side == 'BUY' else '賣出'} {int(_row.shares):,} 股 @ {float(_row.price):.2f}"
-                    f"（HK${float(_row.amount):,.2f}）"
+                    _trade_line(_row.date, _side, _row.shares, _row.price, _row.amount, is_hourly)
                 )
             for (_cd, _side), _lines in _grouped.items():
                 _prev = trade_text_by_candle.get(_cd, "")
@@ -635,14 +673,11 @@ def kline_figure(
     fig.add_trace(
         go.Candlestick(
             x=df.index, open=df["Open"], high=df["High"], low=df["Low"],
-            close=df["Close"], name="K 線",
-            increasing_line_color="#ef5350", increasing_fillcolor="#ef5350",
-            decreasing_line_color="#26a69a", decreasing_fillcolor="#26a69a",
+            close=df["Close"], name=i18n.T("K 線", "Candles"),
+            increasing_line_color=up_c, increasing_fillcolor=up_c,
+            decreasing_line_color=down_c, decreasing_fillcolor=down_c,
             customdata=trade_customdata,
-            hovertemplate=(
-                f"日期：%{{x|{x_fmt}}}<br>開：%{{open:.2f}}<br>高：%{{high:.2f}}"
-                f"<br>低：%{{low:.2f}}<br>收：%{{close:.2f}}%{{customdata}}<extra></extra>"
-            ),
+            hovertemplate=_ohlc_hover(x_fmt),
         ),
         row=1, col=1,
     )
@@ -659,7 +694,7 @@ def kline_figure(
             go.Scatter(
                 x=df.index, y=series, name=f"{ma} {last_ma:.2f}", mode="lines",
                 line=dict(color=_MA_COLORS[ma], width=1.2),
-                hovertemplate=f"日期：%{{x|{x_fmt}}}<br>{ma}：%{{y:.2f}}<extra></extra>",
+                hovertemplate=f"{_date_hover(x_fmt)}<br>{ma}{_sep()}%{{y:.2f}}<extra></extra>",
             ),
             row=1, col=1,
         )
@@ -670,22 +705,25 @@ def kline_figure(
         upper = mid + 2 * std
         lower = mid - 2 * std
         if not mid.dropna().empty:
+            b_up = i18n.T("BOLL 上軌", "BOLL upper")
+            b_mid = i18n.T("BOLL 中軌", "BOLL middle")
+            b_lo = i18n.T("BOLL 下軌", "BOLL lower")
             fig.add_trace(
-                go.Scatter(x=df.index, y=upper, name="BOLL 上軌", mode="lines",
+                go.Scatter(x=df.index, y=upper, name=b_up, mode="lines",
                            line=dict(color="#90a4ae", width=1.0),
-                           hovertemplate=f"日期：%{{x|{x_fmt}}}<br>BOLL 上軌：%{{y:.2f}}<extra></extra>"),
+                           hovertemplate=f"{_date_hover(x_fmt)}<br>{b_up}{_sep()}%{{y:.2f}}<extra></extra>"),
                 row=1, col=1,
             )
             fig.add_trace(
-                go.Scatter(x=df.index, y=mid, name="BOLL 中軌 (MA20)", mode="lines",
+                go.Scatter(x=df.index, y=mid, name=f"{b_mid} (MA20)", mode="lines",
                            line=dict(color="#78909c", width=1.0, dash="dot"),
-                           hovertemplate=f"日期：%{{x|{x_fmt}}}<br>BOLL 中軌：%{{y:.2f}}<extra></extra>"),
+                           hovertemplate=f"{_date_hover(x_fmt)}<br>{b_mid}{_sep()}%{{y:.2f}}<extra></extra>"),
                 row=1, col=1,
             )
             fig.add_trace(
-                go.Scatter(x=df.index, y=lower, name="BOLL 下軌", mode="lines",
+                go.Scatter(x=df.index, y=lower, name=b_lo, mode="lines",
                            line=dict(color="#90a4ae", width=1.0),
-                           hovertemplate=f"日期：%{{x|{x_fmt}}}<br>BOLL 下軌：%{{y:.2f}}<extra></extra>"),
+                           hovertemplate=f"{_date_hover(x_fmt)}<br>{b_lo}{_sep()}%{{y:.2f}}<extra></extra>"),
                 row=1, col=1,
             )
     # --- 買賣點 B / S ---
@@ -701,9 +739,7 @@ def kline_figure(
                 side = str(row.side).upper()
                 key = (candle_date, side)
                 grouped.setdefault(key, []).append(
-                    f"{_trade_label_date(row.date, is_hourly)} "
-                    f"{'買入' if side == 'BUY' else '賣出'} {int(row.shares):,} 股 @ {float(row.price):.2f}"
-                    f"（HK${float(row.amount):,.2f}）"
+                    _trade_line(row.date, side, row.shares, row.price, row.amount, is_hourly)
                 )
             for (candle_date, side), lines in grouped.items():
                 is_buy = side == "BUY"
@@ -718,18 +754,19 @@ def kline_figure(
                         textfont=dict(color="white", size=11),
                         marker=dict(size=20, color="#43a047" if is_buy else "#e53935",
                                     line=dict(color="white", width=1)),
-                        name="買入" if is_buy else "賣出", showlegend=False,
+                        name=i18n.T("買入", "Buy") if is_buy else i18n.T("賣出", "Sell"), showlegend=False,
                         hoverinfo="skip",
                     ),
                     row=1, col=1,
                 )
     # --- 成交量（有數據先畫，yfinance 嘅 Volume 係股數）---
+    vol_lbl = i18n.T("成交量", "Volume")
     if has_vol:
-        vol_color = ["#ef5350" if c >= o else "#26a69a" for c, o in zip(df["Close"], df["Open"])]
+        vol_color = [up_c if c >= o else down_c for c, o in zip(df["Close"], df["Open"])]
         fig.add_trace(
             go.Bar(
-                x=df.index, y=df["Volume"], name="成交量", marker_color=vol_color,
-                hovertemplate=f"日期：%{{x|{x_fmt}}}<br>成交量：%{{y:,.0f}} 股<extra></extra>",
+                x=df.index, y=df["Volume"], name=vol_lbl, marker_color=vol_color,
+                hovertemplate=f"{_date_hover(x_fmt)}<br>{vol_lbl}{_sep()}%{{y:,.0f}} {i18n.T('股', 'sh')}<extra></extra>",
             ),
             row=vol_row, col=1,
         )
@@ -742,29 +779,30 @@ def kline_figure(
         dif = dif_full.reindex(df.index)
         dea = dea_full.reindex(df.index)
         hist = 2 * (dif - dea)
+        macd_lbl = i18n.T("MACD 柱", "MACD hist")
         fig.add_trace(
-            go.Bar(x=df.index, y=hist, name="MACD 柱",
-                   marker_color=["#ef5350" if v >= 0 else "#26a69a" for v in hist],
-                   hovertemplate=f"日期：%{{x|{x_fmt}}}<br>MACD 柱：%{{y:.2f}}<extra></extra>"),
+            go.Bar(x=df.index, y=hist, name=macd_lbl,
+                   marker_color=[up_c if v >= 0 else down_c for v in hist],
+                   hovertemplate=f"{_date_hover(x_fmt)}<br>{macd_lbl}{_sep()}%{{y:.2f}}<extra></extra>"),
             row=macd_row, col=1,
         )
         fig.add_trace(
             go.Scatter(x=df.index, y=dif, name="DIF", mode="lines",
                        line=dict(color="#42a5f5", width=1.2),
-                       hovertemplate=f"日期：%{{x|{x_fmt}}}<br>DIF：%{{y:.2f}}<extra></extra>"),
+                       hovertemplate=f"{_date_hover(x_fmt)}<br>DIF{_sep()}%{{y:.2f}}<extra></extra>"),
             row=macd_row, col=1,
         )
         fig.add_trace(
             go.Scatter(x=df.index, y=dea, name="DEA", mode="lines",
                        line=dict(color="#ff9800", width=1.2),
-                       hovertemplate=f"日期：%{{x|{x_fmt}}}<br>DEA：%{{y:.2f}}<extra></extra>"),
+                       hovertemplate=f"{_date_hover(x_fmt)}<br>DEA{_sep()}%{{y:.2f}}<extra></extra>"),
             row=macd_row, col=1,
         )
     # --- 富途式外觀：深色底、價格軸喺右邊、最新價虛線、十字光標 ---
     last_close = float(df["Close"].iloc[-1])
     prev_close = float(df["Close"].iloc[-2]) if len(df) > 1 else last_close
     change = (last_close - prev_close) / prev_close if prev_close else 0.0
-    change_color = "#ef5350" if change >= 0 else "#26a69a"
+    change_color = up_c if change >= 0 else down_c
     title = f"{title}  {last_close:.2f}  {change:+.2%}"
     fig.update_layout(
         title=dict(text=title, font=dict(size=15)),
@@ -805,11 +843,11 @@ def kline_figure(
     # 價格／成交量／MACD 軸放右邊（富途做法），十字光標（spike）跟住滑鼠
     fig.update_xaxes(showspikes=True, spikemode="across", spikesnap="cursor",
                      spikethickness=1, spikecolor="#888888", zeroline=False)
-    fig.update_yaxes(title_text="價格 (HKD)", row=1, col=1, side="right",
+    fig.update_yaxes(title_text=i18n.T("價格 (HKD)", "Price (HKD)"), row=1, col=1, side="right",
                      showspikes=True, spikemode="across", spikesnap="cursor",
                      spikethickness=1, spikecolor="#888888", zeroline=False)
     if has_vol:
-        fig.update_yaxes(title_text="成交量", row=vol_row, col=1, side="right", zeroline=False)
+        fig.update_yaxes(title_text=vol_lbl, row=vol_row, col=1, side="right", zeroline=False)
     if show_macd:
         fig.update_yaxes(title_text="MACD", row=macd_row, col=1, side="right", zeroline=False)
     return fig

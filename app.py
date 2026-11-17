@@ -30,6 +30,7 @@ import streamlit as st
 import backtest_utils as bt
 import data_utils as du
 import eda_charts as eda
+import i18n
 import ml_enhance as ml
 import portfolio_charts as pcharts
 import portfolio_optimizer as po
@@ -39,28 +40,54 @@ import signals as sg
 import trade_rules as tr
 import ui_theme as ui
 import volatility as vb
+from i18n import T, fmt, tc, tdf
 
 # ML 模式（2026-11-16）：OFF / 收益預測 / 波動率預測。label → 內部 key。
+# label 係 widget 嘅穩定選項值（唔跟語言變），顯示文字由 ml_mode_label_text() 揀。
 ML_MODE_OFF = "關閉"
 ML_MODE_RETURN = "收益預測"
 ML_MODE_VOL = "波動率預測"
 ML_MODES: dict[str, str] = {ML_MODE_OFF: "off", ML_MODE_RETURN: "return", ML_MODE_VOL: "vol"}
 
-DISCLAIMER = (
-    "<b>免責聲明</b>：本應用程式為課程原型（course prototype），僅用於技術示範與學術討論，"
-    "<b>不構成任何投資建議、投資要約或買賣推薦</b>。所有價格、收益率與模型輸出均可能延遲、"
-    "不完整或包含誤差；歷史數據、樣本內回測與機器學習預測均不代表未來表現。任何實際投資"
-    "決策及其風險應由使用者自行判斷並承擔，如有需要請諮詢持牌專業人士。"
-)
 
-BACKTEST_NOTE = (
-    "**這不是嚴格的 walk-forward 回測**：推薦權重是用「整個樣本期」的歷史數據優化出來的，"
-    "再套回同一段歷史價格，存在樣本內前視偏誤（look-ahead bias），實際表現通常會比此曲線差。"
-    "此圖只用作說明組合的風險特徵，不能當作未來回報的預測。"
-)
+def ml_mode_label_text(label: str) -> str:
+    return T(label, {ML_MODE_OFF: "Off", ML_MODE_RETURN: "Return forecast", ML_MODE_VOL: "Volatility forecast"}[label])
+
+
+def disclaimer() -> str:
+    return T(
+        "<b>免責聲明</b>：本應用程式為課程原型（course prototype），僅用於技術示範與學術討論，"
+        "<b>不構成任何投資建議、投資要約或買賣推薦</b>。所有價格、收益率與模型輸出均可能延遲、"
+        "不完整或包含誤差；歷史數據、樣本內回測與機器學習預測均不代表未來表現。任何實際投資"
+        "決策及其風險應由使用者自行判斷並承擔，如有需要請諮詢持牌專業人士。",
+        "<b>Disclaimer</b>: This app is a course prototype for technical demonstration and academic "
+        "discussion only. <b>It does not constitute investment advice, an offer, or a recommendation to "
+        "buy or sell any security.</b> Prices, returns and model outputs may be delayed, incomplete or "
+        "inaccurate; historical data, in-sample backtests and machine-learning forecasts do not indicate "
+        "future performance. Any investment decision and its risks are solely your own; consult a "
+        "licensed professional where appropriate.",
+    )
+
+
+def backtest_note() -> str:
+    return T(
+        "**這不是嚴格的 walk-forward 回測**：推薦權重是用「整個樣本期」的歷史數據優化出來的，"
+        "再套回同一段歷史價格，存在樣本內前視偏誤（look-ahead bias），實際表現通常會比此曲線差。"
+        "此圖只用作說明組合的風險特徵，不能當作未來回報的預測。",
+        "**This is not a strict walk-forward backtest**: the recommended weights were optimised on the "
+        "*entire* sample and then applied back to the same price history, so the curve carries in-sample "
+        "look-ahead bias and real performance would usually be worse. Use it only to illustrate the "
+        "portfolio's risk profile, not as a forecast of future returns.",
+    )
+
+# 介面語言（側邊欄「語言」，key="lang"）：同主題開關一樣，撳返已揀嗰格會變 None，還原做上一個選擇。
+if st.session_state.get("lang") not in i18n.LANGS:
+    st.session_state["lang"] = st.session_state.get("_lang_last", i18n.DEFAULT_LANG_LABEL)
+st.session_state["_lang_last"] = st.session_state["lang"]
+i18n.set_lang(i18n.LANGS[st.session_state["lang"]])
 
 st.set_page_config(
-    page_title="港股 Robo-Advisor | 階段 3 ML 增強",
+    page_title=T("港股 Robo-Advisor | 階段 3 ML 增強", "HK Stock Robo-Advisor | Stage 3 ML Enhanced"),
     page_icon=":material/donut_large:",
     layout="wide",
 )
@@ -196,32 +223,52 @@ class SidebarConfig:
 # ---------------------------------------------------------------------------
 # 頁面骨架：頁面註冊表、共用數據、頁頭、空狀態、下一步
 # ---------------------------------------------------------------------------
-FLOW_STEPS = ["風險評估", "推薦組合", "歷史回測", "2025 實戰回測"]
+def flow_steps() -> list[str]:
+    return [T("風險評估", "Risk Assessment"), T("推薦組合", "Recommended Portfolio"),
+            T("歷史回測", "Historical Backtest"), T("2025 實戰回測", "2025 Live Backtest")]
+
+
 PAGES: dict[str, st.Page] = {}  # main() 每次 run 重新填：key → st.Page
 CTX: dict = {}                  # main() 每次 run 重新填：cfg / data / prices / returns / mean_returns / cov_matrix
+CANDLE_OPTIONS = {"紅升綠跌": "red_up", "綠升紅跌": "green_up"}  # label → eda.CANDLE_SCHEMES key
+CANDLE_EN = {"紅升綠跌": "Red up / green down", "綠升紅跌": "Green up / red down"}
 MA_OPTIONS = ["MA5", "MA10", "MA20", "MA30", "MA60", "MA120", "MA250"]
+# K 線週期：中文係穩定選項值（下游用嚟揀 resample 規則），英文只係顯示。
+PERIOD_EN = {"小時K": "Hourly", "日K": "Daily", "周K": "Weekly", "月K": "Monthly", "季K": "Quarterly", "年K": "Yearly"}
+
+
+def period_label(p: str) -> str:
+    return T(p, PERIOD_EN.get(p, p))
+
+
+def short_profile_name(profile: rp.RiskProfile) -> str:
+    """「保守型（Conservative）」→「保守型」；英文模式取 tc(name) 括號前嗰截。"""
+    return T(profile.name.split("（")[0], tc(profile.name).split("（")[0].split(" (")[0].strip())
 
 
 def page_header(title: str, subtitle_html: str, step: int | None = None) -> None:
     """每頁頂部：標題 + 全域狀態 pills；投資流程頁再加步驟條。subtitle_html 由呼叫方寫死。"""
     cfg, data, prices = CTX["cfg"], CTX["data"], CTX["prices"]
     profile_key = st.session_state.get("risk_profile_key")
-    source_label = {"json": "本地 JSON（yfinance）", "yfinance": "yfinance 即時"}.get(data.source, "模擬數據")
+    source_label = {
+        "json": T("本地 JSON（yfinance）", "Local JSON (yfinance)"),
+        "yfinance": T("yfinance 即時", "yfinance live"),
+    }.get(data.source, T("模擬數據", "Simulated data"))
     ui.page_head(
         title,
         subtitle_html,
         [
-            ("warn" if data.is_simulated else "ok", "數據", source_label),
-            ("info", "訓練期", f"{cfg.start[:4]}–{cfg.end[:4]}"),
-            ("info", "標的", str(prices.shape[1])),
+            ("warn" if data.is_simulated else "ok", T("數據", "Data"), source_label),
+            ("info", T("訓練期", "Training"), f"{cfg.start[:4]}–{cfg.end[:4]}"),
+            ("info", T("標的", "Assets"), str(prices.shape[1])),
             ("ok" if cfg.use_ml else "warn", "ML", "ON" if cfg.use_ml else "OFF"),
-            ("ok" if profile_key else "warn", "風險等級",
-             rp.profile_from_key(profile_key).name.split("（")[0] if profile_key else "未評估"),
-            ("info", "漲跌色", "紅升綠跌"),
+            ("ok" if profile_key else "warn", T("風險等級", "Risk profile"),
+             short_profile_name(rp.profile_from_key(profile_key)) if profile_key else T("未評估", "Not assessed")),
+            ("info", T("漲跌色", "Colours"), T("紅升綠跌", "Red up / green down")),
         ],
     )
     if step is not None:
-        ui.stepper(FLOW_STEPS, current=step, done=1 if st.session_state.get("assessment_done") else 0)
+        ui.stepper(flow_steps(), current=step, done=1 if st.session_state.get("assessment_done") else 0)
     render_data_source_banner(data)
 
 
@@ -229,9 +276,14 @@ def require_profile(what: str) -> rp.RiskProfile | None:
     """流程頁嘅前置條件：未做問卷就顯示空狀態 + 去問卷嘅連結。"""
     if st.session_state.get("assessment_done"):
         return rp.profile_from_key(st.session_state["risk_profile_key"])
-    ui.empty_state("先完成風險評估", f"{what}要用你嘅風險等級計算。8 條問題，大約 1 分鐘。")
+    ui.empty_state(
+        T("先完成風險評估", "Complete the risk assessment first"),
+        T(f"{what}要用你嘅風險等級計算。8 條問題，大約 1 分鐘。",
+          f"{what} is calculated from your risk profile. 8 questions, about 1 minute."),
+    )
     _, mid, _ = st.columns([1, 1, 1])
-    mid.page_link(PAGES["assess"], label="開始風險評估", icon=":material/arrow_forward:", width="stretch")
+    mid.page_link(PAGES["assess"], label=T("開始風險評估", "Start risk assessment"),
+                  icon=":material/arrow_forward:", width="stretch")
     return None
 
 
@@ -292,49 +344,62 @@ def render_trade_table(
 ) -> None:
     """交易記錄：日期 / 資產 / 方向篩選 + 表格 + 小計（歷史回測同 2025 回測共用）。"""
     f1, f2, f3, f4 = st.columns([1.0, 1.0, 1.5, 1.0])
-    start_filter = f1.date_input("開始日期", value=pd.to_datetime(start).date(), key=f"{key}_start_filter")
-    end_filter = f2.date_input("結束日期", value=pd.to_datetime(end).date(), key=f"{key}_end_filter")
+    start_filter = f1.date_input(T("開始日期", "Start date"), value=pd.to_datetime(start).date(), key=f"{key}_start_filter")
+    end_filter = f2.date_input(T("結束日期", "End date"), value=pd.to_datetime(end).date(), key=f"{key}_end_filter")
     ticker_filter = f3.multiselect(
-        "資產", options=tickers, default=[], key=f"{key}_ticker_filter",
-        format_func=lambda t: f"{t} {du.ASSET_UNIVERSE.get(t, '')}".strip(), placeholder="全部資產",
+        T("資產", "Assets"), options=tickers, default=[], key=f"{key}_ticker_filter",
+        format_func=lambda t: f"{t} {tc(du.ASSET_UNIVERSE.get(t, ''))}".strip(),
+        placeholder=T("全部資產", "All assets"),
     )
-    side_filter = f4.multiselect("方向", options=["BUY", "SELL"], default=[], key=f"{key}_side_filter",
-                                 placeholder="全部方向")
+    side_filter = f4.multiselect(T("方向", "Side"), options=["BUY", "SELL"], default=[], key=f"{key}_side_filter",
+                                 placeholder=T("全部方向", "All sides"))
     filtered = bt.filter_trades(
         trades, start=start_filter.isoformat(), end=end_filter.isoformat(),
         tickers=ticker_filter or None, sides=side_filter or None,
     )
     if filtered.empty:
-        st.info("沒有符合篩選條件的交易記錄。")
+        st.info(T("沒有符合篩選條件的交易記錄。", "No trades match the current filters."))
         return
-    display = filtered.rename(columns=bt.trade_display_columns())
+    display = tdf(filtered.rename(columns=bt.trade_display_columns()))
     if date_only:
-        display["日期"] = pd.to_datetime(display["日期"]).dt.strftime("%Y-%m-%d")
-    formats = {"價格": "{:,.3f}" if date_only else "{:,.2f}", "股數": "{:,.0f}", "成交金額": "{:,.2f}", "手續費": "{:,.2f}"}
+        display[tc("日期")] = pd.to_datetime(display[tc("日期")]).dt.strftime("%Y-%m-%d")
+    formats = fmt({"價格": "{:,.3f}" if date_only else "{:,.2f}", "股數": "{:,.0f}", "成交金額": "{:,.2f}", "手續費": "{:,.2f}"})
     styler = display.style.format({k: v for k, v in formats.items() if k in display.columns})
     if style_rows:
         styler = styler.apply(_trade_row_background, axis=1)
     st.dataframe(styler, hide_index=True, height=420)
-    fee_text = f"、手續費 {float(filtered['fee'].sum()):,.2f} HKD" if "fee" in filtered.columns else ""
-    st.caption(
+    fee_text = (T(f"、手續費 {float(filtered['fee'].sum()):,.2f} HKD", f", fees {float(filtered['fee'].sum()):,.2f} HKD")
+                if "fee" in filtered.columns else "")
+    st.caption(T(
         f"符合條件 {len(filtered)} 筆（全部 {len(trades)} 筆）；"
-        f"成交金額合計 {float(filtered['amount'].sum()):,.2f} HKD{fee_text}。"
-    )
+        f"成交金額合計 {float(filtered['amount'].sum()):,.2f} HKD{fee_text}。",
+        f"{len(filtered)} matching trades (of {len(trades)}); "
+        f"total traded value {float(filtered['amount'].sum()):,.2f} HKD{fee_text}.",
+    ))
 
 
 def kline_controls(prefix: str, tickers: list[str], periods: list[str], default_period: str):
-    """K 線圖控制列（市場數據頁同 2025 回測頁共用）。回傳 (股票, 週期, 均線, BOLL, MACD)。"""
-    c1, c2 = st.columns([1, 1.5])
-    ticker = c1.selectbox("股票", options=tickers, index=0, key=f"{prefix}_ticker",
-                          format_func=lambda c: f"{c} {du.ASSET_UNIVERSE.get(c, '')}")
+    """K 線圖控制列（市場數據頁同 2025 回測頁共用）。回傳 (股票, 週期, 均線, BOLL, MACD, 蠟燭配色)。"""
+    c1, c2, c6 = st.columns([1, 1.5, 0.9])
+    ticker = c1.selectbox(T("股票", "Stock"), options=tickers, index=0, key=f"{prefix}_ticker",
+                          format_func=lambda c: f"{c} {tc(du.ASSET_UNIVERSE.get(c, ''))}")
     with c2:
-        freq = st.segmented_control("週期", periods, default=default_period, key=f"{prefix}_freq") or default_period
+        freq = st.segmented_control(T("週期", "Period"), periods, default=default_period, key=f"{prefix}_freq",
+                                    format_func=period_label) or default_period
+    with c6:
+        candle = st.segmented_control(
+            T("蠟燭顏色", "Candle colours"), list(CANDLE_OPTIONS), default="紅升綠跌", key=f"{prefix}_candle",
+            format_func=lambda c: T(c, CANDLE_EN[c]),
+            help=T("紅升綠跌：港股／A 股慣例。綠升紅跌：歐美慣例。",
+                   "Red up / green down: Hong Kong / China A-share convention. "
+                   "Green up / red down: US / European convention."),
+        ) or "紅升綠跌"
     c3, c4, c5 = st.columns([3, 1, 1], vertical_alignment="bottom")
     with c3:
-        mas = st.pills("均線", MA_OPTIONS, selection_mode="multi", default=["MA5", "MA10", "MA20"], key=f"{prefix}_ma")
+        mas = st.pills(T("均線", "Moving averages"), MA_OPTIONS, selection_mode="multi", default=["MA5", "MA10", "MA20"], key=f"{prefix}_ma")
     boll = c4.toggle("BOLL (20, 2σ)", value=False, key=f"{prefix}_boll")
     macd = c5.toggle("MACD (12, 26, 9)", value=False, key=f"{prefix}_macd")
-    return ticker, freq, tuple(mas or ()), boll, macd
+    return ticker, freq, tuple(mas or ()), boll, macd, CANDLE_OPTIONS[candle]
 
 
 # ---------------------------------------------------------------------------
@@ -354,72 +419,88 @@ def reset_assessment() -> None:
 def render_sidebar() -> SidebarConfig:
     with st.sidebar:
         ui.sidebar_brand("HK Robo-Advisor", "COM3115 · FinTech Project")
-        st.segmented_control("介面主題", list(ui.MODES), key="ui_mode", width="stretch")
+        st.segmented_control(
+            T("介面主題", "Theme"), list(ui.MODES), key="ui_mode", width="stretch",
+            format_func=lambda m: T(m, m.replace("白色", "Light").replace("黑色", "Dark")),
+        )
+        st.segmented_control("語言 / Language", list(i18n.LANGS), key="lang", width="stretch")
 
-        ui.side_label("數據與模型")
+        ui.side_label(T("數據與模型", "Data & model"))
         force_mock = st.checkbox(
-            "強制使用模擬數據（Mock）",
+            T("強制使用模擬數據（Mock）", "Force simulated data (mock)"),
             value=False,
-            help="勾選後完全不下載網絡數據，改用固定隨機種子（seed=42）生成的模擬價格。",
+            help=T("勾選後完全不下載網絡數據，改用固定隨機種子（seed=42）生成的模擬價格。",
+                   "When ticked, no market data is downloaded; simulated prices from a fixed random seed (seed=42) are used instead."),
         )
         # 2026-11-16：ML 由「單一 checkbox」改為三個模式。
         # 收益預測版保留（誠實報告 R² −0.07），新增波動率預測版（walk-forward R² +0.04，勝 naive）。
         ml_mode_label = st.segmented_control(
-            "ML 模式",
+            T("ML 模式", "ML mode"),
             list(ML_MODES),
             default=st.session_state.get("_ml_mode_last", ML_MODE_OFF),
             key="ml_mode",
             width="stretch",
-            help="OFF：只用歷史平均收益。\n"
-                 "收益預測：RandomForest 預測未來 5 日收益（×50 年化）當 μ——實測樣本外 R² −0.07。\n"
-                 "波動率預測：HAR-RV 預測未來 5 日波動，重組協方差矩陣——walk-forward R² +0.04（勝 naive）。",
+            format_func=ml_mode_label_text,
+            help=T("OFF：只用歷史平均收益。\n"
+                   "收益預測：RandomForest 預測未來 5 日收益（×50 年化）當 μ——實測樣本外 R² −0.07。\n"
+                   "波動率預測：HAR-RV 預測未來 5 日波動，重組協方差矩陣——walk-forward R² +0.04（勝 naive）。",
+                   "Off: historical mean returns only.\n"
+                   "Return forecast: RandomForest predicts 5-day forward returns (×50 annualised) as μ — "
+                   "out-of-sample R² −0.07.\n"
+                   "Volatility forecast: HAR-RV predicts 5-day forward volatility to rebuild the covariance "
+                   "matrix — walk-forward R² +0.04 (beats naive)."),
         ) or st.session_state.get("_ml_mode_last", ML_MODE_OFF)
         st.session_state["_ml_mode_last"] = ml_mode_label
         ml_mode = ML_MODES[ml_mode_label]
         use_ml = ml_mode == "return"
         if ml_mode == "return":
-            st.caption(":material/warning: 收益 ML 樣本外 R² 為負（−0.07），只作對照，不建議用來落單。")
+            st.caption(T(":material/warning: 收益 ML 樣本外 R² 為負（−0.07），只作對照，不建議用來落單。",
+                         ":material/warning: Return ML has a negative out-of-sample R² (−0.07); "
+                         "shown for comparison only, not for placing orders."))
         elif ml_mode == "vol":
-            st.caption(":material/check_circle: 波動率 ML 有真實樣本外預測力（R² +0.04，QLIKE 勝 naive 8/10）。")
+            st.caption(T(":material/check_circle: 波動率 ML 有真實樣本外預測力（R² +0.04，QLIKE 勝 naive 8/10）。",
+                         ":material/check_circle: Volatility ML has genuine out-of-sample skill "
+                         "(R² +0.04, beats naive on QLIKE 8/10)."))
 
         if st.session_state.get("assessment_done"):
             profile = rp.profile_from_key(st.session_state["risk_profile_key"])
-            ui.side_label("我的風險等級")
+            ui.side_label(T("我的風險等級", "My risk profile"))
             ui.info_card(
-                profile.name,
+                tc(profile.name),
                 [
-                    ("目標函數", po.OBJECTIVE_LABELS.get(profile.objective, profile.objective)),
-                    ("單資產上限", f"{profile.max_weight:.0%}"),
+                    (T("目標函數", "Objective"), tc(po.OBJECTIVE_LABELS.get(profile.objective, profile.objective))),
+                    (T("單資產上限", "Single-asset cap"), f"{profile.max_weight:.0%}"),
                 ],
             )
-            if st.button("重新填寫風險問卷", icon=":material/restart_alt:", width="stretch"):
+            if st.button(T("重新填寫風險問卷", "Retake risk questionnaire"), icon=":material/restart_alt:", width="stretch"):
                 reset_assessment()
                 st.switch_page(PAGES["assess"])
 
         # V2: 日期 / 資金 / 再平衡已鎖定（2026-11-11 使用者鎖定），只顯示唔可以改，所以收埋喺 expander。
         # 訓練期 2020-01-01 → 2024-12-31，2025 年只作測試（見 backtest_2025.py）。
-        ui.side_label("模擬假設")
-        with st.expander("已鎖定嘅設定", icon=":material/lock:"):
+        ui.side_label(T("模擬假設", "Simulation assumptions"))
+        with st.expander(T("已鎖定嘅設定", "Locked settings"), icon=":material/lock:"):
             ui.info_card(
-                "數據期間",
+                T("數據期間", "Data period"),
                 [
-                    ("起始日期", du.DEFAULT_START),
-                    ("結束日期", du.DEFAULT_END),
-                    ("2025 年數據", "只作樣本外測試"),
+                    (T("起始日期", "Start date"), du.DEFAULT_START),
+                    (T("結束日期", "End date"), du.DEFAULT_END),
+                    (T("2025 年數據", "2025 data"), T("只作樣本外測試", "Out-of-sample test only")),
                 ],
             )
             ui.info_card(
-                "交易模擬",
+                T("交易模擬", "Trading simulation"),
                 [
-                    ("初始資金", "HK$1,000,000"),
-                    ("再平衡", "每日（收市檢查）"),
-                    ("手續費", "$0（唔計交易成本）"),
-                    ("交易觸發", "BOLL + 葛蘭碧訊號"),
-                    ("2025 回測成交時點", "開市首個小時 bar（每交易日最多一次）"),
+                    (T("初始資金", "Initial capital"), "HK$1,000,000"),
+                    (T("再平衡", "Rebalance"), T("每日（收市檢查）", "Daily (checked at close)")),
+                    (T("手續費", "Fees"), T("$0（唔計交易成本）", "$0 (no transaction costs)")),
+                    (T("交易觸發", "Trade trigger"), T("BOLL + 葛蘭碧訊號", "Bollinger + Granville signals")),
+                    (T("2025 回測成交時點", "2025 backtest execution"),
+                     T("每日收市（15:30，每交易日最多一次）", "Daily close (15:30, at most once per trading day)")),
                 ],
             )
 
-        if st.button("清除快取並重新下載", icon=":material/refresh:", width="stretch", type="tertiary"):
+        if st.button(T("清除快取並重新下載", "Clear cache and re-download"), icon=":material/refresh:", width="stretch", type="tertiary"):
             st.cache_data.clear()
             st.rerun()
 
@@ -441,13 +522,15 @@ def render_sidebar() -> SidebarConfig:
 def render_data_source_banner(data: du.MarketData) -> None:
     if data.is_simulated:
         st.warning(
-            "**目前顯示的是模擬數據（Simulated / Mock Data），不是真實市場價格。** "
-            "所有圖表、權重與指標僅用於驗證程式邏輯，不能解讀為任何真實回報。",
+            T("**目前顯示的是模擬數據（Simulated / Mock Data），不是真實市場價格。** "
+              "所有圖表、權重與指標僅用於驗證程式邏輯，不能解讀為任何真實回報。",
+              "**You are viewing simulated (mock) data, not real market prices.** "
+              "All charts, weights and metrics only verify the program logic and must not be read as real returns."),
             icon=":material/warning:",
         )
     if data.source != "json":  # JSON 嘅來源說明放喺「市場數據」頁；其他來源可能帶警告，照顯示
         for message in data.messages:
-            st.caption(f"• {message}")
+            st.caption(f"• {tc(message)}")
 
 
 # ---------------------------------------------------------------------------
@@ -491,14 +574,47 @@ QUESTION_SHORT_LABELS: dict[str, str] = {
 }
 
 
-def _question_short_options(question: rp.Question) -> list[str]:
-    """把完整選項文字轉成橫向 radio 用的短標籤。"""
-    return [QUESTION_SHORT_LABELS.get(label, label) for label, _ in question.options]
+# 英文短標籤：同樣以完整中文選項做 key（中文短標籤有重複，例如兩個「>30%」）。
+QUESTION_SHORT_LABELS_EN: dict[str, str] = {
+    "資本保障：旨在保障本金，爭取穩定但較低的回報": "Capital preservation",
+    "收益：旨在收取定期收益（利息／股息），本金輕微波動可接受": "Regular income",
+    "平衡增長：旨在平衡收益與增長，中等波動可接受": "Balanced growth",
+    "進取型增長：旨在透過投資以爭取最高總回報，投資可能包括槓桿及複雜／非傳統產品": "Aggressive growth",
+    "少於 1 年": "<1 yr",
+    "1 – 3 年": "1–3 yrs",
+    "3 – 5 年": "3–5 yrs",
+    "5 年以上": "5+ yrs",
+    "1 年或以下": "≤1 yr",
+    "3 年或以下": "≤3 yrs",
+    "5 年或以下": "≤5 yrs",
+    "10 年或以下": "≤10 yrs",
+    "10% 或以下": "≤10%",
+    "10% 至 20%": "10–20%",
+    "20% 至 30%": "20–30%",
+    "超過 30%": ">30%",
+    "少於 3 個月": "<3 mo",
+    "3 至 <6 個月": "3–6 mo",
+    "6 至 <12 個月": "6–12 mo",
+    "12 個月或以上": "≥12 mo",
+    "完全沒有投資經驗": "None",
+    "少於 2 年，主要買過基金或定期存款": "<2 yrs",
+    "2 – 5 年，自己選股或買賣 ETF": "2–5 yrs",
+    "5 年以上，熟悉股票、ETF、債券等多種資產": "5+ yrs experience",
+    "最多只能接受 5% 的下跌": "≤5%",
+    "最多能接受 15% 的下跌": "≤15%",
+    "最多能接受 30% 的下跌": "≤30%",
+    "30% 以上的下跌也可以接受": ">30%",
+    "立即全部賣出，避免繼續虧損": "Sell all",
+    "賣出一部分，降低風險": "Sell some",
+    "繼續持有，觀察一段時間": "Hold",
+    "趁低加碼買入": "Buy more",
+}
 
 
-def _question_score_map(question: rp.Question) -> dict[str, int]:
-    """短標籤 -> 分數（分數仍以 risk_profile.QUESTIONS 為唯一真實來源）。"""
-    return {QUESTION_SHORT_LABELS.get(label, label): score for label, score in question.options}
+def _question_short_label(question: rp.Question, index: int) -> str:
+    """選項 index → 橫向 radio 用的短標籤（session 存 index，唔存文字，轉語言唔會失效）。"""
+    label = question.options[index][0]
+    return T(QUESTION_SHORT_LABELS.get(label, label), QUESTION_SHORT_LABELS_EN.get(label, tc(label)))
 
 
 def render_questionnaire() -> None:
@@ -510,22 +626,27 @@ def render_questionnaire() -> None:
             for column, question_index in zip(columns, row):
                 question = rp.QUESTIONS[question_index]
                 with column, st.container(border=True, key=f"qcard_{question_index + 1}"):
-                    ui.question_label(question_index + 1, question.text)
+                    ui.question_label(question_index + 1, tc(question.text))
                     st.radio(
                         f"Q{question_index + 1}",
-                        options=_question_short_options(question),
+                        options=list(range(len(question.options))),
+                        format_func=lambda i, q=question: _question_short_label(q, i),
                         index=None,
                         key=f"q_{question.key}",
                         horizontal=True,
                         label_visibility="collapsed",
-                        help=question.help,
+                        help=tc(question.help),
                     )
 
-        submitted = st.form_submit_button("提交問卷並生成推薦組合", type="primary", icon=":material/check:")
+        submitted = st.form_submit_button(
+            T("提交問卷並生成推薦組合", "Submit and generate portfolio"), type="primary", icon=":material/check:",
+        )
 
     # V2: 唔顯示分數 / 分數區間。分數只係內部用嚟分檔，唔想用家由分數
     # 反推邊個分數區間對應邊個風險等級。
-    st.caption("分檔由系統內部決定，只會顯示結果風險等級，唔會顯示分數或分數區間。")
+    st.caption(T("分檔由系統內部決定，只會顯示結果風險等級，唔會顯示分數或分數區間。",
+                 "Profiles are assigned internally; only the resulting risk profile is shown, "
+                 "never the score or score bands."))
 
     if not submitted:
         return
@@ -534,7 +655,8 @@ def render_questionnaire() -> None:
     for question in rp.QUESTIONS:
         selected = st.session_state.get(f"q_{question.key}")
         selections[question.key] = (
-            None if selected is None else _question_score_map(question).get(selected)
+            question.options[selected][1]
+            if isinstance(selected, int) and 0 <= selected < len(question.options) else None
         )
 
     unanswered = [
@@ -543,7 +665,8 @@ def render_questionnaire() -> None:
         if selections[question.key] is None
     ]
     if unanswered:
-        st.error("請先回答所有題目再提交。未作答：" + "、".join(f"Q{index}" for index in unanswered))
+        st.error(T("請先回答所有題目再提交。未作答：", "Please answer every question before submitting. Unanswered: ")
+                 + T("、", ", ").join(f"Q{index}" for index in unanswered))
         return
 
     score = rp.total_score({k: v for k, v in selections.items() if v is not None})
@@ -564,78 +687,97 @@ def render_ml_section(
     profile: rp.RiskProfile,
 ) -> None:
     """ML 預測收益增強區塊：收益對比、RMSE、fallback、組合差異。"""
-    ui.section("ML 預測收益增強", "RandomForest")
-    st.caption(
+    ui.section(T("ML 預測收益增強", "ML return enhancement"), "RandomForest")
+    st.caption(T(
         "特徵：lag returns 1/2/3/5/10/20、MA5/MA20 比率、20 日滾動波動、RSI14；"
         "target：未來 5 日收益（shift(-5)）；模型：RandomForestRegressor"
         f"(n_estimators={ml.N_ESTIMATORS}, max_depth={ml.MAX_DEPTH}, "
         f"random_state={ml.RANDOM_STATE})；按時間 80/20 切分訓練／測試（不 shuffle）；"
-        f"年化換算：pred_5d × {du.TRADING_DAYS}/{predictions.horizon} = ×{ml.ANNUALISE_FACTOR:.0f}。"
-    )
+        f"年化換算：pred_5d × {du.TRADING_DAYS}/{predictions.horizon} = ×{ml.ANNUALISE_FACTOR:.0f}。",
+        "Features: lag returns 1/2/3/5/10/20, MA5/MA20 ratio, 20-day rolling volatility, RSI14; "
+        "target: 5-day forward return (shift(-5)); model: RandomForestRegressor"
+        f"(n_estimators={ml.N_ESTIMATORS}, max_depth={ml.MAX_DEPTH}, "
+        f"random_state={ml.RANDOM_STATE}); chronological 80/20 train/test split (no shuffle); "
+        f"annualisation: pred_5d × {du.TRADING_DAYS}/{predictions.horizon} = ×{ml.ANNUALISE_FACTOR:.0f}.",
+    ))
 
     if predictions.has_fallback:
         st.warning(
-            f"**Fallback**：以下 {len(predictions.fallback)} 隻股票樣本不足或訓練失敗，"
-            "已回退到歷史年化平均收益（表格中 ML 年化預測 = 歷史值）："
-            + "、".join(predictions.fallback),
+            T(f"**Fallback**：以下 {len(predictions.fallback)} 隻股票樣本不足或訓練失敗，"
+              "已回退到歷史年化平均收益（表格中 ML 年化預測 = 歷史值）：",
+              f"**Fallback**: the following {len(predictions.fallback)} stocks had too few samples or failed "
+              "to train and fall back to the historical annualised mean return (ML forecast = historical in the table): ")
+            + T("、", ", ").join(predictions.fallback),
             icon=":material/warning:",
         )
 
     c1, c2, c3 = st.columns(3)
-    c1.metric("測試集 RMSE（5 日收益尺度）", f"{predictions.mean_rmse:.2%}" if np.isfinite(predictions.mean_rmse) else "N/A")
-    c2.metric("測試集平均 R²", f"{predictions.mean_r2:.3f}" if np.isfinite(predictions.mean_r2) else "N/A")
-    c3.metric("使用 RF 的標的數", f"{len(predictions.used_ml)} / {len(predictions.detail)}")
+    c1.metric(T("測試集 RMSE（5 日收益尺度）", "Test RMSE (5-day return scale)"),
+              f"{predictions.mean_rmse:.2%}" if np.isfinite(predictions.mean_rmse) else "N/A")
+    c2.metric(T("測試集平均 R²", "Mean test R²"), f"{predictions.mean_r2:.3f}" if np.isfinite(predictions.mean_r2) else "N/A")
+    c3.metric(T("使用 RF 的標的數", "Assets using RF"), f"{len(predictions.used_ml)} / {len(predictions.detail)}")
 
-    st.markdown("**ML 年化預期收益 vs 歷史年化收益**")
+    st.markdown(T("**ML 年化預期收益 vs 歷史年化收益**", "**ML annualised expected return vs historical annualised return**"))
     table = ml.compare_with_history(predictions.annual_returns, history_returns)
     st.dataframe(
-        table.style.format(
-            {
+        tdf(table).style.format(
+            fmt({
                 "歷史年化收益": "{:.2%}",
                 "ML 年化預測": "{:.2%}",
                 "差異（ML − 歷史）": "{:+.2%}",
-            },
+            }),
             na_rep="—",
-        ).background_gradient(subset=["差異（ML − 歷史）"], cmap="RdYlGn"),
+        ).background_gradient(subset=[tc("差異（ML − 歷史）")], cmap="RdYlGn"),
         height=390,
     )
     fig = pcharts.ml_vs_history_chart(history_returns, predictions.annual_returns)
     st.pyplot(fig)
     plt.close(fig)
-    st.caption(
+    st.caption(T(
         "「差異」= ML 年化預測 − 歷史年化收益。5 日預測已截尾到 ±1.2%"
         "（年化 ±60%），原始預測見診斷表「ML 5 日預測（原始）」欄；"
-        "把 5 日預測乘以 50 倍年化，會同時把模型的估計誤差放大 50 倍。"
-    )
+        "把 5 日預測乘以 50 倍年化，會同時把模型的估計誤差放大 50 倍。",
+        "\"Difference\" = ML annualised forecast − historical annualised return. 5-day forecasts are clipped "
+        "to ±1.2% (±60% annualised); see the raw 5-day forecast column in the diagnostics table. "
+        "Multiplying a 5-day forecast by 50 to annualise also magnifies the model's estimation error 50×.",
+    ))
 
-    with st.expander("每隻股票的預測診斷（5 日收益尺度）", icon=":material/biotech:"):
+    with st.expander(T("每隻股票的預測診斷（5 日收益尺度）", "Per-stock forecast diagnostics (5-day return scale)"),
+                     icon=":material/biotech:"):
         st.dataframe(
-            predictions.detail.style.format(
-                {
+            tdf(predictions.detail).style.format(
+                fmt({
                     "ML 5 日預測": "{:.2%}",
                     "ML 年化預測": "{:.2%}",
                     "測試集 RMSE (5 日)": "{:.2%}",
                     "測試集 R²": "{:.3f}",
-                },
+                }),
                 na_rep="—",
             ),
             height=400,
         )
-        st.caption(
+        st.caption(T(
             "RMSE 的單位是「5 日收益」（例如 4.22% 代表平均預測誤差約 4.2 個百分點）；"
             "R² 接近 0 或為負，代表模型在測試集上不比「直接猜平均值」好——這是日線特徵預測"
-            "短期收益的常見結果，也是本原型要誠實呈現的重點。"
-        )
+            "短期收益的常見結果，也是本原型要誠實呈現的重點。",
+            "RMSE is in units of 5-day return (e.g. 4.22% means an average forecast error of about 4.2 pp). "
+            "An R² near 0 or negative means the model does no better than guessing the mean on the test set — "
+            "a common result when forecasting short-term returns from daily features, and one this prototype "
+            "reports honestly.",
+        ))
 
-    with st.expander("特徵重要性（所有股票的平均）", icon=":material/bar_chart:"):
+    with st.expander(T("特徵重要性（所有股票的平均）", "Feature importance (average across stocks)"),
+                     icon=":material/bar_chart:"):
         importance = ml.feature_importance_table(predictions)
         st.dataframe(
-            importance.style.format({"平均特徵重要性": "{:.3f}"}, na_rep="—"),
+            tdf(importance).style.format(fmt({"平均特徵重要性": "{:.3f}"}), na_rep="—"),
             hide_index=True,
         )
-        st.caption("特徵重要性高只代表模型「用了它」，不代表它真的能預測未來收益。")
+        st.caption(T("特徵重要性高只代表模型「用了它」，不代表它真的能預測未來收益。",
+                     "High importance only means the model *used* a feature, not that it truly predicts future returns."))
 
-    st.markdown(f"**同一風險等級（{profile.name}）下：歷史收益版 vs ML 收益版**")
+    st.markdown(T(f"**同一風險等級（{profile.name}）下：歷史收益版 vs ML 收益版**",
+                  f"**Same risk profile ({tc(profile.name)}): historical-return vs ML-return portfolio**"))
     comparison = ml.portfolio_comparison(
         history_returns,
         predictions.annual_returns,
@@ -644,13 +786,13 @@ def render_ml_section(
         profile.max_weight,
     )
     st.dataframe(
-        comparison.style.format(
-            {
+        tdf(comparison).style.format(
+            fmt({
                 "預期年化收益": "{:.2%}",
                 "年化波動": "{:.2%}",
                 "Sharpe": "{:.2f}",
                 "最大單一權重": "{:.1%}",
-            }
+            })
         ),
         hide_index=True,
     )
@@ -662,23 +804,27 @@ def render_ml_section(
         profile.objective,
         profile.max_weight,
     )
-    st.markdown("**權重差異**")
+    st.markdown(T("**權重差異**", "**Weight differences**"))
     st.dataframe(
-        weights_comparison.style.format(
-            {
+        tdf(weights_comparison).style.format(
+            fmt({
                 "歷史收益版權重": "{:.2%}",
                 "ML 收益版權重": "{:.2%}",
                 "差異（百分點）": "{:+.2f}",
-            },
+            }),
             na_rep="—",
         ),
         height=340,
     )
 
     ui.note(
-        "**ML 僅作課程原型**：日線技術特徵對 5 日收益的解釋力通常極低（測試集 R² 常接近 0 或為負），"
-        "5 日預測 × 50 的年化近似會同時放大噪聲；同一模型在不同時間窗口可能給出方向相反的預測。"
-        "ML 版組合的「預期收益」只是模型輸出，不代表能實現的回報，**不構成任何投資建議**。",
+        T("**ML 僅作課程原型**：日線技術特徵對 5 日收益的解釋力通常極低（測試集 R² 常接近 0 或為負），"
+          "5 日預測 × 50 的年化近似會同時放大噪聲；同一模型在不同時間窗口可能給出方向相反的預測。"
+          "ML 版組合的「預期收益」只是模型輸出，不代表能實現的回報，**不構成任何投資建議**。",
+          "**ML is a course prototype only**: daily technical features usually explain very little of 5-day "
+          "returns (test R² is often near 0 or negative), and annualising a 5-day forecast ×50 amplifies the "
+          "noise; the same model can flip direction across time windows. The ML portfolio's \"expected return\" "
+          "is just model output, not an achievable return, and **does not constitute investment advice**."),
         "caution",
     )
 
@@ -716,71 +862,91 @@ def render_result(
     with st.container(border=True):
         left, right = st.columns([2.3, 1], vertical_alignment="center")
         with left:
-            ui.section(profile.name, "你的風險等級")
-            st.markdown(f"**{profile.headline}**")
-            st.markdown(profile.strategy)
-            st.caption(f":material/flag: {profile.risk_note}")
+            ui.section(tc(profile.name), T("你的風險等級", "Your risk profile"))
+            st.markdown(f"**{tc(profile.headline)}**")
+            st.markdown(tc(profile.strategy))
+            st.caption(f":material/flag: {tc(profile.risk_note)}")
         with right:
             ui.info_card(
-                "優化設定",
+                T("優化設定", "Optimisation settings"),
                 [
-                    ("目標函數", po.OBJECTIVE_LABELS.get(profile.objective, profile.objective)),
-                    ("單資產上限", f"{profile.max_weight:.0%}"),
-                    ("收益估計", "ML（RandomForest）" if using_ml else "歷史年化平均"),
-                    ("風險估計", "HAR 預測波動（ML）" if vol_forecast is not None else "歷史協方差"),
+                    (T("目標函數", "Objective"), tc(po.OBJECTIVE_LABELS.get(profile.objective, profile.objective))),
+                    (T("單資產上限", "Single-asset cap"), f"{profile.max_weight:.0%}"),
+                    (T("收益估計", "Return estimate"),
+                     T("ML（RandomForest）", "ML (RandomForest)") if using_ml else T("歷史年化平均", "Historical annualised mean")),
+                    (T("風險估計", "Risk estimate"),
+                     T("HAR 預測波動（ML）", "HAR forecast volatility (ML)") if vol_forecast is not None
+                     else T("歷史協方差", "Historical covariance")),
                 ],
             )
 
     if using_ml:
-        ui.note(
+        ui.note(T(
             "目前使用 **ML 預測收益（RandomForest）** 作為 Markowitz 的 expected returns；"
-            "協方差矩陣仍用歷史日收益率估計。取消側邊欄勾選即可切回歷史平均收益版本。"
-        )
+            "協方差矩陣仍用歷史日收益率估計。取消側邊欄勾選即可切回歷史平均收益版本。",
+            "Currently using **ML-forecast returns (RandomForest)** as the Markowitz expected returns; "
+            "the covariance matrix is still estimated from historical daily returns. Switch ML mode off in the "
+            "sidebar to return to the historical-mean version.",
+        ))
     if vol_forecast is not None:
         _pf = vb.portfolio_forecast_vol(result.weights, used_cov)
-        ui.note(
+        ui.note(T(
             f"目前使用 **HAR-RV 預測波動**重組協方差矩陣（Σ = D R D，R 用歷史相關性、"
             f"D 用未來 5 日波動預測）。組合預測年化波動 **{_pf:.2%}**，"
             f"歷史協方差版本係 {performance['annual_volatility']:.2%}。\n\n"
             f"walk-forward 樣本外：HAR 平均 R² {vol_forecast.oos_mean_r2:+.3f}"
             f"（naive {vol_forecast.oos_mean_r2_naive:+.3f}），"
             f"QLIKE 勝 naive {vol_forecast.beats_naive_count}/{vol_forecast.n_tickers} 隻。"
-            f"μ 冇改——仍然係歷史平均，所以回報差異完全來自風險估計。"
-        )
+            f"μ 冇改——仍然係歷史平均，所以回報差異完全來自風險估計。",
+            f"Currently using **HAR-RV forecast volatility** to rebuild the covariance matrix (Σ = D R D, with R "
+            f"the historical correlations and D the 5-day forward volatility forecasts). Forecast portfolio "
+            f"volatility is **{_pf:.2%}** vs {performance['annual_volatility']:.2%} with historical covariance.\n\n"
+            f"Walk-forward out-of-sample: HAR mean R² {vol_forecast.oos_mean_r2:+.3f}"
+            f" (naive {vol_forecast.oos_mean_r2_naive:+.3f}); "
+            f"beats naive on QLIKE for {vol_forecast.beats_naive_count}/{vol_forecast.n_tickers} stocks. "
+            f"μ is unchanged — still the historical mean — so any return difference comes purely from the risk estimate.",
+        ))
     for note in result.notes:
-        st.warning(note)
+        st.warning(tc(note))
 
     # --- 組合指標 ---
-    ui.section("組合指標", "樣本內 · 2020–2024")
+    ui.section(T("組合指標", "Portfolio metrics"), T("樣本內 · 2020–2024", "In-sample · 2020–2024"))
     kpis([
-        ("預期年化收益", f"{performance['annual_return']:.2%}"),
-        ("年化波動", f"{performance['annual_volatility']:.2%}"),
+        (T("預期年化收益", "Expected annual return"), f"{performance['annual_return']:.2%}"),
+        (T("年化波動", "Annual volatility"), f"{performance['annual_volatility']:.2%}"),
         ("Sharpe", sharpe_text),
-        ("樣本內最大回撤", f"{mdd:.2%}"),
+        (T("樣本內最大回撤", "In-sample max drawdown"), f"{mdd:.2%}"),
     ])
-    st.caption(
+    st.caption(T(
         ("「預期年化收益」= 各資產 **ML 預測年化收益** × 推薦權重；" if using_ml
          else "「預期年化收益」= 各資產歷史年化平均收益 × 推薦權重；")
         + f"Sharpe = (預期收益 − 無風險利率 {du.RISK_FREE_RATE:.0%}) ÷ 年化波動；"
-        "「樣本內最大回撤」= 以固定權重回溯同一段歷史價格的最大淨值跌幅，屬樣本內數字。"
-    )
+        "「樣本內最大回撤」= 以固定權重回溯同一段歷史價格的最大淨值跌幅，屬樣本內數字。",
+        ("\"Expected annual return\" = each asset's **ML-forecast annual return** × recommended weight; " if using_ml
+         else "\"Expected annual return\" = each asset's historical annualised mean return × recommended weight; ")
+        + f"Sharpe = (expected return − risk-free rate {du.RISK_FREE_RATE:.0%}) ÷ annual volatility; "
+        "\"In-sample max drawdown\" = the largest peak-to-trough fall when the fixed weights are replayed over "
+        "the same price history (an in-sample figure).",
+    ))
 
     # --- 權重 ---
     left, right = st.columns([1.15, 1.0])
     with left, st.container(border=True):
         held = int((result.weights > 1e-4).sum())
-        ui.section("推薦權重", f"{held} 隻持倉")
+        ui.section(T("推薦權重", "Recommended weights"), T(f"{held} 隻持倉", f"{held} holdings"))
         table = po.weights_table(result.weights, expected_returns, cov_matrix)
         st.dataframe(
-            table.style.format({"權重": "{:.2%}", "年化預期收益": "{:.2%}", "年化波動": "{:.2%}"}),
+            tdf(table).style.format(fmt({"權重": "{:.2%}", "年化預期收益": "{:.2%}", "年化波動": "{:.2%}"})),
             height=360,
         )
-        st.caption(
+        st.caption(T(
             f"權重合計 = {result.weights.sum():.6f}（約束：和 = 1、不做空、單資產 ≤ "
-            f"{result.effective_max_weight:.0%}）；表中只列出權重 > 0.01% 的標的。"
-        )
+            f"{result.effective_max_weight:.0%}）；表中只列出權重 > 0.01% 的標的。",
+            f"Sum of weights = {result.weights.sum():.6f} (constraints: sum = 1, no shorting, single asset ≤ "
+            f"{result.effective_max_weight:.0%}); only assets with weight > 0.01% are listed.",
+        ))
     with right, st.container(border=True):
-        ui.section("權重分佈")
+        ui.section(T("權重分佈", "Weight allocation"))
         fig = pcharts.weight_pie_chart(
             result.weights, title=f"Recommended weights — {profile.key} profile"
         )
@@ -793,7 +959,7 @@ def render_result(
 
     # --- 有效前沿 ---
     with st.container(border=True):
-        ui.section("有效前沿", "Efficient Frontier")
+        ui.section(T("有效前沿", "Efficient frontier"), "Efficient Frontier")
         scatter = po.random_portfolios(
             expected_returns,
             cov_matrix,
@@ -821,34 +987,41 @@ def render_result(
         )
         st.pyplot(fig)
         plt.close(fig)
-        st.caption(
+        st.caption(T(
             "散點 = 用 Dirichlet 抽樣生成的隨機權重組合（全部滿足權重和 = 1、不做空、單資產上限）；"
             "虛線 = 每個波動分箱中收益最高的組合連成的近似有效前沿；"
             "紅點 = 你的推薦組合，藍點／綠點分別是同一約束下的最小方差點與最大 Sharpe 點"
-            "（若你的等級是平穩型，紅點會與綠點重合）。"
-        )
+            "（若你的等級是平穩型，紅點會與綠點重合）。",
+            "Dots = random portfolios drawn from a Dirichlet distribution (all with weights summing to 1, no "
+            "shorting, single-asset cap); dashed line = approximate efficient frontier joining the highest-return "
+            "portfolio in each volatility bin; red dot = your recommended portfolio; blue / green dots = the "
+            "minimum-variance and maximum-Sharpe portfolios under the same constraints "
+            "(for the Balanced profile the red and green dots coincide).",
+        ))
 
-        with st.expander("三個關鍵點的權重對照", icon=":material/table_chart:"):
+        with st.expander(T("三個關鍵點的權重對照", "Key portfolios compared"), icon=":material/table_chart:"):
+            c_ret, c_vol, c_max = T("年化預期收益", "Expected annual return"), T("年化波動", "Annual volatility"), \
+                T("最大單一權重", "Max single weight")
             marker_rows = []
             for marker in markers:
                 weights = marker["weight"]
                 marker_rows.append(
                     {
-                        "組合": marker.get("label_zh", marker["label"]),
-                        "年化預期收益": marker["annual_return"],
-                        "年化波動": marker["annual_volatility"],
+                        T("組合", "Portfolio"): T(marker.get("label_zh", marker["label"]), marker["label"]),
+                        c_ret: marker["annual_return"],
+                        c_vol: marker["annual_volatility"],
                         "Sharpe": marker["sharpe"],
-                        "最大單一權重": float(weights.max()),
-                        "持有檔數": int((weights > 1e-4).sum()),
+                        c_max: float(weights.max()),
+                        T("持有檔數", "Holdings"): int((weights > 1e-4).sum()),
                     }
                 )
             st.dataframe(
                 pd.DataFrame(marker_rows).style.format(
                     {
-                        "年化預期收益": "{:.2%}",
-                        "年化波動": "{:.2%}",
+                        c_ret: "{:.2%}",
+                        c_vol: "{:.2%}",
                         "Sharpe": "{:.3f}",
-                        "最大單一權重": "{:.1%}",
+                        c_max: "{:.1%}",
                     }
                 ),
                 hide_index=True,
@@ -856,7 +1029,7 @@ def render_result(
 
     # --- 樣本內累計曲線 ---
     with st.container(border=True):
-        ui.section("樣本內累計曲線", "固定權重 · 非 walk-forward")
+        ui.section(T("樣本內累計曲線", "In-sample cumulative value"), T("固定權重 · 非 walk-forward", "Fixed weights · not walk-forward"))
         curves = po.comparison_curve_set(returns, result.weights)
         nav = po.cumulative_curve(returns, result.weights)
         fig = pcharts.cumulative_curve_chart(
@@ -866,7 +1039,7 @@ def render_result(
         )
         st.pyplot(fig)
         plt.close(fig)
-        ui.note(BACKTEST_NOTE, "caution")
+        ui.note(backtest_note(), "caution")
 
         fig = pcharts.drawdown_chart(nav)
         st.pyplot(fig)
@@ -876,14 +1049,19 @@ def render_result(
         equal_mdd = po.portfolio_max_drawdown(returns, equal_weights)
         final_nav = float(nav.iloc[-1])
         equal_nav = float(curves["Equal weight 1/N"].iloc[-1])
-        st.caption(
+        st.caption(T(
             f"回撤曲線的最低點即為「樣本內最大回撤」：{mdd:.2%}；同期等權重基準為 {equal_mdd:.2%}。"
             f" 期末淨值：推薦組合 {final_nav:.1f}（累計 {final_nav / 100 - 1:+.1%}）、"
             f"等權重基準 {equal_nav:.1f}（累計 {equal_nav / 100 - 1:+.1%}）；"
-            f"樣本 {len(returns)} 個交易日（約 {len(returns) / du.TRADING_DAYS:.1f} 年）。"
-        )
+            f"樣本 {len(returns)} 個交易日（約 {len(returns) / du.TRADING_DAYS:.1f} 年）。",
+            f"The lowest point of the drawdown curve is the in-sample max drawdown: {mdd:.2%}; the equal-weight "
+            f"benchmark's is {equal_mdd:.2%}. Ending value: recommended {final_nav:.1f} "
+            f"(cumulative {final_nav / 100 - 1:+.1%}), equal-weight {equal_nav:.1f} "
+            f"(cumulative {equal_nav / 100 - 1:+.1%}); sample of {len(returns)} trading days "
+            f"(about {len(returns) / du.TRADING_DAYS:.1f} years).",
+        ))
 
-    with st.expander("優化細節與約束檢查", icon=":material/tune:"):
+    with st.expander(T("優化細節與約束檢查", "Optimisation details and constraint checks"), icon=":material/tune:"):
         checks = po.validate_weights(result.weights.to_numpy(dtype=float), profile.max_weight)
         st.write(
             {
@@ -891,16 +1069,18 @@ def render_result(
                 "solver": "scipy.optimize.minimize / SLSQP",
                 "success": result.success,
                 "message": result.message,
-                "最大單一權重": round(checks["max_weight_observed"], 6),
-                "權重上限": round(checks["cap"], 6),
-                "權重合計": round(checks["sum"], 10),
-                "約束全部滿足": checks["all_ok"],
+                T("最大單一權重", "max_single_weight"): round(checks["max_weight_observed"], 6),
+                T("權重上限", "weight_cap"): round(checks["cap"], 6),
+                T("權重合計", "weight_sum"): round(checks["sum"], 10),
+                T("約束全部滿足", "all_constraints_met"): checks["all_ok"],
             }
         )
-        st.caption(
+        st.caption(T(
             "求解器參數：SLSQP、maxiter=500、ftol=1e-12；起點為等權重；"
-            "求解後再做一次投影，確保權重回落到 {w ≥ 0, Σw = 1, w ≤ 上限} 的可行域內。"
-        )
+            "求解後再做一次投影，確保權重回落到 {w ≥ 0, Σw = 1, w ≤ 上限} 的可行域內。",
+            "Solver settings: SLSQP, maxiter=500, ftol=1e-12; starting point is equal weights; "
+            "after solving, weights are projected back onto the feasible set {w ≥ 0, Σw = 1, w ≤ cap}.",
+        ))
 
 
 # ---------------------------------------------------------------------------
@@ -910,7 +1090,7 @@ def _trade_row_background(row):
     """交易記錄表行底色：BUY 綠底、SELL 紅底（用家 2026-11-12 要求）。
     用喺 st.dataframe 嘅 Styler.apply（axis=1），row 係改咗中文表頭之後嘅行，
     「方向」欄係 BUY／SELL。底色 / 字色跟介面主題（ui_theme.THEMES 嘅 buy_row / sell_row）。"""
-    side = str(row.get("方向", "")).upper()
+    side = str(row.get(tc("方向"), "")).upper()
     if side == "BUY":
         return [ui.THEMES[UI_MODE]["buy_row"]] * len(row)
     if side == "SELL":
@@ -930,19 +1110,11 @@ def render_2025_backtest(
     點解要獨立一頁：「歷史回測」頁嘅回測只係用訓練期價格
     (2020-01-01 → 2024-12-31，實際 2021-07-07 → 2024-12-31) 跑，冇 2025 年交易。
     呢頁先至係真正跑 2025 年：權重由訓練期計出，成個 2025 年都唔變，
-    再平衡頻率可以揀每日（每個交易日收市）或者每小時（每個小時 bar 都檢查一次）；
+    每個交易日收市檢查一次訊號；
     買賣由 BOLL + 葛蘭碧八大法則訊號觸發。2025 年價格只用嚟成交、計市值同決定買賣股數，
     唔會用嚟重新計權重。
     """
-    freq_label = st.segmented_control(
-        "再平衡頻率",
-        ["每日", "每小時"],
-        default="每日",
-        key="bt2025_freq",
-        help="每日：每個交易日收市 (15:30) 檢查一次訊號。每小時：每個小時 bar 都檢查一次，"
-        "但同一隻股票同一個交易日只會執行一次動作（訊號係日線級，唔會重複減碼）。",
-    ) or "每日"
-    freq = "H" if freq_label == "每小時" else "D"
+    freq = "D"  # 2026-11-17 使用者決定：移除「每小時」再平衡，只留每日（收市檢查）
 
     using_ml = ml_predictions is not None
     expected_returns = ml_predictions.annual_returns if using_ml else mean_returns
@@ -956,10 +1128,12 @@ def render_2025_backtest(
         test_data = du.load_test_hourly_prices(force_mock=config.force_mock)
         test_prices = test_data.prices
     except Exception as exc:  # noqa: BLE001
-        st.error(f"讀取 2025 年小時數據失敗：{exc}。請先跑 `python download_data.py`。")
+        st.error(T(f"讀取 2025 年小時數據失敗：{exc}。請先跑 `python download_data.py`。",
+                   f"Failed to load 2025 hourly data: {exc}. Run `python download_data.py` first."))
         return
     if test_prices.empty:
-        st.error("2025 年價格數據為空，請先跑 `python download_data.py`。")
+        st.error(T("2025 年價格數據為空，請先跑 `python download_data.py`。",
+                   "2025 price data is empty. Run `python download_data.py` first."))
         return
 
     # 買賣訊號（BOLL + 葛蘭碧）：用成段歷史計指標，切返 2025 年嗰段；半手規則已經刪除。
@@ -1003,39 +1177,54 @@ def render_2025_backtest(
     vol_text = f"{vol:.2%}" if vol is not None and vol == vol else "N/A"
     port_ret = metrics["total_return"]
     kpis([
-        ("期末總市值", f"{metrics['final_value']:,.0f} HKD", f"{port_ret:+.2%}"),
-        ("對比恆指（價格）", f"{(port_ret - hsi_ret) * 100:+.1f} pp" if hsi_ret is not None else "N/A",
+        (T("期末總市值", "Ending value"), f"{metrics['final_value']:,.0f} HKD", f"{port_ret:+.2%}"),
+        (T("對比恆指（價格）", "vs HSI (price)"), f"{(port_ret - hsi_ret) * 100:+.1f} pp" if hsi_ret is not None else "N/A",
          f"^HSI {hsi_ret:+.2%}" if hsi_ret is not None else None, "off"),
-        ("對比恆指（總回報）", f"{(port_ret - hsi_tr_ret) * 100:+.1f} pp" if hsi_tr_ret is not None else "N/A",
+        (T("對比恆指（總回報）", "vs HSI (total return)"), f"{(port_ret - hsi_tr_ret) * 100:+.1f} pp" if hsi_tr_ret is not None else "N/A",
          f"2800.HK {hsi_tr_ret:+.2%}" if hsi_tr_ret is not None else None, "off"),
-        ("對比等權重 1/N", f"{(port_ret - eq_ret) * 100:+.1f} pp", f"1/N {eq_ret:+.2%}", "off"),
-        ("最大回撤", f"{metrics['max_drawdown']:.2%}"),
-        ("回測 Sharpe (rf=3%)", f"{sharpe:.2f}" if sharpe is not None and sharpe == sharpe else "N/A"),
+        (T("對比等權重 1/N", "vs equal weight 1/N"), f"{(port_ret - eq_ret) * 100:+.1f} pp", f"1/N {eq_ret:+.2%}", "off"),
+        (T("最大回撤", "Max drawdown"), f"{metrics['max_drawdown']:.2%}"),
+        (T("回測 Sharpe (rf=3%)", "Backtest Sharpe (rf=3%)"), f"{sharpe:.2f}" if sharpe is not None and sharpe == sharpe else "N/A"),
     ])
-    st.caption(
+    st.caption(T(
         f"期初資金 {metrics['initial_capital']:,.0f} HKD；"
         f"回測區間 {metrics['start_date']} → {metrics['end_date']}（{metrics['trading_days']} 個交易日），"
         f"{metrics['rebalance_count']} 次再平衡，交易 {metrics['trade_count']} 筆"
         f"（買 {metrics['buy_count']} / 賣 {metrics['sell_count']}），"
         f"手續費 {metrics['total_fees']:,.2f} HKD（$0 假設，見下）；"
-        f"年化波動 {vol_text}。"
-    )
+        f"年化波動 {vol_text}。",
+        f"Initial capital {metrics['initial_capital']:,.0f} HKD; "
+        f"backtest period {metrics['start_date']} → {metrics['end_date']} ({metrics['trading_days']} trading days), "
+        f"{metrics['rebalance_count']} rebalances, {metrics['trade_count']} trades "
+        f"(buy {metrics['buy_count']} / sell {metrics['sell_count']}), "
+        f"fees {metrics['total_fees']:,.2f} HKD ($0 assumption, see below); "
+        f"annual volatility {vol_text}.",
+    ))
     st.warning(
-        "**手續費設定為 $0，數字會高估真實回報。**這是刻意的簡化假設（組別決定）。",
+        T("**手續費設定為 $0，數字會高估真實回報。**這是刻意的簡化假設（組別決定）。",
+          "**Fees are set to $0, so these figures overstate real returns.** This is a deliberate "
+          "simplifying assumption (a group decision)."),
         icon=":material/payments:",
     )
     if hsi_tr_ret is not None and hsi_ret is not None:
-        st.caption(
+        st.caption(T(
             f"兩個恆指基準：**^HSI {hsi_ret:+.2%}** 係價格指數（唔計股息），"
             f"**2800.HK 調整價 {hsi_tr_ret:+.2%}** 係總回報代理（含股息再投資，同本組合嘅 auto_adjust 價格可比）。"
             f"兩者差 {abs(hsi_tr_ret - hsi_ret) * 100:.1f}pp 就係恆指成分股股息率——"
             f"用價格指數比較會白送組合嗰 4–5pp。"
             f"等權重 1/N 基準（唔用訊號）係 {eq_ret:+.2%}；組合 {port_ret:+.2%}，"
-            f"{'跑贏' if port_ret >= eq_ret else '跑輸'} 1/N {abs(port_ret - eq_ret) * 100:.1f}pp。"
-        )
+            f"{'跑贏' if port_ret >= eq_ret else '跑輸'} 1/N {abs(port_ret - eq_ret) * 100:.1f}pp。",
+            f"Two HSI benchmarks: **^HSI {hsi_ret:+.2%}** is the price index (excluding dividends); "
+            f"**2800.HK adjusted {hsi_tr_ret:+.2%}** is a total-return proxy (dividends reinvested, comparable "
+            f"with this portfolio's auto_adjust prices). The {abs(hsi_tr_ret - hsi_ret) * 100:.1f}pp gap is the "
+            f"dividend yield of HSI constituents — comparing against the price index would hand the portfolio "
+            f"a free 4–5pp. The equal-weight 1/N benchmark (no signals) returned {eq_ret:+.2%}; the portfolio "
+            f"returned {port_ret:+.2%}, "
+            f"{'beating' if port_ret >= eq_ret else 'trailing'} 1/N by {abs(port_ret - eq_ret) * 100:.1f}pp.",
+        ))
 
-    with st.expander("回測規則與假設", icon=":material/menu_book:"):
-        st.markdown(
+    with st.expander(T("回測規則與假設", "Backtest rules and assumptions"), icon=":material/menu_book:"):
+        st.markdown(T(
             "回測區間已鎖定 **2025-01-01 → 2025-12-31**，**用小時數據** "
             "（每交易日約 7 個小時 bar）。"
             "權重由訓練期日線 (2020-01-01 → 2024-12-31) 計出，成個 2025 年都唔變；"
@@ -1047,36 +1236,47 @@ def render_2025_backtest(
             "訊號本身就係觸發條件，半手規則已經刪除；"
             "2025 年數據絕對唔用嚟訓練，亦唔會用嚟重新計權重。"
             "小時線已用日線調整價校正股息，否則回報會低估約 6 個百分點。"
-            "假設全部資金買股票（唔主動揸現金）。"
-        )
-        # 2026-11-16：文案修正。舊版寫「每個小時 bar 都檢查一次」，實際量測 142 筆交易裡面
-        # 133 筆喺開市第一個小時 bar（UTC 01:00 = HK 09:30）成交，得 1 筆喺 05:00——
-        # 因為 executed_day 去重 + 訊號係日線級，每個交易日實際只會成交一次。
-        # 所以「每小時」真正嘅分別係「成交時點」（開市 vs 收市），唔係「檢查頻率」。
-        st.caption(
-            "**每小時模式**：訊號仍然係日線級，每個交易日只會執行一次，成交時點係開市第一個小時 bar"
-            "（HK 09:30）。實測 2025 年 142 筆交易有 133 筆喺 09:30 成交。與「每日」嘅分別純粹係成交時點"
-            "（開市 vs 收市 15:30），唔係檢查頻率——亦因此兩個模式回報只差 0.5–1.7pp。"
-            if freq == "H" else
-            "**每日模式**：每個交易日收市（15:30）檢查一次訊號，有訊號先落單。"
-        )
-        st.caption(f"小時數據：{len(test_prices)} 個小時 bar，{test_data.start} → {test_data.end}。")
-        st.caption(
+            "假設全部資金買股票（唔主動揸現金）。",
+            "The backtest period is locked to **2025-01-01 → 2025-12-31** and **uses hourly data** "
+            "(about 7 hourly bars per trading day). "
+            "Weights are computed from training-period daily data (2020-01-01 → 2024-12-31) and stay fixed "
+            "for all of 2025; trades are triggered by **Bollinger Bands + Granville's eight rules** signals "
+            "(with volume confirmation and market-regime routing): "
+            "STRONG_BUY buys up to target weight × 1.15 (**never above the risk profile's single-asset cap**), "
+            "BUY / ADD buy up to target weight, SELL **trims the position by 50%**, HOLD does nothing. "
+            "**Signals execute with a one-day lag** (computed at day t's close, ordered on day t+1) to avoid "
+            "trading intraday on that day's closing price; each stock trades at most once per trading day. "
+            "The signal itself is the trigger; the half-lot rule has been removed. "
+            "2025 data is never used for training or for re-estimating weights. "
+            "Hourly prices are dividend-corrected using daily adjusted prices; otherwise returns would be "
+            "understated by about 6 pp. Assumes the portfolio is fully invested (no deliberate cash holding).",
+        ))
+        st.caption(T("**每日再平衡**：每個交易日收市（15:30）檢查一次訊號，有訊號先落單。",
+                     "**Daily rebalancing**: signals are checked once at each trading day's close (15:30); "
+                     "orders are placed only when there is a signal."))
+        st.caption(T(f"小時數據：{len(test_prices)} 個小時 bar，{test_data.start} → {test_data.end}。",
+                     f"Hourly data: {len(test_prices)} hourly bars, {test_data.start} → {test_data.end}."))
+        st.caption(T(
             "數字係整手再平衡版本：買賣以手為單位 (例如 1 手匯豐約 HK$47,000，佔組合約 47%)，"
-            "所以實際權重同目標權重嘅偏差可以係幾個百分點，同 `backtest_2025.py` 嘅分數權重版會有明顯差異。"
-        )
+            "所以實際權重同目標權重嘅偏差可以係幾個百分點，同 `backtest_2025.py` 嘅分數權重版會有明顯差異。",
+            "These figures use board-lot rebalancing: trades are in whole board lots (e.g. one lot of HSBC is "
+            "about HK$47,000, roughly 47% of the portfolio), so actual weights can deviate from target by several "
+            "percentage points and differ noticeably from the fractional-weight version in `backtest_2025.py`.",
+        ))
 
     # --- 組合 vs 恆指 ---
     with st.container(border=True):
-        ui.section("組合 vs 恆生指數", "2025 年 · 由 0% 起計")
+        ui.section(T("組合 vs 恆生指數", "Portfolio vs Hang Seng Index"), T("2025 年 · 由 0% 起計", "2025 · from 0%"))
         if hsi is None:
-            st.warning(f"恆指數據載入失敗（{hsi_error}），暫時只顯示組合市值。")
+            st.warning(T(f"恆指數據載入失敗（{hsi_error}），暫時只顯示組合市值。",
+                         f"Failed to load HSI data ({hsi_error}); showing portfolio value only."))
             fig = pcharts.portfolio_value_chart(result.daily_portfolio)
             st.pyplot(fig)
             plt.close(fig)
         else:
             view = st.segmented_control(
-                "檢視", ["全年走勢", "逐日動畫"], default="全年走勢", key="vs_hsi_view",
+                T("檢視", "View"), ["全年走勢", "逐日動畫"], default="全年走勢", key="vs_hsi_view",
+                format_func=lambda v: T(v, {"全年走勢": "Full year", "逐日動畫": "Day-by-day animation"}[v]),
                 label_visibility="collapsed",
             ) or "全年走勢"
             if view == "全年走勢":
@@ -1090,7 +1290,7 @@ def render_2025_backtest(
                     result.daily_portfolio.groupby(result.daily_portfolio.index.date).last().index
                 )
                 sel_date = st.select_slider(
-                    "日期（圖會畫到嗰日為止）",
+                    T("日期（圖會畫到嗰日為止）", "Date (chart is drawn up to this day)"),
                     options=[d.date() for d in anim_dates],
                     value=anim_dates[0].date(),
                     format_func=lambda d: d.strftime("%Y-%m-%d"),
@@ -1101,17 +1301,24 @@ def render_2025_backtest(
                     pcharts.portfolio_vs_hsi_animated(result.daily_portfolio, hsi, initial_index=initial_idx),
                     width="stretch",
                 )
-                st.caption("撳右上角 ▶ 播放／⏸ 暫停（再撳 ▶ 由暫停嗰日繼續）／↺ 由頭播；全年播完約 10 秒。")
+                st.caption(T("撳右上角 ▶ 播放／⏸ 暫停（再撳 ▶ 由暫停嗰日繼續）／↺ 由頭播；全年播完約 10 秒。",
+                             "Use the top-right controls: ▶ play / ⏸ pause (▶ again resumes from the paused day) / "
+                             "↺ restart; the full year plays in about 10 seconds."))
             diff_pp = (port_ret - hsi_ret) * 100
             verdict = (
-                f"**組合跑贏恆指 {diff_pp:.1f} 個百分點**" if diff_pp >= 0
-                else f"**恆指跑贏組合 {abs(diff_pp):.1f} 個百分點**"
+                T(f"**組合跑贏恆指 {diff_pp:.1f} 個百分點**", f"**the portfolio beat the HSI by {diff_pp:.1f} pp**")
+                if diff_pp >= 0
+                else T(f"**恆指跑贏組合 {abs(diff_pp):.1f} 個百分點**", f"**the HSI beat the portfolio by {abs(diff_pp):.1f} pp**")
             )
-            st.caption(
+            st.caption(T(
                 f"2025 年全年：組合 {port_ret:+.2%}，恆指 {hsi_ret:+.2%}，{verdict}。"
                 "Y 軸唔鎖死 0%，因為 2025 年 4 月組合同恆指都跌穿過 0%。恆指數據嚟自 yfinance ^HSI"
-                "（2025-01-02 收 19,623.32 → 2025-12-31 收 25,630.54），已存喺 data/hsi_2025.json。"
-            )
+                "（2025-01-02 收 19,623.32 → 2025-12-31 收 25,630.54），已存喺 data/hsi_2025.json。",
+                f"Full year 2025: portfolio {port_ret:+.2%}, HSI {hsi_ret:+.2%}; {verdict}. "
+                "The y-axis is not pinned at 0% because both the portfolio and the HSI fell below 0% in April 2025. "
+                "HSI data is from yfinance ^HSI (close 19,623.32 on 2025-01-02 → 25,630.54 on 2025-12-31), "
+                "saved in data/hsi_2025.json.",
+            ))
 
     # --- 交易記錄 ---
     trades = result.trade_records.copy()
@@ -1134,17 +1341,19 @@ def render_2025_backtest(
             )
         trades["detail"] = _detail
     with st.container(border=True):
-        ui.section("交易記錄", f"{len(trades)} 筆 · 可篩選")
+        ui.section(T("交易記錄", "Trade log"), T(f"{len(trades)} 筆 · 可篩選", f"{len(trades)} trades · filterable"))
         if trades.empty:
-            st.info("2025 年回測期間沒有產生任何交易。")
+            st.info(T("2025 年回測期間沒有產生任何交易。", "No trades were generated during the 2025 backtest."))
         else:
-            st.caption("買賣由 BOLL + 葛蘭碧訊號觸發，冇訊號嗰日唔會有交易記錄；「觸發訊號」欄係嗰單交易嘅原因。")
+            st.caption(T("買賣由 BOLL + 葛蘭碧訊號觸發，冇訊號嗰日唔會有交易記錄；「觸發訊號」欄係嗰單交易嘅原因。",
+                         "Trades are triggered by Bollinger + Granville signals, so days without a signal have no "
+                         "trades; the trigger column gives the reason for each trade."))
             render_trade_table(
                 trades, key="trade2025", tickers=list(test_prices.columns),
                 start=metrics["start_date"], end=metrics["end_date"], date_only=False, style_rows=True,
             )
             st.download_button(
-                "2025 年交易記錄 CSV",
+                T("2025 年交易記錄 CSV", "2025 trade log CSV"),
                 data=trades.to_csv(index=False).encode("utf-8-sig"),
                 file_name="trade_records_2025.csv",
                 mime="text/csv",
@@ -1153,11 +1362,11 @@ def render_2025_backtest(
 
     # --- K 線圖 + 買賣點（只顯示 2025-01-01 → 2025-12-31）---
     with st.container(border=True):
-        ui.section("K 線圖 + 買賣點", "2025 年")
+        ui.section(T("K 線圖 + 買賣點", "Candlestick chart + trades"), T("2025 年", "2025"))
         # 股票下拉按代碼升序；只列出 2025 年有交易嘅股票（一單交易都冇就列出全部）。
         _traded = set(trades["ticker"]) if not trades.empty else set()
         k_options = sorted(t for t in test_prices.columns if t in _traded) or sorted(test_prices.columns)
-        k25_ticker, k25_freq, k25_mas, k25_boll, k25_macd = kline_controls(
+        k25_ticker, k25_freq, k25_mas, k25_boll, k25_macd, k25_candle = kline_controls(
             "kline2025", k_options, ["小時K", "日K", "周K", "月K", "季K", "年K"], "日K",
         )
         try:
@@ -1167,29 +1376,34 @@ def render_2025_backtest(
                 ohlc25 = _load_ohlc(k25_ticker, config.force_mock)
                 ohlc25_res = du.resample_ohlc(ohlc25, {"日K": "D", "周K": "W", "月K": "ME", "季K": "QE", "年K": "YE"}[k25_freq])
             k_view = st.segmented_control(
-                "檢視", ["靜態圖", "逐日動畫"], default="靜態圖", key="kline2025_view",
+                T("檢視", "View"), ["靜態圖", "逐日動畫"], default="靜態圖", key="kline2025_view",
+                format_func=lambda v: T(v, {"靜態圖": "Static chart", "逐日動畫": "Day-by-day animation"}[v]),
                 label_visibility="collapsed",
             ) or "靜態圖"
             n_bs = int((trades["ticker"] == k25_ticker).sum()) if not trades.empty else 0
             if k_view == "靜態圖":
                 st.plotly_chart(
                     eda.kline_figure(
-                        ohlc25_res, k25_ticker, freq_label=k25_freq,
-                        name=du.ASSET_UNIVERSE.get(k25_ticker, ""),
+                        ohlc25_res, k25_ticker, freq_label=period_label(k25_freq),
+                        name=tc(du.ASSET_UNIVERSE.get(k25_ticker, "")),
                         mas=k25_mas, show_boll=k25_boll, show_macd=k25_macd,
                         trades=trades, display_from="2025-01-01", display_to="2025-12-31",
+                        candle=k25_candle,
                     ),
                     width="stretch",
                 )
                 disp25 = ohlc25_res[(ohlc25_res.index >= "2025-01-01") & (ohlc25_res.index < "2026-01-01")]
-                st.caption(
+                st.caption(T(
                     f"{k25_freq}共 {len(disp25)} 支蠟燭，{k25_ticker} 喺 2025 年有 {n_bs} 單交易。"
-                    "升 = 紅、跌 = 綠；B = 買入、S = 賣出（滑鼠移上去睇股數同成交價）。"
-                )
+                    + ("升 = 紅、跌 = 綠；" if k25_candle == "red_up" else "升 = 綠、跌 = 紅；") + "B = 買入、S = 賣出（滑鼠移上去睇股數同成交價）。",
+                    f"{period_label(k25_freq)}: {len(disp25)} candles; {k25_ticker} had {n_bs} trades in 2025. "
+                    + ("Up = red, down = green; " if k25_candle == "red_up" else "Up = green, down = red; ")
+                    + "B = buy, S = sell (hover for shares and fill price).",
+                ))
             else:
                 anim_frame_dates = eda.kline_frame_dates(ohlc25_res, display_from="2025-01-01", display_to="2025-12-31")
                 sel_anim_date = st.select_slider(
-                    "日期（K 線會畫到嗰日為止）",
+                    T("日期（K 線會畫到嗰日為止）", "Date (candles are drawn up to this day)"),
                     options=anim_frame_dates,
                     value=anim_frame_dates[0],
                     format_func=lambda d: d.strftime("%Y-%m-%d"),
@@ -1197,47 +1411,66 @@ def render_2025_backtest(
                 )
                 st.plotly_chart(
                     eda.kline_animated(
-                        ohlc25_res, k25_ticker, freq_label=k25_freq,
-                        name=du.ASSET_UNIVERSE.get(k25_ticker, ""),
+                        ohlc25_res, k25_ticker, freq_label=period_label(k25_freq),
+                        name=tc(du.ASSET_UNIVERSE.get(k25_ticker, "")),
                         trades=trades, display_from="2025-01-01", display_to="2025-12-31",
                         initial_index=anim_frame_dates.index(sel_anim_date),
+                        candle=k25_candle,
                     ),
                     width="stretch",
                 )
-                st.caption(
+                st.caption(T(
                     "撳 ▶ 播放／⏸ 暫停／↺ 由頭播；B／S 會喺交易嗰格出現。"
                     + ("年K 只有一支蠟燭，動畫唔使播。" if len(anim_frame_dates) == 1 else "")
-                    + ("小時K 動畫以週為步進。" if k25_freq == "小時K" else "")
-                )
-            with st.expander("圖表說明", icon=":material/info:"):
+                    + ("小時K 動畫以週為步進。" if k25_freq == "小時K" else ""),
+                    "▶ play / ⏸ pause / ↺ restart; B / S markers appear on the frame of each trade."
+                    + (" The yearly chart has a single candle, so there is nothing to animate." if len(anim_frame_dates) == 1 else "")
+                    + (" The hourly animation steps one week at a time." if k25_freq == "小時K" else ""),
+                ))
+            with st.expander(T("圖表說明", "About this chart"), icon=":material/info:"):
                 if k25_freq == "小時K":
-                    st.caption(
+                    st.caption(T(
                         "每隻股票每日 6 支（10:30／11:30／12:00／14:00／15:00／16:00），最後一支係收市價；"
                         "均線／BOLL／MACD 用 2025 年小時線計（MA250 要 250 支小時線，約 42 個交易日先出得到）。"
-                        "B／S 標記喺真正成交嗰支蠟燭（每小時再平衡多數係朝早第一支，每日再平衡係收市嗰支）。"
-                    )
+                        "B／S 標記喺真正成交嗰支蠟燭（收市嗰支）。",
+                        "Six candles per stock per day (10:30 / 11:30 / 12:00 / 14:00 / 15:00 / 16:00); the last one "
+                        "is the close. Moving averages / BOLL / MACD are computed on 2025 hourly bars (MA250 needs "
+                        "250 hourly bars, about 42 trading days). B / S markers sit on the candle where the trade "
+                        "actually filled (the closing candle).",
+                    ))
                 else:
-                    st.caption(
+                    st.caption(T(
                         "均線／BOLL／MACD 用 2020 年起嘅成段歷史計，日K 嘅 MA250 都出得到；圖本身只顯示 2025 年。"
-                        "月K／年K 嘅長均線要多過現有數據先出得到（例如月K MA250 要 250 個月），出唔到唔係壞咗。"
-                    )
-                st.caption(
+                        "月K／年K 嘅長均線要多過現有數據先出得到（例如月K MA250 要 250 個月），出唔到唔係壞咗。",
+                        "Moving averages / BOLL / MACD use the full history from 2020, so even the daily MA250 is "
+                        "available; the chart itself only shows 2025. Long moving averages on monthly / yearly charts "
+                        "need more data than exists (e.g. a monthly MA250 needs 250 months), so a missing line is "
+                        "expected, not a bug.",
+                    ))
+                st.caption(T(
                     "小時K 動畫以週為步進（每日一格檔案太大，播起嚟會好慢），每格一次過出嗰星期 6 支×5 日嘅小時蠟燭。"
-                    "均線／BOLL／MACD／成交量請睇靜態圖。"
-                )
+                    "均線／BOLL／MACD／成交量請睇靜態圖。",
+                    "The hourly animation steps one week per frame (one frame per day would be too large and slow), "
+                    "showing that week's 6 × 5 hourly candles at once. Use the static chart for moving averages / "
+                    "BOLL / MACD / volume.",
+                ))
         except Exception as exc:  # noqa: BLE001
-            st.error(f"讀取 {k25_ticker} 嘅 K 線數據失敗：{exc}。請檢查網絡後重試。")
+            st.error(T(f"讀取 {k25_ticker} 嘅 K 線數據失敗：{exc}。請檢查網絡後重試。",
+                       f"Failed to load candlestick data for {k25_ticker}: {exc}. Check your network and retry."))
 
     # --- 買賣熱力圖（2025 年）---
     with st.container(border=True):
-        ui.section("買賣熱力圖", "2025 年 · 每格一日")
+        ui.section(T("買賣熱力圖", "Trade heatmap"), T("2025 年 · 每格一日", "2025 · one cell per day"))
         if trades.empty:
-            st.info("2025 年回測期間沒有產生任何交易。")
+            st.info(T("2025 年回測期間沒有產生任何交易。", "No trades were generated during the 2025 backtest."))
         else:
-            st.caption("每行一隻有交易嘅股票。綠 = 買入，紅 = 賣出，灰 = 冇交易；滑鼠移上去睇股數、成交價同原因。")
+            st.caption(T("每行一隻有交易嘅股票。綠 = 買入，紅 = 賣出，灰 = 冇交易；滑鼠移上去睇股數、成交價同原因。",
+                         "One row per traded stock. Green = buy, red = sell, grey = no trade; hover for shares, "
+                         "fill price and reason."))
             # 注意：test_prices 係小時線（1,710 bar），index 有重複日期；heatmap 只要 246 個交易日。
             heat_fig = eda.trade_heatmap_figure(
-                trades, pd.to_datetime(test_prices.index).normalize().unique(), names=du.ASSET_UNIVERSE,
+                trades, pd.to_datetime(test_prices.index).normalize().unique(),
+                names={k: tc(v) for k, v in du.ASSET_UNIVERSE.items()},
             )
             st.plotly_chart(heat_fig, width="stretch")
 
@@ -1250,32 +1483,45 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
       2. 清楚地列出 HAR 贏 RandomForest 的結果——簡單模型贏複雜模型是重要發現。
       3. 把波動預測接回組合（風險預算 + 協方差重組），但同時誠實報告 2025 年的負面結果。
     """
-    ui.section("波動率預測", f"HAR-RV · horizon {fc.horizon} 日 · walk-forward（purged, embargo={vb.EMBARGO}）")
-    st.caption(
+    ui.section(T("波動率預測", "Volatility forecast"),
+               T(f"HAR-RV · horizon {fc.horizon} 日 · walk-forward（purged, embargo={vb.EMBARGO}）",
+                 f"HAR-RV · {fc.horizon}-day horizon · walk-forward (purged, embargo={vb.EMBARGO})"))
+    st.caption(T(
         "**為何預測波動而唔預測回報：**日線特徵對 5 日收益幾乎冇解釋力（本專案收益 ML 的樣本外 R² = −0.07，"
         "即比「直接猜平均值」更差）。波動率不同——它有聚集性（volatility clustering），"
-        "今日的高波動會延續到明日，所以可以預測。把 ML 放在它真正擅長的維度，是更誠實的用法。"
-    )
+        "今日的高波動會延續到明日，所以可以預測。把 ML 放在它真正擅長的維度，是更誠實的用法。",
+        "**Why forecast volatility rather than returns:** daily features have almost no explanatory power for "
+        "5-day returns (this project's return ML has an out-of-sample R² of −0.07, worse than guessing the mean). "
+        "Volatility is different — it clusters, so today's high volatility tends to persist into tomorrow and "
+        "is therefore predictable. Applying ML where it actually works is the more honest use.",
+    ))
 
     kpis([
-        ("HAR walk-forward 平均 R²", f"{fc.oos_mean_r2:+.3f}", f"naive {fc.oos_mean_r2_naive:+.3f}"),
-        ("HAR 平均 QLIKE", f"{fc.oos_mean_qlike:+.3f}", f"naive {fc.oos_mean_qlike_naive:+.3f}"),
-        ("QLIKE 勝 naive 的標的", f"{fc.beats_naive_count} / {fc.n_tickers}"),
-        ("未來 5 日組合預測波動", "見下"),
+        (T("HAR walk-forward 平均 R²", "HAR walk-forward mean R²"), f"{fc.oos_mean_r2:+.3f}", f"naive {fc.oos_mean_r2_naive:+.3f}"),
+        (T("HAR 平均 QLIKE", "HAR mean QLIKE"), f"{fc.oos_mean_qlike:+.3f}", f"naive {fc.oos_mean_qlike_naive:+.3f}"),
+        (T("QLIKE 勝 naive 的標的", "Assets beating naive on QLIKE"), f"{fc.beats_naive_count} / {fc.n_tickers}"),
+        (T("未來 5 日組合預測波動", "5-day forecast portfolio volatility"), T("見下", "See below")),
     ])
-    st.caption(
+    st.caption(T(
         "R² 是相對「測試期平均值」的解釋力（> 0 = 比直接猜平均好）；QLIKE 是波動率預測的標準損失函數"
         "（`mean(log σ̂² + σ²/σ̂²)`，越低越好，對低估波動的懲罰重過高估——適合風險管理）。"
         "**訓練集與測試集之間強制留 5 日 embargo**：target 是「未來 5 日波動」，唔隔開就會同測試期重疊。"
-        "（開發過程中就踩過這個坑：用同期已實現波動當 target，得到假 R² +0.64；改成嚴格向前看之後跌回 +0.04。）"
-    )
+        "（開發過程中就踩過這個坑：用同期已實現波動當 target，得到假 R² +0.64；改成嚴格向前看之後跌回 +0.04。）",
+        "R² measures explanatory power relative to the test-period mean (> 0 = better than guessing the mean); "
+        "QLIKE is the standard loss for volatility forecasts (`mean(log σ̂² + σ²/σ̂²)`, lower is better, and it "
+        "penalises under-forecasting more than over-forecasting — suited to risk management). "
+        "**A 5-day embargo is enforced between training and test sets**: the target is 5-day forward volatility, "
+        "so without a gap it would overlap the test period. (We hit this pitfall during development: using "
+        "contemporaneous realised volatility as the target gave a spurious R² of +0.64, which fell back to +0.04 "
+        "once made strictly forward-looking.)",
+    ))
 
     with st.container(border=True):
-        ui.section("每隻股票的診斷", "HAR vs RandomForest vs naive")
+        ui.section(T("每隻股票的診斷", "Per-stock diagnostics"), "HAR vs RandomForest vs naive")
         table = fc.detail.copy()
         st.dataframe(
-            table.style.format(
-                {
+            tdf(table).style.format(
+                fmt({
                     "預測 5 日年化波動": "{:.2%}",
                     "HAR OOS R²": "{:+.3f}",
                     "naive R²": "{:+.3f}",
@@ -1283,19 +1529,23 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
                     "HAR OOS QLIKE": "{:+.3f}",
                     "naive QLIKE": "{:+.3f}",
                     "RF QLIKE": "{:+.3f}",
-                },
+                }),
                 na_rep="—",
             ),
             height=400,
         )
-        st.caption(
+        st.caption(T(
             "**HAR 贏 RandomForest。**樣本只有 1,230 個交易日 × 10 隻股票，RF（200 棵樹、深度 4）明顯過擬合："
             "平均 R² −0.055，HAR 是 +0.044。這正是 Session 9「先問資料有沒有訊號、再揀模型」的實證——"
-            "在低訊噪比的小樣本上，參數少的線性模型通常勝過彈性大的樹模型。RF 保留在此表作對照。"
-        )
+            "在低訊噪比的小樣本上，參數少的線性模型通常勝過彈性大的樹模型。RF 保留在此表作對照。",
+            "**HAR beats RandomForest.** With only 1,230 trading days × 10 stocks, RF (200 trees, depth 4) clearly "
+            "overfits: mean R² −0.055 vs +0.044 for HAR. This is Session 9's lesson in practice — first ask whether "
+            "the data has signal, then pick the model. On small, low signal-to-noise samples, a parsimonious linear "
+            "model usually beats a flexible tree model. RF is kept in the table for comparison.",
+        ))
 
     with st.container(border=True):
-        ui.section("把波動預測接到組合", "兩種用法")
+        ui.section(T("把波動預測接到組合", "Feeding the forecast into the portfolio"), T("兩種用法", "Two approaches"))
         cov_fc = vb.covariance_from_vol(cov_matrix, fc.forecast)
         base = po.optimize_portfolio(mean_returns, cov_matrix, objective=profile.objective,
                                      max_weight=profile.max_weight)
@@ -1303,45 +1553,61 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
                                     max_weight=profile.max_weight)
         left, right = st.columns(2)
         with left:
-            st.markdown("**1. 協方差重組（本頁主推）**")
-            st.caption(
+            st.markdown(T("**1. 協方差重組（本頁主推）**", "**1. Covariance rebuild (main approach)**"))
+            st.caption(T(
                 "Σ̂ = D R D：R 用歷史相關性（ML 預測唔到），D 用 HAR 預測的波動。"
-                "μ 不動——所以任何權重變化都可歸因於「風險估計變了」。"
-            )
+                "μ 不動——所以任何權重變化都可歸因於「風險估計變了」。",
+                "Σ̂ = D R D: R uses historical correlations (which ML cannot forecast), D uses HAR-forecast volatility. "
+                "μ is unchanged, so any weight change is attributable to the change in the risk estimate.",
+            ))
             cmp = pd.DataFrame({
-                "歷史協方差": [base.performance["annual_return"], base.performance["annual_volatility"],
+                T("歷史協方差", "Historical covariance"): [base.performance["annual_return"], base.performance["annual_volatility"],
                                 base.performance["sharpe"]],
-                "HAR 波動版": [adj.performance["annual_return"], adj.performance["annual_volatility"],
+                T("HAR 波動版", "HAR volatility"): [adj.performance["annual_return"], adj.performance["annual_volatility"],
                                 adj.performance["sharpe"]],
-            }, index=["預期年化收益", "年化波動", "Sharpe"])
+            }, index=[T("預期年化收益", "Expected annual return"), T("年化波動", "Annual volatility"), "Sharpe"])
             st.dataframe(cmp.style.format("{:.4f}"), height=180)
-            st.caption(
+            st.caption(T(
                 f"組合預測波動：歷史 {vb.portfolio_forecast_vol(base.weights, cov_matrix):.2%} → "
-                f"HAR {vb.portfolio_forecast_vol(adj.weights, cov_fc):.2%}。"
-            )
+                f"HAR {vb.portfolio_forecast_vol(adj.weights, cov_fc):.2%}。",
+                f"Forecast portfolio volatility: historical {vb.portfolio_forecast_vol(base.weights, cov_matrix):.2%} → "
+                f"HAR {vb.portfolio_forecast_vol(adj.weights, cov_fc):.2%}.",
+            ))
         with right:
-            st.markdown("**2. 風險預算（inverse-vol）**")
-            st.caption(
+            st.markdown(T("**2. 風險預算（inverse-vol）**", "**2. Risk budgeting (inverse-vol)**"))
+            st.caption(T(
                 "權重 ∝ 1/σ̂，再按單一資產上限 water-fill。這是最直觀的「用風險預測做配置」。\n\n"
                 "**實測 2025 年（小時線、$0 費）：**inverse-vol +41.9%（MDD −12.1%），"
                 "低過等權重 1/N 的 +50.7%（MDD −14.7%），但回撤細 2.6pp。\n\n"
                 "這是風險／回報取捨，**唔係「更好」**——2025 年是升市，低波動股拖低回報。"
-                "報告要老實寫這個負面結果。"
-            )
+                "報告要老實寫這個負面結果。",
+                "Weights ∝ 1/σ̂, then water-filled under the single-asset cap. This is the most intuitive way to "
+                "allocate using a risk forecast.\n\n"
+                "**Measured on 2025 (hourly bars, $0 fees):** inverse-vol +41.9% (MDD −12.1%), below equal-weight "
+                "1/N at +50.7% (MDD −14.7%), but with a 2.6pp smaller drawdown.\n\n"
+                "This is a risk/return trade-off, **not \"better\"** — 2025 was a bull market and low-volatility "
+                "stocks dragged on returns. The report should state this negative result honestly.",
+            ))
             iv = vb.inverse_vol_weights(fc.forecast, profile.max_weight)
+            c_w, c_v = T("權重（風險預算）", "Weight (risk budget)"), T("預測 5 日年化波動", "Forecast 5-day annualised vol")
             st.dataframe(
-                pd.DataFrame({"權重（風險預算）": iv, "預測 5 日年化波動": fc.forecast})
-                .style.format({"權重（風險預算）": "{:.2%}", "預測 5 日年化波動": "{:.2%}"})
-                .background_gradient(subset=["權重（風險預算）"], cmap="Blues"),
+                pd.DataFrame({c_w: iv, c_v: fc.forecast})
+                .style.format({c_w: "{:.2%}", c_v: "{:.2%}"})
+                .background_gradient(subset=[c_w], cmap="Blues"),
                 height=380,
             )
 
     ui.note(
-        "**限制（報告要寫）：**① 2800.HK 只做總回報代理，唔等於官方恆指總回報指數。"
-        "② 每手股數、檔位價、印花稅都用固定假設，真實成交會有滑價。"
-        "③ 波動預測的 horizon 是 5 個交易日，對「每日再平衡」的策略其實偏長；"
-        "若要逐日調整，horizon 應縮短並重做評估。"
-        "④ 只有 10 隻股票、約 5 年數據，任何 R² 的置信區間都好寬。",
+        T("**限制（報告要寫）：**① 2800.HK 只做總回報代理，唔等於官方恆指總回報指數。"
+          "② 每手股數、檔位價、印花稅都用固定假設，真實成交會有滑價。"
+          "③ 波動預測的 horizon 是 5 個交易日，對「每日再平衡」的策略其實偏長；"
+          "若要逐日調整，horizon 應縮短並重做評估。"
+          "④ 只有 10 隻股票、約 5 年數據，任何 R² 的置信區間都好寬。",
+          "**Limitations (to include in the report):** ① 2800.HK is only a total-return proxy, not the official "
+          "HSI Total Return Index. ② Board-lot sizes, tick sizes and stamp duty use fixed assumptions; real fills "
+          "would incur slippage. ③ The volatility forecast horizon is 5 trading days, which is long for a daily-"
+          "rebalancing strategy; for day-by-day adjustment the horizon should be shortened and re-evaluated. "
+          "④ With only 10 stocks and about 5 years of data, confidence intervals on any R² are wide."),
         "caution",
     )
 
@@ -1357,97 +1623,126 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
             config.initial_capital,
         )
     except ValueError as exc:
-        st.error(f"無法執行回測：{exc}")
+        st.error(T(f"無法執行回測：{exc}", f"Could not run the backtest: {exc}"))
         return
 
     if result.is_empty:
-        st.warning("回測結果為空，請調整日期區間或再平衡設定。")
+        st.warning(T("回測結果為空，請調整日期區間或再平衡設定。",
+                     "The backtest result is empty; adjust the date range or rebalancing settings."))
         return
 
     metrics = result.metrics
     _sh = metrics.get("sharpe")
     _vo = metrics.get("annualized_volatility")
     kpis([
-        ("期末總市值", f"{metrics['final_value']:,.0f} HKD", f"{metrics['total_return']:+.2%}"),
-        ("年化收益（幾何）", f"{metrics['annualized_return']:+.2%}"),
-        ("最大回撤", f"{metrics['max_drawdown']:.2%}"),
-        ("回測 Sharpe (rf=3%)", f"{_sh:.2f}" if _sh is not None and _sh == _sh else "N/A"),
-        ("回測年化波動", f"{_vo:.2%}" if _vo is not None and _vo == _vo else "N/A"),
-        ("交易次數", f"{metrics['trade_count']}", f"買 {metrics['buy_count']} / 賣 {metrics['sell_count']}", "off"),
-        ("累計換手率（單邊）", f"{metrics['turnover_ratio']:.2%}"),
-        ("累計手續費", f"{metrics['total_fees']:,.0f} HKD"),
+        (T("期末總市值", "Ending value"), f"{metrics['final_value']:,.0f} HKD", f"{metrics['total_return']:+.2%}"),
+        (T("年化收益（幾何）", "Annualised return (geometric)"), f"{metrics['annualized_return']:+.2%}"),
+        (T("最大回撤", "Max drawdown"), f"{metrics['max_drawdown']:.2%}"),
+        (T("回測 Sharpe (rf=3%)", "Backtest Sharpe (rf=3%)"), f"{_sh:.2f}" if _sh is not None and _sh == _sh else "N/A"),
+        (T("回測年化波動", "Backtest annual volatility"), f"{_vo:.2%}" if _vo is not None and _vo == _vo else "N/A"),
+        (T("交易次數", "Trades"), f"{metrics['trade_count']}",
+         T(f"買 {metrics['buy_count']} / 賣 {metrics['sell_count']}", f"Buy {metrics['buy_count']} / Sell {metrics['sell_count']}"),
+         "off"),
+        (T("累計換手率（單邊）", "Cumulative turnover (one-way)"), f"{metrics['turnover_ratio']:.2%}"),
+        (T("累計手續費", "Cumulative fees"), f"{metrics['total_fees']:,.0f} HKD"),
     ])
-    st.caption(
+    st.caption(T(
         f"期初資金 {metrics['initial_capital']:,.0f} HKD；"
         f"回測區間 {metrics['start_date']} → {metrics['end_date']}（{metrics['trading_days']} 個交易日），"
         f"共 {metrics['rebalance_count']} 次再平衡。"
         f"手續費佔期初資金 {metrics['fee_drag']:.2%}；"
-        f"累計換手率 = 買賣成交金額合計 ÷ 2 ÷ 平均組合市值。"
-    )
+        f"累計換手率 = 買賣成交金額合計 ÷ 2 ÷ 平均組合市值。",
+        f"Initial capital {metrics['initial_capital']:,.0f} HKD; "
+        f"backtest period {metrics['start_date']} → {metrics['end_date']} ({metrics['trading_days']} trading days), "
+        f"{metrics['rebalance_count']} rebalances in total. "
+        f"Fees were {metrics['fee_drag']:.2%} of initial capital; "
+        f"cumulative turnover = total buy + sell value ÷ 2 ÷ average portfolio value.",
+    ))
 
-    with st.expander("回測方法與假設", icon=":material/menu_book:"):
-        st.markdown(
+    with st.expander(T("回測方法與假設", "Backtest method and assumptions"), icon=":material/menu_book:"):
+        st.markdown(T(
             f"以 {config.initial_capital:,.0f} HKD 起始資金、**{bt.FREQ_LABELS[config.rebalance_freq]}再平衡**、"
             f"單邊交易成本 **{config.fee_rate:.2%}** 模擬你的風險等級（{profile.name}）組合。"
-            "每個再平衡日只用「當日及之前」的價格重新估計 μ 與 Σ 並優化權重，成交價為當日 Close。"
-        )
-        st.caption(
+            "每個再平衡日只用「當日及之前」的價格重新估計 μ 與 Σ 並優化權重，成交價為當日 Close。",
+            f"Simulates your risk profile's ({tc(profile.name)}) portfolio with {config.initial_capital:,.0f} HKD "
+            f"initial capital, **{tc(bt.FREQ_LABELS[config.rebalance_freq])} rebalancing** and a one-way "
+            f"transaction cost of **{config.fee_rate:.2%}**. On each rebalance day μ and Σ are re-estimated "
+            "using only prices up to that day and the weights re-optimised; fills are at that day's close.",
+        ))
+        st.caption(T(
             "呢頁嘅回測只覆蓋訓練期（2020-01-01 → 2024-12-31，實際由 2021-07-07 開始），"
             "所以將交易記錄篩選到 2025 年會顯示「沒有符合篩選條件的交易記錄」—— 唔係壞咗，"
-            "係呢個回測入面根本冇 2025 年交易。想睇 2025 年回測，請去「2025 實戰回測」頁。"
-        )
+            "係呢個回測入面根本冇 2025 年交易。想睇 2025 年回測，請去「2025 實戰回測」頁。",
+            "This backtest only covers the training period (2020-01-01 → 2024-12-31, effectively from 2021-07-07), "
+            "so filtering the trade log to 2025 shows \"No trades match the current filters\" — that is not a bug; "
+            "this backtest simply has no 2025 trades. For the 2025 backtest, open the \"2025 Live Backtest\" page.",
+        ))
         if metrics.get("warmup_days", 0) > 0:
-            st.caption(
+            st.caption(T(
                 f":material/hourglass_empty: 前 {metrics['warmup_days']} 個交易日為暖機期（累積 {bt.BacktestConfig().min_history} "
-                "個交易日歷史後才首次建倉），期間組合為 100% 現金。"
-            )
+                "個交易日歷史後才首次建倉），期間組合為 100% 現金。",
+                f":material/hourglass_empty: The first {metrics['warmup_days']} trading days are a warm-up period "
+                f"(the first position is opened after {bt.BacktestConfig().min_history} trading days of history), "
+                "during which the portfolio is 100% cash.",
+            ))
         if metrics.get("solver_failures", 0) > 0:
-            st.caption(
+            st.caption(T(
                 f":material/info: 有 {metrics['solver_failures']} 次再平衡的 SLSQP 未完全收斂，"
-                "已用可行性投影後的權重下單（權重仍滿足和 = 1、不做空、單資產上限）。"
-            )
+                "已用可行性投影後的權重下單（權重仍滿足和 = 1、不做空、單資產上限）。",
+                f":material/info: SLSQP did not fully converge on {metrics['solver_failures']} rebalances; "
+                "orders used the feasibility-projected weights (which still satisfy sum = 1, no shorting and the "
+                "single-asset cap).",
+            ))
 
     # --- 最新持倉 ---
     with st.container(border=True):
-        ui.section("最新持倉", metrics["end_date"])
+        ui.section(T("最新持倉", "Latest holdings"), metrics["end_date"])
         holdings = result.holdings
         if holdings.empty:
-            st.info("回測結束時沒有持倉。")
+            st.info(T("回測結束時沒有持倉。", "No holdings at the end of the backtest."))
         else:
+            c_sh, c_px, c_mv, c_w = (T("股數", "Shares"), T("價格 (HKD)", "Price (HKD)"),
+                                     T("持倉市值 (HKD)", "Market value (HKD)"), T("權重", "Weight"))
             holdings_view = holdings.rename(
                 columns={
-                    "ticker": "代碼",
-                    "name": "名稱",
-                    "shares": "股數",
-                    "price": "價格 (HKD)",
-                    "market_value": "持倉市值 (HKD)",
-                    "weight": "權重",
+                    "ticker": T("代碼", "Ticker"),
+                    "name": T("名稱", "Name"),
+                    "shares": c_sh,
+                    "price": c_px,
+                    "market_value": c_mv,
+                    "weight": c_w,
                 }
             )
+            holdings_view = tdf(holdings_view)  # 名稱欄嘅股票名
             st.dataframe(
                 holdings_view.style.format(
                     {
-                        "股數": "{:,.0f}",
-                        "價格 (HKD)": "{:,.2f}",
-                        "持倉市值 (HKD)": "{:,.0f}",
-                        "權重": "{:.2%}",
+                        c_sh: "{:,.0f}",
+                        c_px: "{:,.2f}",
+                        c_mv: "{:,.0f}",
+                        c_w: "{:.2%}",
                     }
                 ),
                 hide_index=True,
                 height=min(240, 40 + 36 * len(holdings_view)),
             )
             cash_weight = metrics["final_cash"] / metrics["final_value"] if metrics["final_value"] else 0.0
-            st.caption(
+            st.caption(T(
                 f"現金 {metrics['final_cash']:,.2f} HKD（佔 {cash_weight:.2%}）；"
                 f"持倉市值合計 {metrics['final_holdings_value']:,.0f} HKD。"
-                "持股為整手（唔可以買碎股），因此實際權重與目標權重嘅偏差可以係幾個百分點；手續費為 0。"
-            )
+                "持股為整手（唔可以買碎股），因此實際權重與目標權重嘅偏差可以係幾個百分點；手續費為 0。",
+                f"Cash {metrics['final_cash']:,.2f} HKD ({cash_weight:.2%}); "
+                f"total holdings value {metrics['final_holdings_value']:,.0f} HKD. "
+                "Holdings are in whole board lots (no odd lots), so actual weights can deviate from target by "
+                "several percentage points; fees are 0.",
+            ))
 
     # --- 每日市值 / 資產配置 ---
     with st.container(border=True):
-        ui.section("組合走勢")
+        ui.section(T("組合走勢", "Portfolio over time"))
         view = st.segmented_control(
-            "檢視", ["每日組合市值", "資產配置變化"], default="每日組合市值", key="records_chart_view",
+            T("檢視", "View"), ["每日組合市值", "資產配置變化"], default="每日組合市值", key="records_chart_view",
+            format_func=lambda v: T(v, {"每日組合市值": "Daily portfolio value", "資產配置變化": "Allocation over time"}[v]),
             label_visibility="collapsed",
         ) or "每日組合市值"
         if view == "每日組合市值":
@@ -1457,14 +1752,16 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
         st.pyplot(fig)
         plt.close(fig)
         if view == "資產配置變化":
-            st.caption("權重在相鄰兩次再平衡之間會隨價格漂移，再平衡日會被拉回目標權重——鋸齒狀就是再平衡的痕跡。")
+            st.caption(T("權重在相鄰兩次再平衡之間會隨價格漂移，再平衡日會被拉回目標權重——鋸齒狀就是再平衡的痕跡。",
+                         "Weights drift with prices between rebalances and are pulled back to target on each "
+                         "rebalance day — the saw-tooth pattern is the footprint of rebalancing."))
 
     # --- 交易記錄 ---
     trades = result.trade_records
     with st.container(border=True):
-        ui.section("交易記錄", f"{len(trades)} 筆 · 可篩選")
+        ui.section(T("交易記錄", "Trade log"), T(f"{len(trades)} 筆 · 可篩選", f"{len(trades)} trades · filterable"))
         if trades.empty:
-            st.info("回測期間沒有產生任何交易。")
+            st.info(T("回測期間沒有產生任何交易。", "No trades were generated during the backtest."))
         else:
             render_trade_table(
                 trades, key="trade", tickers=list(prices.columns),
@@ -1472,7 +1769,7 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
             )
             d1, d2, d3 = st.columns(3)
             d1.download_button(
-                "交易記錄 CSV",
+                T("交易記錄 CSV", "Trade log CSV"),
                 data=trades.to_csv(index=False).encode("utf-8-sig"),
                 file_name="trade_records.csv",
                 mime="text/csv",
@@ -1480,7 +1777,7 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
                 width="stretch",
             )
             d2.download_button(
-                "每日組合市值 CSV",
+                T("每日組合市值 CSV", "Daily portfolio value CSV"),
                 data=result.daily_portfolio.to_csv(index_label="date").encode("utf-8-sig"),
                 file_name="daily_portfolio.csv",
                 mime="text/csv",
@@ -1488,7 +1785,7 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
                 width="stretch",
             )
             d3.download_button(
-                "每日持倉明細 CSV",
+                T("每日持倉明細 CSV", "Daily holdings detail CSV"),
                 data=result.daily_holdings.to_csv(index=False).encode("utf-8-sig"),
                 file_name="daily_holdings.csv",
                 mime="text/csv",
@@ -1496,7 +1793,7 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
                 width="stretch",
             )
 
-    with st.expander("每日組合市值明細（前 20 行）", icon=":material/table_rows:"):
+    with st.expander(T("每日組合市值明細（前 20 行）", "Daily portfolio value detail (first 20 rows)"), icon=":material/table_rows:"):
         preview_columns = ["cash", "holdings_value", "total_value"] + [
             column for column in result.daily_portfolio.columns if column.endswith("_weight")
         ]
@@ -1511,9 +1808,12 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
             ),
             height=320,
         )
-        st.caption("完整數據請用上面的「每日組合市值 CSV」下載（欄位：date + cash + 各資產市值 + 各資產權重）。")
+        st.caption(T("完整數據請用上面的「每日組合市值 CSV」下載（欄位：date + cash + 各資產市值 + 各資產權重）。",
+                     "For the full data, use the \"Daily portfolio value CSV\" download above "
+                     "(columns: date + cash + each asset's market value + each asset's weight)."))
 
-    with st.expander("再平衡紀錄（每次的目標權重與換手）", icon=":material/sync:"):
+    with st.expander(T("再平衡紀錄（每次的目標權重與換手）", "Rebalance log (target weights and turnover each time)"),
+                     icon=":material/sync:"):
         st.dataframe(
             result.rebalance_log.style.format(
                 {
@@ -1530,9 +1830,13 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
         )
 
     ui.note(
-        "**這是簡化的模擬持倉**：以收盤價全額成交、無滑價、無最低佣金與印花稅，"
-        "整手交易會令權重偏離目標（例如 1 手匯豐約 HK$47,000，佔 HK$100,000 組合約 47%）。"
-        "數字僅用於課程示範，不代表真實交易結果，也不構成投資建議。",
+        T("**這是簡化的模擬持倉**：以收盤價全額成交、無滑價、無最低佣金與印花稅，"
+          "整手交易會令權重偏離目標（例如 1 手匯豐約 HK$47,000，佔 HK$100,000 組合約 47%）。"
+          "數字僅用於課程示範，不代表真實交易結果，也不構成投資建議。",
+          "**This is a simplified holdings simulation**: orders fill in full at the close with no slippage, "
+          "minimum commission or stamp duty, and board-lot trading pulls weights away from target (e.g. one lot "
+          "of HSBC is about HK$47,000, roughly 47% of a HK$100,000 portfolio). Figures are for course "
+          "demonstration only, do not represent real trading results and do not constitute investment advice."),
         "caution",
     )
 
@@ -1560,24 +1864,28 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
     overview = du.dataset_overview(prices)
 
     kpis([
-        ("樣本交易日", f"{overview['n_days']:,}"),
-        ("納入資產數目", f"{overview['n_assets']}"),
-        ("樣本起點", overview["start"]),
-        ("樣本終點", overview["end"]),
+        (T("樣本交易日", "Trading days"), f"{overview['n_days']:,}"),
+        (T("納入資產數目", "Assets included"), f"{overview['n_assets']}"),
+        (T("樣本起點", "Sample start"), overview["start"]),
+        (T("樣本終點", "Sample end"), overview["end"]),
     ])
     for message in data.messages:
-        st.caption(f"• {message}")
+        st.caption(f"• {tc(message)}")
 
-    with st.expander("清洗後的價格數據（最近 10 個交易日）", icon=":material/table_chart:"):
+    with st.expander(T("清洗後的價格數據（最近 10 個交易日）", "Cleaned price data (last 10 trading days)"),
+                     icon=":material/table_chart:"):
         st.dataframe(prices.tail(10).round(3), height=320)
-        st.caption(
+        st.caption(T(
             "清洗流程：只保留資產池標的 → 轉數值並清除 inf 與非正價格 → 剔除全空標的 → "
             "日期去重並升序 → 前向填充（處理停牌／單日缺漏） → 刪除仍有缺失的行 → "
-            "按固定順序排列欄位。"
-        )
+            "按固定順序排列欄位。",
+            "Cleaning steps: keep only universe assets → convert to numeric and drop inf and non-positive prices → "
+            "drop all-empty assets → de-duplicate and sort dates → forward-fill (trading halts / single-day gaps) → "
+            "drop rows still missing → order columns consistently.",
+        ))
         d1, d2 = st.columns(2)
         d1.download_button(
-            "下載清洗後價格 CSV",
+            T("下載清洗後價格 CSV", "Download cleaned prices CSV"),
             data=prices.to_csv(index=True).encode("utf-8-sig"),
             file_name=f"hk_prices_clean_{overview['start']}_{overview['end']}.csv",
             mime="text/csv",
@@ -1585,57 +1893,68 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
             width="stretch",
         )
         d2.download_button(
-            "下載清洗後價格 JSON",
+            T("下載清洗後價格 JSON", "Download cleaned prices JSON"),
             data=du.prices_to_json(prices, source=data.source).encode("utf-8"),
             file_name=f"hk_prices_clean_{overview['start']}_{overview['end']}.json",
             mime="application/json",
-            help="同一份清洗後價格，JSON 格式，方便離線重用 / 交功課時話俾老師知數據來源。",
+            help=T("同一份清洗後價格，JSON 格式，方便離線重用 / 交功課時話俾老師知數據來源。",
+                   "The same cleaned prices in JSON format, handy for offline reuse or for documenting the data "
+                   "source in coursework."),
             icon=":material/download:",
             width="stretch",
         )
 
     with st.container(border=True):
-        ui.section("歸一化價格走勢", "首日 = 100")
-        st.caption("把每隻股票的首個交易日都設為 100，用同一把尺比較不同價位股票的相對表現。")
+        ui.section(T("歸一化價格走勢", "Normalised price trends"), T("首日 = 100", "First day = 100"))
+        st.caption(T("把每隻股票的首個交易日都設為 100，用同一把尺比較不同價位股票的相對表現。",
+                     "Each stock's first trading day is set to 100 so stocks at different price levels can be "
+                     "compared on the same scale."))
         fig = eda.normalized_price_chart(prices, simulated=data.is_simulated)
         st.pyplot(fig)
         plt.close(fig)
 
     with st.container(border=True):
-        ui.section("年化收益與年化波動", "Markowitz 輸入")
-        st.caption(
+        ui.section(T("年化收益與年化波動", "Annualised return and volatility"), T("Markowitz 輸入", "Markowitz inputs"))
+        st.caption(T(
             f"年化收益 = 日收益率算術平均 × {du.TRADING_DAYS}；年化波動 = 日收益率標準差 × √{du.TRADING_DAYS}；"
-            f"年化協方差矩陣 = 日協方差矩陣 × {du.TRADING_DAYS}（Markowitz 的輸入）。"
-        )
+            f"年化協方差矩陣 = 日協方差矩陣 × {du.TRADING_DAYS}（Markowitz 的輸入）。",
+            f"Annualised return = arithmetic mean of daily returns × {du.TRADING_DAYS}; annualised volatility = "
+            f"standard deviation of daily returns × √{du.TRADING_DAYS}; annualised covariance matrix = daily "
+            f"covariance matrix × {du.TRADING_DAYS} (the Markowitz inputs).",
+        ))
         table = du.summary_table(prices, risk_free=du.RISK_FREE_RATE)
         sharpe_col = f"Sharpe (rf={du.RISK_FREE_RATE:.0%})"
         st.dataframe(
-            table.style.format(
-                {
+            tdf(table).style.format(
+                fmt({
                     "年化平均收益": "{:.2%}",
                     "年化波動": "{:.2%}",
                     sharpe_col: "{:.2f}",
                     "樣本內累計收益": "{:.2%}",
                     "樣本內 CAGR": "{:.2%}",
                     "樣本內最大回撤": "{:.2%}",
-                }
-            ).background_gradient(subset=["年化波動"], cmap="Oranges"),
+                })
+            ).background_gradient(subset=[tc("年化波動")], cmap="Oranges"),
             height=420,
         )
         fig = eda.risk_return_chart(ann_return, ann_vol, simulated=data.is_simulated)
         st.pyplot(fig)
         plt.close(fig)
 
-        with st.expander("年化協方差矩陣（Markowitz 輸入）", icon=":material/grid_on:"):
+        with st.expander(T("年化協方差矩陣（Markowitz 輸入）", "Annualised covariance matrix (Markowitz input)"),
+                         icon=":material/grid_on:"):
             st.dataframe(ann_cov.round(6), height=340)
-            st.caption("協方差矩陣為對稱矩陣，對角線為各股票的年化變異數。")
+            st.caption(T("協方差矩陣為對稱矩陣，對角線為各股票的年化變異數。",
+                         "The covariance matrix is symmetric; the diagonal holds each stock's annualised variance."))
 
     with st.container(border=True):
-        ui.section("日收益率相關性", "分散效果")
-        st.caption(
+        ui.section(T("日收益率相關性", "Daily return correlation"), T("分散效果", "Diversification"))
+        st.caption(T(
             "相關性越接近 1（深綠）代表兩隻股票同漲同跌，分散效果越弱；"
-            "越接近 0 或負值（偏紅）代表分散效果越好。"
-        )
+            "越接近 0 或負值（偏紅）代表分散效果越好。",
+            "Correlation closer to 1 (dark green) means two stocks move together and diversify poorly; "
+            "closer to 0 or negative (red) means better diversification.",
+        ))
         fig = eda.correlation_heatmap(returns, simulated=data.is_simulated)
         st.pyplot(fig)
         plt.close(fig)
@@ -1643,23 +1962,25 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
         corr = du.correlation_matrix(returns)
         mask = np.triu(np.ones(corr.shape), k=1).astype(bool)
         pairs = corr.where(mask).stack().sort_values()
+        corr_col = T("相關係數", "Correlation")
         col_left, col_right = st.columns(2)
         with col_left:
-            st.markdown("**相關性最高的 3 對（分散效果最差）**")
-            st.dataframe(pairs.tail(3)[::-1].rename("相關係數").to_frame().style.format("{:.3f}"))
+            st.markdown(T("**相關性最高的 3 對（分散效果最差）**", "**3 most correlated pairs (least diversification)**"))
+            st.dataframe(pairs.tail(3)[::-1].rename(corr_col).to_frame().style.format("{:.3f}"))
         with col_right:
-            st.markdown("**相關性最低的 3 對（分散效果最好）**")
-            st.dataframe(pairs.head(3).rename("相關係數").to_frame().style.format("{:.3f}"))
+            st.markdown(T("**相關性最低的 3 對（分散效果最好）**", "**3 least correlated pairs (most diversification)**"))
+            st.dataframe(pairs.head(3).rename(corr_col).to_frame().style.format("{:.3f}"))
 
-        with st.expander("日收益率分佈（檢查極端值／厚尾）", icon=":material/bar_chart:"):
+        with st.expander(T("日收益率分佈（檢查極端值／厚尾）", "Daily return distribution (outliers / fat tails)"),
+                         icon=":material/bar_chart:"):
             fig = eda.return_distribution_chart(returns)
             st.pyplot(fig)
             plt.close(fig)
 
     # --- K 線圖（富途式互動圖）---
     with st.container(border=True):
-        ui.section("K 線圖", "2020–2025 · 互動")
-        k_ticker, k_freq, k_mas, k_boll, k_macd = kline_controls(
+        ui.section(T("K 線圖", "Candlestick chart"), T("2020–2025 · 互動", "2020–2025 · interactive"))
+        k_ticker, k_freq, k_mas, k_boll, k_macd, k_candle = kline_controls(
             "kline", sorted(prices.columns), ["日K", "周K", "月K", "季K", "年K"], "日K",
         )
         try:
@@ -1667,24 +1988,32 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
             ohlc_res = du.resample_ohlc(ohlc, {"日K": "D", "周K": "W", "月K": "ME", "季K": "QE", "年K": "YE"}[k_freq])
             st.plotly_chart(
                 eda.kline_figure(
-                    ohlc_res, k_ticker, freq_label=k_freq,
-                    name=du.ASSET_UNIVERSE.get(k_ticker, ""),
-                    mas=k_mas, show_boll=k_boll, show_macd=k_macd,
+                    ohlc_res, k_ticker, freq_label=period_label(k_freq),
+                    name=tc(du.ASSET_UNIVERSE.get(k_ticker, "")),
+                    mas=k_mas, show_boll=k_boll, show_macd=k_macd, candle=k_candle,
                 ),
                 width="stretch",
             )
-            st.caption(
+            st.caption(T(
                 f"{k_freq}共 {len(ohlc_res)} 支蠟燭，{ohlc_res.index[0].date()} → {ohlc_res.index[-1].date()}。"
-                "升 = 紅、跌 = 綠；滑鼠移上去睇開高低收同成交量，拖曳放大、雙擊還原。"
-            )
-            with st.expander("圖表說明", icon=":material/info:"):
-                st.caption(
+                + ("升 = 紅、跌 = 綠；" if k_candle == "red_up" else "升 = 綠、跌 = 紅；") + "滑鼠移上去睇開高低收同成交量，拖曳放大、雙擊還原。",
+                f"{period_label(k_freq)}: {len(ohlc_res)} candles, {ohlc_res.index[0].date()} → {ohlc_res.index[-1].date()}. "
+                + ("Up = red, down = green; " if k_candle == "red_up" else "Up = green, down = red; ")
+                + "hover for OHLC and volume, drag to zoom, double-click to reset.",
+            ))
+            with st.expander(T("圖表說明", "About this chart"), icon=":material/info:"):
+                st.caption(T(
                     "X 軸只顯示交易日（跳過星期六／日同假期）。"
                     "OHLC 數據同收盤價一樣來自 yfinance（auto_adjust=True，已調整股息與拆股）。"
-                    "月K 由當月每日 K 線合成（開 = 月初第一個開市價，高／低 = 月內最高／最低，收 = 月底最後收市價）；年K 同理。"
-                )
+                    "月K 由當月每日 K 線合成（開 = 月初第一個開市價，高／低 = 月內最高／最低，收 = 月底最後收市價）；年K 同理。",
+                    "The x-axis shows trading days only (weekends and holidays skipped). "
+                    "OHLC data comes from yfinance like the closing prices (auto_adjust=True, adjusted for dividends "
+                    "and splits). Monthly candles are built from that month's daily candles (open = first open of "
+                    "the month, high / low = monthly high / low, close = last close of the month); yearly likewise.",
+                ))
         except Exception as exc:  # noqa: BLE001
-            st.error(f"讀取 {k_ticker} 嘅 K 線數據失敗：{exc}。請檢查網絡後重試。")
+            st.error(T(f"讀取 {k_ticker} 嘅 K 線數據失敗：{exc}。請檢查網絡後重試。",
+                       f"Failed to load candlestick data for {k_ticker}: {exc}. Check your network and retry."))
 
 
 # ---------------------------------------------------------------------------
@@ -1762,6 +2091,25 @@ def _score_filter_validation(force_mock: bool):
     return pd.DataFrame(rows) if rows else None
 
 
+VALIDATION_COLS_EN = {"期間": "Period", "風險等級": "Risk profile", "無過濾": "Unfiltered",
+                      "有框架": "With framework", "有過濾": "With filter", "差 (pp)": "Diff (pp)"}
+VALIDATION_PERIODS_EN = {"2022（跌市）": "2022 (bear market)", "2025（升市）": "2025 (bull market)"}
+
+
+def _validation_view(val: pd.DataFrame) -> pd.DataFrame:
+    """驗證表顯示層：快取函數出中文欄名，英文模式先喺度譯（風險等級名交俾 tc）。"""
+    if not i18n.is_en():
+        return val
+    out = val.rename(columns=VALIDATION_COLS_EN)
+    out["Period"] = out["Period"].map(lambda p: VALIDATION_PERIODS_EN.get(p, p))
+    out["Risk profile"] = out["Risk profile"].map(tc)
+    return out
+
+
+def _vcol(zh: str) -> str:
+    return T(zh, VALIDATION_COLS_EN[zh])
+
+
 def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
     """技術訊號頁：BOLL + 葛蘭碧買賣規則（2025 年回測真係用呢套落單）+
     三層跟蹤框架 + 舊評分表（只供參考，唔會影響交易）。
@@ -1775,89 +2123,119 @@ def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
         test_data = du.load_test_prices(force_mock=config.force_mock)
         full = pd.concat([prices, test_data.prices])
     except Exception as exc:  # noqa: BLE001
-        st.warning(f"讀取 2025 年日線數據失敗，只顯示訓練期訊號：{exc}")
+        st.warning(T(f"讀取 2025 年日線數據失敗，只顯示訓練期訊號：{exc}",
+                     f"Failed to load 2025 daily data; showing training-period signals only: {exc}"))
         full = prices
     if full.empty:
-        st.error("價格數據為空，請先跑 `python download_data.py`。")
+        st.error(T("價格數據為空，請先跑 `python download_data.py`。",
+                   "Price data is empty. Run `python download_data.py` first."))
         return
-    st.caption(f"日線數據：{len(full)} 行，{full.index[0].date()} → {full.index[-1].date()}。")
+    st.caption(T(f"日線數據：{len(full)} 行，{full.index[0].date()} → {full.index[-1].date()}。",
+                 f"Daily data: {len(full)} rows, {full.index[0].date()} → {full.index[-1].date()}."))
 
     with st.container(border=True):
-        ui.section("買賣規則：最新動作", "2025 回測用呢套落單")
+        ui.section(T("買賣規則：最新動作", "Trading rules: latest actions"),
+                   T("2025 回測用呢套落單", "used for 2025 backtest orders"))
         trade_latest = tr.latest_trade_rules(full, volume=du.load_locked_volume(force_mock=config.force_mock))
         st.dataframe(
-            trade_latest.style.format({"close": "{:.2f}", "BOLL_upper": "{:.2f}", "BOLL_mid": "{:.2f}", "BOLL_lower": "{:.2f}", "%B": "{:.2f}", "MA20": "{:.2f}", "DIF": "{:.2f}", "DEA": "{:.2f}"}),
+            tdf(trade_latest).style.format(fmt({"close": "{:.2f}", "BOLL_upper": "{:.2f}", "BOLL_mid": "{:.2f}", "BOLL_lower": "{:.2f}", "%B": "{:.2f}", "MA20": "{:.2f}", "DIF": "{:.2f}", "DEA": "{:.2f}"})),
             width="stretch",
         )
-        with st.expander("規則說明", icon=":material/menu_book:"):
-            st.caption(
+        with st.expander(T("規則說明", "Rule details"), icon=":material/menu_book:"):
+            st.caption(T(
                 "BOLL：收市價穿越上軌 + MACD 低位金叉 = BUY（突破買入）；穿越下軌 = BUY（超賣）；"
                 "由下向上穿越中線 = ADD；由上向下穿越中線 = SELL。"
                 "葛蘭碧（多條 MA 版）：MA5／MA10／MA20／MA60／MA120／MA250 各自用八大法則出訊號，"
                 "再多數票合併——買入票（BUY + ADD）多過賣出票而且 >= 3 張就 BUY（ADD 票多過純 BUY 票就 ADD），"
                 "賣出票多過買入票而且 >= 3 張就 SELL，其他情況 HOLD。"
                 "趨勢閘：隻股票處於多頭模式（bull）嗰日，SELL 訊號改為 HOLD（唔好同趨勢對抗）。"
-                "兩邊衝突就 HOLD；有 MACD 金叉確認嘅突破買入優先，壓過葛蘭碧賣出。"
-            )
+                "兩邊衝突就 HOLD；有 MACD 金叉確認嘅突破買入優先，壓過葛蘭碧賣出。",
+                "Bollinger Bands: close crossing above the upper band + a low-level MACD golden cross = BUY "
+                "(breakout); crossing below the lower band = BUY (oversold); crossing the middle band upward = ADD; "
+                "crossing it downward = SELL. "
+                "Granville (multi-MA version): MA5 / MA10 / MA20 / MA60 / MA120 / MA250 each generate signals "
+                "under Granville's eight rules, combined by majority vote — if buy votes (BUY + ADD) outnumber sell "
+                "votes and number at least 3, the result is BUY (ADD if ADD votes outnumber pure BUY votes); if sell "
+                "votes outnumber buy votes and number at least 3, SELL; otherwise HOLD. "
+                "Trend gate: on days when a stock is in bull mode, SELL becomes HOLD (don't fight the trend). "
+                "Conflicting signals give HOLD; a breakout buy confirmed by a MACD golden cross takes priority over "
+                "a Granville sell.",
+            ))
 
     with st.container(border=True):
-        ui.section("三層跟蹤框架", "只供參考")
+        ui.section(T("三層跟蹤框架", "Three-layer tracking framework"), T("只供參考", "for reference only"))
         regime_latest = rg.latest_regime(full)
         st.dataframe(
-            regime_latest.style.format({"收市價": "{:.2f}", "BOLL %B": "{:.2f}", "MACD DIF": "{:.2f}"}),
+            tdf(regime_latest).style.format(fmt({"收市價": "{:.2f}", "BOLL %B": "{:.2f}", "MACD DIF": "{:.2f}"})),
             width="stretch",
         )
-        with st.expander("框架驗證數據（即時計算）", icon=":material/fact_check:"):
+        with st.expander(T("框架驗證數據（即時計算）", "Framework validation (computed live)"), icon=":material/fact_check:"):
             val = _regime_validation(config.force_mock)
             if val is None:
-                st.caption("樣本不足，無法計算驗證表。")
+                st.caption(T("樣本不足，無法計算驗證表。", "Not enough data to compute the validation table."))
             else:
                 st.dataframe(
-                    val.style.format({"無過濾": "{:+.2%}", "有框架": "{:+.2%}", "差 (pp)": "{:+.2f}"}),
+                    _validation_view(val).style.format(
+                        {_vcol("無過濾"): "{:+.2%}", _vcol("有框架"): "{:+.2%}", _vcol("差 (pp)"): "{:+.2f}"}),
                     hide_index=True,
                 )
-                st.caption(
+                st.caption(T(
                     "**即時由程式計算，唔係手抄。**條件：HK$1,000,000、每日再平衡、整手、檔位價、$0 手續費；"
                     "2022 年嘅權重用 2020–2021 訓練（樣本薄，估計較粗），但開／關過濾用同一組權重，"
                     "所以邊際效果係公平對比。\n\n"
                     "2025 年是單邊升市，任何「減倉／迴避」型過濾都會拖低回報；框架嘅價值在跌市保護。"
-                    "所以預設**只顯示、不交易**——呢個決定本身要寫入報告。"
-                )
+                    "所以預設**只顯示、不交易**——呢個決定本身要寫入報告。",
+                    "**Computed live by the program, not copied by hand.** Assumptions: HK$1,000,000, daily "
+                    "rebalancing, board lots, tick sizes, $0 fees; 2022 weights are trained on 2020–2021 (a thin "
+                    "sample, so estimates are rough), but the filter on / off runs use the same weights, so the "
+                    "marginal effect is a fair comparison.\n\n"
+                    "2025 was a one-way bull market, so any \"reduce / avoid\" filter drags on returns; the "
+                    "framework's value is protection in falling markets. Hence the default is **display only, no "
+                    "trading** — a decision that itself belongs in the report.",
+                ))
 
     with st.container(border=True):
-        ui.section("舊評分制", "總分 -3 至 +3 · 僅供對照")
+        ui.section(T("舊評分制", "Legacy scoring system"), T("總分 -3 至 +3 · 僅供對照", "score -3 to +3 · comparison only"))
         latest = sg.latest_signals(full)
         st.dataframe(
-            latest.style.format({"收市價": "{:.2f}", "%B": "{:.2f}"}),
+            tdf(latest).style.format(fmt({"收市價": "{:.2f}", "%B": "{:.2f}"})),
             width="stretch",
         )
         scores = sg.panel_scores(full)
         tickers = st.multiselect(
-            "每日總分走勢：選擇股票", list(scores.columns), default=list(scores.columns), key="signal_tickers",
+            T("每日總分走勢：選擇股票", "Daily score trend: select stocks"), list(scores.columns),
+            default=list(scores.columns), key="signal_tickers",
         )
         if tickers:
             st.line_chart(scores[tickers])
-        with st.expander("趨勢過濾驗證數據（即時計算）", icon=":material/fact_check:"):
+        with st.expander(T("趨勢過濾驗證數據（即時計算）", "Trend-filter validation (computed live)"), icon=":material/fact_check:"):
             val = _score_filter_validation(config.force_mock)
             if val is None:
-                st.caption("樣本不足，無法計算驗證表。")
+                st.caption(T("樣本不足，無法計算驗證表。", "Not enough data to compute the validation table."))
             else:
                 st.dataframe(
-                    val.style.format({"無過濾": "{:+.2%}", "有過濾": "{:+.2%}", "差 (pp)": "{:+.2f}"}),
+                    _validation_view(val).style.format(
+                        {_vcol("無過濾"): "{:+.2%}", _vcol("有過濾"): "{:+.2%}", _vcol("差 (pp)"): "{:+.2f}"}),
                     hide_index=True,
                 )
-                st.caption(
+                st.caption(T(
                     "**即時由程式計算。**呢個「總分 -3..+3 趨勢過濾」實測幫唔到手（大部分組合變差、"
                     "交易單數多幾倍），所以只做追蹤顯示，唔參與交易。保留佢係為咗展示"
-                    "「試過、量化過、決定唔用」嘅過程——報告可以直接引用。"
-                )
+                    "「試過、量化過、決定唔用」嘅過程——報告可以直接引用。",
+                    "**Computed live by the program.** This \"score -3..+3 trend filter\" did not help in testing "
+                    "(most portfolios got worse and trade counts multiplied), so it is tracked for display only and "
+                    "does not drive trades. It is kept to show the process of \"tried it, measured it, decided "
+                    "against it\" — which the report can cite directly.",
+                ))
 
 
 def page_assess() -> None:
     page_header(
-        "風險評估",
-        "回答 8 條問題，系統會分為 <b>保守 / 平穩 / 激進</b> 三檔，"
-        "再決定 Markowitz 嘅目標函數同單資產上限。",
+        T("風險評估", "Risk Assessment"),
+        T("回答 8 條問題，系統會分為 <b>保守 / 平穩 / 激進</b> 三檔，"
+          "再決定 Markowitz 嘅目標函數同單資產上限。",
+          "Answer 8 questions to be placed in one of three profiles — <b>Conservative / Balanced / Aggressive</b> — "
+          "which sets the Markowitz objective and single-asset cap."),
         step=0,
     )
     if not st.session_state.get("assessment_done"):
@@ -1865,57 +2243,66 @@ def page_assess() -> None:
         return
     profile = rp.profile_from_key(st.session_state["risk_profile_key"])
     with st.container(border=True):
-        ui.section("你已完成風險評估", profile.name)
-        st.markdown(f"**{profile.headline}**")
-        st.markdown(profile.strategy)
+        ui.section(T("你已完成風險評估", "Risk assessment complete"), tc(profile.name))
+        st.markdown(f"**{tc(profile.headline)}**")
+        st.markdown(tc(profile.strategy))
         c1, c2, _ = st.columns([1, 1, 1.5])
-        c1.page_link(PAGES["portfolio"], label="查看推薦組合", icon=":material/arrow_forward:", width="stretch")
-        if c2.button("重新填寫問卷", icon=":material/restart_alt:", width="stretch"):
+        c1.page_link(PAGES["portfolio"], label=T("查看推薦組合", "View recommended portfolio"),
+                     icon=":material/arrow_forward:", width="stretch")
+        if c2.button(T("重新填寫問卷", "Retake questionnaire"), icon=":material/restart_alt:", width="stretch"):
             reset_assessment()
             st.rerun()
-    ui.note(
+    ui.note(T(
         "想比較不同風險等級？重新填寫問卷，用不同答案再提交一次，"
-        "即可看到 min_variance / max_sharpe / max_return 三種目標下的權重差異。"
-    )
+        "即可看到 min_variance / max_sharpe / max_return 三種目標下的權重差異。",
+        "Want to compare risk profiles? Retake the questionnaire with different answers to see how weights "
+        "differ under the min_variance / max_sharpe / max_return objectives.",
+    ))
 
 
 def page_portfolio() -> None:
     page_header(
-        "推薦組合",
-        "按你嘅風險等級用 <b>Markowitz</b> 優化權重（不做空、設單資產上限），"
-        "附有效前沿同樣本內表現。",
+        T("推薦組合", "Recommended Portfolio"),
+        T("按你嘅風險等級用 <b>Markowitz</b> 優化權重（不做空、設單資產上限），"
+          "附有效前沿同樣本內表現。",
+          "Weights optimised with <b>Markowitz</b> for your risk profile (no shorting, single-asset cap), "
+          "with the efficient frontier and in-sample performance."),
         step=1,
     )
-    if require_profile("推薦組合") is None:
+    if require_profile(T("推薦組合", "The recommended portfolio")) is None:
         return
     render_result(
         CTX["returns"], CTX["mean_returns"], CTX["cov_matrix"],
         get_ml_predictions(), get_vol_forecast(),
     )
-    next_step("history", "下一步：歷史回測（2021–2024 模擬持倉）")
+    next_step("history", T("下一步：歷史回測（2021–2024 模擬持倉）", "Next: historical backtest (2021–2024 simulated holdings)"))
 
 
 def page_history() -> None:
     page_header(
-        "歷史回測",
-        "喺訓練期（2021-07 → 2024-12）逐日用「當日及之前」數據重新優化，"
-        "模擬整手持倉、交易明細同每日市值。",
+        T("歷史回測", "Historical Backtest"),
+        T("喺訓練期（2021-07 → 2024-12）逐日用「當日及之前」數據重新優化，"
+          "模擬整手持倉、交易明細同每日市值。",
+          "Re-optimises daily over the training period (2021-07 → 2024-12) using only data up to each day, "
+          "simulating board-lot holdings, trade details and daily portfolio value."),
         step=2,
     )
-    profile = require_profile("歷史回測")
+    profile = require_profile(T("歷史回測", "The historical backtest"))
     if profile is None:
         return
     render_investment_records(CTX["prices"], profile, CTX["cfg"])
-    next_step("oos", "下一步：2025 實戰回測（樣本外）")
+    next_step("oos", T("下一步：2025 實戰回測（樣本外）", "Next: 2025 live backtest (out-of-sample)"))
 
 
 def page_oos() -> None:
     page_header(
-        "2025 實戰回測",
-        "權重由訓練期計出、成個 2025 年唔變；買賣由 <b>BOLL + 葛蘭碧</b> 訊號觸發，對比恆生指數。",
+        T("2025 實戰回測", "2025 Live Backtest"),
+        T("權重由訓練期計出、成個 2025 年唔變；買賣由 <b>BOLL + 葛蘭碧</b> 訊號觸發，對比恆生指數。",
+          "Weights are fixed from the training period for all of 2025; trades are triggered by "
+          "<b>Bollinger + Granville</b> signals and benchmarked against the Hang Seng Index."),
         step=3,
     )
-    profile = require_profile("2025 實戰回測")
+    profile = require_profile(T("2025 實戰回測", "The 2025 live backtest"))
     if profile is None:
         return
     render_2025_backtest(profile, CTX["mean_returns"], CTX["cov_matrix"], get_ml_predictions(), CTX["cfg"])
@@ -1923,29 +2310,37 @@ def page_oos() -> None:
 
 def page_market() -> None:
     page_header(
-        "市場數據",
-        "10 隻港股嘅清洗後價格、收益與風險統計、相關性同互動 K 線。",
+        T("市場數據", "Market Data"),
+        T("10 隻港股嘅清洗後價格、收益與風險統計、相關性同互動 K 線。",
+          "Cleaned prices, return and risk statistics, correlations and interactive candlestick charts for "
+          "10 Hong Kong stocks."),
     )
     render_eda(CTX["prices"], CTX["data"])
 
 
 def page_signals() -> None:
     page_header(
-        "技術訊號",
-        "每隻股票最新嘅 BOLL／葛蘭碧買賣動作（2025 回測用呢套），以及兩套只供參考嘅追蹤框架。",
+        T("技術訊號", "Technical Signals"),
+        T("每隻股票最新嘅 BOLL／葛蘭碧買賣動作（2025 回測用呢套），以及兩套只供參考嘅追蹤框架。",
+          "Latest Bollinger / Granville trading actions for each stock (the rules used in the 2025 backtest), "
+          "plus two tracking frameworks for reference only."),
     )
     render_signals(CTX["prices"], CTX["cfg"])
 
 
 def page_volatility() -> None:
     page_header(
-        "波動率模型",
-        "用 <b>HAR-RV</b> 預測未來 5 日波動（walk-forward 有真實樣本外預測力），"
-        "再把風險預測接回組合權重。",
+        T("波動率模型", "Volatility Model"),
+        T("用 <b>HAR-RV</b> 預測未來 5 日波動（walk-forward 有真實樣本外預測力），"
+          "再把風險預測接回組合權重。",
+          "Forecasts 5-day forward volatility with <b>HAR-RV</b> (genuine out-of-sample skill in walk-forward "
+          "tests) and feeds the risk forecast back into portfolio weights."),
     )
     fc = get_vol_forecast()
     if fc is None:
-        ui.empty_state("ML 模式未開啟", "側邊欄「ML 模式」揀「波動率預測」就會載入這個頁面。")
+        ui.empty_state(T("ML 模式未開啟", "ML mode is off"),
+                       T("側邊欄「ML 模式」揀「波動率預測」就會載入這個頁面。",
+                         "Choose \"Volatility forecast\" under \"ML mode\" in the sidebar to load this page."))
         return
     profile = rp.profile_from_key(st.session_state.get("risk_profile_key")) if \
         st.session_state.get("assessment_done") else rp.RISK_PROFILES["balanced"]
@@ -1955,13 +2350,13 @@ def page_volatility() -> None:
 def main() -> None:
     PAGES.clear()
     PAGES.update(
-        assess=st.Page(page_assess, title="風險評估", icon=":material/assignment:", url_path="assessment", default=True),
-        portfolio=st.Page(page_portfolio, title="推薦組合", icon=":material/donut_large:", url_path="portfolio"),
-        history=st.Page(page_history, title="歷史回測", icon=":material/history:", url_path="history"),
-        oos=st.Page(page_oos, title="2025 實戰回測", icon=":material/query_stats:", url_path="backtest-2025"),
-        market=st.Page(page_market, title="市場數據", icon=":material/monitoring:", url_path="market"),
-        signals=st.Page(page_signals, title="技術訊號", icon=":material/sensors:", url_path="signals"),
-        volatility=st.Page(page_volatility, title="波動率模型", icon=":material/ssid_chart:", url_path="volatility"),
+        assess=st.Page(page_assess, title=T("風險評估", "Risk Assessment"), icon=":material/assignment:", url_path="assessment", default=True),
+        portfolio=st.Page(page_portfolio, title=T("推薦組合", "Portfolio"), icon=":material/donut_large:", url_path="portfolio"),
+        history=st.Page(page_history, title=T("歷史回測", "Backtest"), icon=":material/history:", url_path="history"),
+        oos=st.Page(page_oos, title=T("2025 實戰回測", "2025 Backtest"), icon=":material/query_stats:", url_path="backtest-2025"),
+        market=st.Page(page_market, title=T("市場數據", "Market Data"), icon=":material/monitoring:", url_path="market"),
+        signals=st.Page(page_signals, title=T("技術訊號", "Signals"), icon=":material/sensors:", url_path="signals"),
+        volatility=st.Page(page_volatility, title=T("波動率模型", "Volatility"), icon=":material/ssid_chart:", url_path="volatility"),
     )
     # 頂部導航：只會執行目前嗰頁（舊版 st.tabs 每次互動都要跑晒 5 個 tab）。
     current = st.navigation(list(PAGES.values()), position="top")
@@ -1969,17 +2364,20 @@ def main() -> None:
     cfg = render_sidebar()
 
     if cfg.start >= cfg.end:
-        st.error("起始日期必須早於結束日期，請在左側側邊欄調整。")
+        st.error(T("起始日期必須早於結束日期，請在左側側邊欄調整。",
+                   "The start date must be before the end date; adjust it in the sidebar."))
         st.stop()
 
     data = load_market_data(cfg.start, cfg.end, cfg.force_mock)
     prices = data.prices
 
     if prices.empty:
-        st.error("清洗後沒有任何有效數據，請調整日期區間或勾選「強制使用模擬數據」。")
+        st.error(T("清洗後沒有任何有效數據，請調整日期區間或勾選「強制使用模擬數據」。",
+                   "No valid data after cleaning; adjust the date range or tick \"Force simulated data\"."))
         st.stop()
     if prices.shape[1] < 2:
-        st.error("有效標的少於 2 隻，無法計算組合效果，請調整日期區間。")
+        st.error(T("有效標的少於 2 隻，無法計算組合效果，請調整日期區間。",
+                   "Fewer than 2 valid assets, so portfolio effects cannot be computed; adjust the date range."))
         st.stop()
 
     returns = du.daily_returns(prices)
@@ -1994,7 +2392,7 @@ def main() -> None:
     )
 
     current.run()
-    ui.footer(DISCLAIMER)
+    ui.footer(disclaimer())
 
 
 if __name__ == "__main__":

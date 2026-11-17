@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 from matplotlib.ticker import FuncFormatter, PercentFormatter
 
+import i18n
+
 def _PALETTE(i: int) -> str:
     """分類色：跟 matplotlib 主題 (ui_theme.apply_chart_theme) 嘅 axes.prop_cycle。"""
     colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
@@ -321,7 +323,7 @@ def portfolio_vs_hsi_animated(
     daily_portfolio: pd.DataFrame,
     hsi_prices: pd.Series,
     frame_ms: int = 40,
-    title: str = "組合 vs 恆指（2025 年動畫）",
+    title: str | None = None,
     initial_index: int | None = None,
 ) -> "go.Figure":
     """動畫版組合 vs 恆指：Plotly frames + 播放掣，似一條片咁由 2025-01-02
@@ -346,6 +348,11 @@ def portfolio_vs_hsi_animated(
     - 播放掣放右上角，標題靠左，唔會再遮住標題同圖例。
     """
     import plotly.graph_objects as go
+
+    if title is None:
+        title = i18n.T("組合 vs 恆指（2025 年動畫）", "Portfolio vs HSI (2025 animation)")
+    port_lbl, hsi_lbl = i18n.T("組合", "Portfolio"), i18n.T("恆指", "HSI")
+    date_lbl, sep = i18n.T("日期", "Date"), i18n.T("：", ": ")
 
     # --- 每日收市組合（小時線 → 每日最後一枝）同每日恆指，對齊到同一日 ---
     dp = daily_portfolio.copy()
@@ -373,7 +380,7 @@ def portfolio_vs_hsi_animated(
     def _title(i: int) -> str:
         return (
             f"{title} — {dates[i].strftime('%Y-%m-%d')} | "
-            f"組合 {port_ret[i]:+.1%} | 恆指 {hsi_ret[i]:+.1%}"
+            f"{port_lbl} {port_ret[i]:+.1%} | {hsi_lbl} {hsi_ret[i]:+.1%}"
         )
 
     def _traces(i: int) -> list:
@@ -381,13 +388,13 @@ def portfolio_vs_hsi_animated(
         return [
             go.Scatter(
                 x=dates[:n], y=port_ret[:n], mode="lines",
-                line=dict(color="#42a5f5", width=2.0), name="組合",
-                hovertemplate="日期：%{x|%Y-%m-%d}<br>組合：%{y:.1%}<extra></extra>",
+                line=dict(color="#42a5f5", width=2.0), name=port_lbl,
+                hovertemplate=f"{date_lbl}{sep}%{{x|%Y-%m-%d}}<br>{port_lbl}{sep}%{{y:.1%}}<extra></extra>",
             ),
             go.Scatter(
                 x=dates[:n], y=hsi_ret[:n], mode="lines",
-                line=dict(color="#ff9800", width=2.0, dash="dash"), name="恆指",
-                hovertemplate="日期：%{x|%Y-%m-%d}<br>恆指：%{y:.1%}<extra></extra>",
+                line=dict(color="#ff9800", width=2.0, dash="dash"), name=hsi_lbl,
+                hovertemplate=f"{date_lbl}{sep}%{{x|%Y-%m-%d}}<br>{hsi_lbl}{sep}%{{y:.1%}}<extra></extra>",
             ),
         ]
 
@@ -413,7 +420,7 @@ def portfolio_vs_hsi_animated(
             legend=dict(orientation="h", y=1.02, x=0),
             xaxis=dict(range=[dates[0], dates[-1]], zeroline=False),
             yaxis=dict(
-                range=[lo, hi], tickformat=".0%", title_text="累計回報",
+                range=[lo, hi], tickformat=".0%", title_text=i18n.T("累計回報", "Cumulative return"),
                 side="right", zeroline=False,
             ),
             updatemenus=[
@@ -422,19 +429,19 @@ def portfolio_vs_hsi_animated(
                     y=1.12, x=1.0, xanchor="right", yanchor="top",
                     buttons=[
                         dict(
-                            label="▶ 播放", method="animate",
+                            label=i18n.T("▶ 播放", "▶ Play"), method="animate",
                             args=[None, {"frame": {"duration": frame_ms, "redraw": True},
                                         "fromcurrent": True, "mode": "immediate",
                                         "transition": {"duration": 0}}],
                         ),
                         dict(
-                            label="⏸ 暫停", method="animate",
+                            label=i18n.T("⏸ 暫停", "⏸ Pause"), method="animate",
                             args=[[None], {"frame": {"duration": 0, "redraw": False},
                                             "mode": "immediate",
                                             "transition": {"duration": 0}}],
                         ),
                         dict(
-                            label="↺ 由頭播", method="animate",
+                            label=i18n.T("↺ 由頭播", "↺ Restart"), method="animate",
                             args=[None, {"frame": {"duration": frame_ms, "redraw": True},
                                         "fromcurrent": False, "mode": "immediate",
                                         "transition": {"duration": 0}}],
