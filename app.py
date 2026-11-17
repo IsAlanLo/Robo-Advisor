@@ -9,7 +9,7 @@
 投資流程（頁頂有步驟條，每頁底有「下一步」連結）：
 1. 風險評估：8 題問卷；提交後自動跳去推薦組合。
 2. 推薦組合：風險等級、Markowitz 權重、有效前沿、樣本內曲線（可選 ML 增強）。
-3. 歷史回測：訓練期（2021–2024）滾動再平衡模擬持倉與交易明細。
+3. 歷史回測：訓練期（2020–2024）滾動再平衡模擬持倉與交易明細。
 4. 2025 實戰回測：固定權重 + BOLL／葛蘭碧訊號，對比恆指，K 線買賣點。
 研究工具（唔使先做問卷）：
 5. 市場數據：清洗後價格、EDA、K 線。
@@ -107,7 +107,7 @@ ui.inject_css(UI_MODE)
 # ---------------------------------------------------------------------------
 # 數據載入（帶快取，避免每次 rerun 都重新下載）
 # ---------------------------------------------------------------------------
-@st.cache_data(show_spinner="正在下載並清洗港股日線數據…", ttl=3600)
+@st.cache_data(show_spinner=False, ttl=3600)  # 2026-11-18：spinner 文字改由呼叫處 st.spinner(T(...)) 譯（decorator 喺 import 時求值，T() 嗰陣未 set_lang）
 def load_market_data(start: str, end: str, force_mock: bool) -> du.MarketData:
     # V2: 數據唔係由 app.py 直接下載。先讀 data/train_prices_2020_2024.json
     # (由 download_data.py 用富途 OpenAPI 下載)；檔案唔存在先至下載。
@@ -115,13 +115,13 @@ def load_market_data(start: str, end: str, force_mock: bool) -> du.MarketData:
     return du.load_locked_prices(force_mock=force_mock)
 
 
-@st.cache_data(show_spinner="正在為每隻股票訓練 RandomForest 模型…", ttl=3600)
+@st.cache_data(show_spinner=False, ttl=3600)  # 2026-11-18：spinner 文字改由呼叫處 st.spinner(T(...)) 譯
 def load_ml_predictions(prices: pd.DataFrame) -> ml.MLPredictions:
     """快取 ML 預測結果（RF 訓練需要幾秒，避免每次 rerun 重跑）。"""
     return ml.predict_annual_returns(prices)
 
 
-@st.cache_data(show_spinner="正在做波動率 walk-forward 評估…")
+@st.cache_data(show_spinner=False)  # 2026-11-18：spinner 文字改由呼叫處 st.spinner(T(...)) 譯
 def load_vol_forecast(prices: pd.DataFrame) -> "vb.VolForecastResult":
     """快取波動率預測（HAR + RF 對照，10 隻 × walk-forward 約 3–6 秒）。"""
     return vb.predict_volatility(prices, include_rf=True)
@@ -183,7 +183,7 @@ def _cached_2025_backtest(
     )
 
 
-@st.cache_data(show_spinner="正在模擬持倉與交易明細…", ttl=3600)
+@st.cache_data(show_spinner=False, ttl=3600)  # 2026-11-18：spinner 文字改由呼叫處 st.spinner(T(...)) 譯
 def load_backtest(
     prices: pd.DataFrame,
     profile_key: str,
@@ -230,8 +230,7 @@ def flow_steps() -> list[str]:
 
 PAGES: dict[str, st.Page] = {}  # main() 每次 run 重新填：key → st.Page
 CTX: dict = {}                  # main() 每次 run 重新填：cfg / data / prices / returns / mean_returns / cov_matrix
-CANDLE_OPTIONS = {"紅升綠跌": "red_up", "綠升紅跌": "green_up"}  # label → eda.CANDLE_SCHEMES key
-CANDLE_EN = {"紅升綠跌": "Red up / green down", "綠升紅跌": "Green up / red down"}
+# 蠟燭配色固定「綠升紅跌」（2026-11-18 使用者決定，移除「紅升綠跌」選項；見 kline_controls）。
 MA_OPTIONS = ["MA5", "MA10", "MA20", "MA30", "MA60", "MA120", "MA250"]
 # K 線週期：中文係穩定選項值（下游用嚟揀 resample 規則），英文只係顯示。
 PERIOD_EN = {"小時K": "Hourly", "日K": "Daily", "周K": "Weekly", "月K": "Monthly", "季K": "Quarterly", "年K": "Yearly"}
@@ -264,7 +263,7 @@ def page_header(title: str, subtitle_html: str, step: int | None = None) -> None
             ("ok" if cfg.use_ml else "warn", "ML", "ON" if cfg.use_ml else "OFF"),
             ("ok" if profile_key else "warn", T("風險等級", "Risk profile"),
              short_profile_name(rp.profile_from_key(profile_key)) if profile_key else T("未評估", "Not assessed")),
-            ("info", T("漲跌色", "Colours"), T("紅升綠跌", "Red up / green down")),
+            ("info", T("漲跌色", "Colours"), T("綠升紅跌", "Green up / red down")),
         ],
     )
     if step is not None:
@@ -295,7 +294,7 @@ def next_step(key: str, label: str) -> None:
 def kpis(items: list[tuple], per_row: int = 4) -> None:
     """一排排 st.metric；item = (label, value)、(label, value, delta) 或 (label, value, delta, delta_color)。
 
-    升跌色預設 "inverse"：港股慣例紅升綠跌，同 K 線圖一致（呢個 dashboard 嘅招牌細節）。
+    升跌色預設 "normal"：綠升紅跌，同 K 線圖一致。
     卡片一樣高：包喺 keyed container（kpis_d_* = 組入面有升跌行，所有卡都預留嗰行；kpis_n_* = 冇），
     CSS 見 ui_theme「KPI 一樣高」。
     """
@@ -314,21 +313,23 @@ def kpis(items: list[tuple], per_row: int = 4) -> None:
         for i in range(0, len(items), per_row):
             cols = st.columns(per_row)
             for col, item in zip(cols, items[i:i + per_row]):
-                label, value, delta, color = (*item, *(None, "inverse")[len(item) - 2:])
+                label, value, delta, color = (*item, *(None, "normal")[len(item) - 2:])
                 col.metric(label, value, delta, delta_color=color)
 
 
 def get_ml_predictions() -> ml.MLPredictions | None:
     """只有揀「收益預測」而且已提交問卷先訓練（RF 要幾秒；有快取）。"""
     if CTX["cfg"].use_ml and st.session_state.get("assessment_done"):
-        return load_ml_predictions(CTX["prices"])
+        with st.spinner(T("正在為每隻股票訓練 RandomForest 模型…", "Training a RandomForest model for each stock…")):
+            return load_ml_predictions(CTX["prices"])
     return None
 
 
 def get_vol_forecast() -> "vb.VolForecastResult | None":
     """波動率預測（HAR-RV）。揀「波動率預測」模式先跑（walk-forward 評估要幾秒，有快取）。"""
     if CTX["cfg"].ml_mode == "vol":
-        return load_vol_forecast(CTX["prices"])
+        with st.spinner(T("正在做波動率 walk-forward 評估…", "Running the volatility walk-forward evaluation…")):
+            return load_vol_forecast(CTX["prices"])
     return None
 
 
@@ -367,7 +368,22 @@ def render_trade_table(
     styler = display.style.format({k: v for k, v in formats.items() if k in display.columns})
     if style_rows:
         styler = styler.apply(_trade_row_background, axis=1)
-    st.dataframe(styler, hide_index=True, height=420)
+    # 2026-11-18：觸發訊號欄要夠闊先睇到成句原因——Streamlit 會將超出欄闊嘅文字截斷（用 …），
+    # 唔係撳入去都睇唔到。闊度按當下篩選後最長嗰句計；每字預留得更鬆（中文字 20px、英文字母 9px，
+    # 另加 80px cell padding），因為實測 17px/字都唔夠——中文版最長嗰句（94 字）計得 1154px，
+    # 實際顯示仍爭「250）」幾隻字先睇得晒（Windows 中文字體＋padding 比預期闊）。
+    # 最長英文原因 179 字 ≈ 1690px、中文 94 字 ≈ 1400px，全部喺 1800px 上限內。
+    column_config = {}
+    _detail_col = tc("觸發訊號")
+    if _detail_col in display.columns:
+        _max_px = max(
+            (sum(20 if "\u4e00" <= _ch <= "\u9fff" else 9 for _ch in str(_v))
+             for _v in display[_detail_col]),
+            default=0,
+        )
+        column_config[_detail_col] = st.column_config.TextColumn(
+            _detail_col, width=max(300, min(1800, _max_px + 80)))
+    st.dataframe(styler, hide_index=True, height=420, column_config=column_config or None)
     fee_text = (T(f"、手續費 {float(filtered['fee'].sum()):,.2f} HKD", f", fees {float(filtered['fee'].sum()):,.2f} HKD")
                 if "fee" in filtered.columns else "")
     st.caption(T(
@@ -379,27 +395,22 @@ def render_trade_table(
 
 
 def kline_controls(prefix: str, tickers: list[str], periods: list[str], default_period: str):
-    """K 線圖控制列（市場數據頁同 2025 回測頁共用）。回傳 (股票, 週期, 均線, BOLL, MACD, 蠟燭配色)。"""
-    c1, c2, c6 = st.columns([1, 1.5, 0.9])
+    """K 線圖控制列（市場數據頁同 2025 回測頁共用）。回傳 (股票, 週期, 均線, BOLL, MACD, 蠟燭配色)。
+
+    蠟燭配色固定「綠升紅跌」（2026-11-18 使用者決定，移除「紅升綠跌」選項）。
+    """
+    c1, c2 = st.columns([1, 1.5])
     ticker = c1.selectbox(T("股票", "Stock"), options=tickers, index=0, key=f"{prefix}_ticker",
                           format_func=lambda c: f"{c} {tc(du.ASSET_UNIVERSE.get(c, ''))}")
     with c2:
         freq = st.segmented_control(T("週期", "Period"), periods, default=default_period, key=f"{prefix}_freq",
                                     format_func=period_label) or default_period
-    with c6:
-        candle = st.segmented_control(
-            T("蠟燭顏色", "Candle colours"), list(CANDLE_OPTIONS), default="紅升綠跌", key=f"{prefix}_candle",
-            format_func=lambda c: T(c, CANDLE_EN[c]),
-            help=T("紅升綠跌：港股／A 股慣例。綠升紅跌：歐美慣例。",
-                   "Red up / green down: Hong Kong / China A-share convention. "
-                   "Green up / red down: US / European convention."),
-        ) or "紅升綠跌"
     c3, c4, c5 = st.columns([3, 1, 1], vertical_alignment="bottom")
     with c3:
         mas = st.pills(T("均線", "Moving averages"), MA_OPTIONS, selection_mode="multi", default=["MA5", "MA10", "MA20"], key=f"{prefix}_ma")
     boll = c4.toggle("BOLL (20, 2σ)", value=False, key=f"{prefix}_boll")
     macd = c5.toggle("MACD (12, 26, 9)", value=False, key=f"{prefix}_macd")
-    return ticker, freq, tuple(mas or ()), boll, macd, CANDLE_OPTIONS[candle]
+    return ticker, freq, tuple(mas or ()), boll, macd, "green_up"
 
 
 # ---------------------------------------------------------------------------
@@ -1108,7 +1119,7 @@ def render_2025_backtest(
     """2025 年樣本外回測頁：回測區間固定 2025-01-01 → 2025-12-31。
 
     點解要獨立一頁：「歷史回測」頁嘅回測只係用訓練期價格
-    (2020-01-01 → 2024-12-31，實際 2021-07-07 → 2024-12-31) 跑，冇 2025 年交易。
+    (2020-01-01 → 2024-12-31，60 個交易日暖機期後由 2020-03-30 首次建倉）跑，冇 2025 年交易。
     呢頁先至係真正跑 2025 年：權重由訓練期計出，成個 2025 年都唔變，
     每個交易日收市檢查一次訊號；
     買賣由 BOLL + 葛蘭碧八大法則訊號觸發。2025 年價格只用嚟成交、計市值同決定買賣股數，
@@ -1191,21 +1202,15 @@ def render_2025_backtest(
         f"回測區間 {metrics['start_date']} → {metrics['end_date']}（{metrics['trading_days']} 個交易日），"
         f"{metrics['rebalance_count']} 次再平衡，交易 {metrics['trade_count']} 筆"
         f"（買 {metrics['buy_count']} / 賣 {metrics['sell_count']}），"
-        f"手續費 {metrics['total_fees']:,.2f} HKD（$0 假設，見下）；"
+        f"手續費 {metrics['total_fees']:,.2f} HKD（$0 假設）；"
         f"年化波動 {vol_text}。",
         f"Initial capital {metrics['initial_capital']:,.0f} HKD; "
         f"backtest period {metrics['start_date']} → {metrics['end_date']} ({metrics['trading_days']} trading days), "
         f"{metrics['rebalance_count']} rebalances, {metrics['trade_count']} trades "
         f"(buy {metrics['buy_count']} / sell {metrics['sell_count']}), "
-        f"fees {metrics['total_fees']:,.2f} HKD ($0 assumption, see below); "
+        f"fees {metrics['total_fees']:,.2f} HKD ($0 assumption); "
         f"annual volatility {vol_text}.",
     ))
-    st.warning(
-        T("**手續費設定為 $0，數字會高估真實回報。**這是刻意的簡化假設（組別決定）。",
-          "**Fees are set to $0, so these figures overstate real returns.** This is a deliberate "
-          "simplifying assumption (a group decision)."),
-        icon=":material/payments:",
-    )
     if hsi_tr_ret is not None and hsi_ret is not None:
         st.caption(T(
             f"兩個恆指基準：**^HSI {hsi_ret:+.2%}** 係價格指數（唔計股息），"
@@ -1395,9 +1400,9 @@ def render_2025_backtest(
                 disp25 = ohlc25_res[(ohlc25_res.index >= "2025-01-01") & (ohlc25_res.index < "2026-01-01")]
                 st.caption(T(
                     f"{k25_freq}共 {len(disp25)} 支蠟燭，{k25_ticker} 喺 2025 年有 {n_bs} 單交易。"
-                    + ("升 = 紅、跌 = 綠；" if k25_candle == "red_up" else "升 = 綠、跌 = 紅；") + "B = 買入、S = 賣出（滑鼠移上去睇股數同成交價）。",
+                    + "升 = 綠、跌 = 紅；B = 買入、S = 賣出（滑鼠移上去睇股數同成交價）。",
                     f"{period_label(k25_freq)}: {len(disp25)} candles; {k25_ticker} had {n_bs} trades in 2025. "
-                    + ("Up = red, down = green; " if k25_candle == "red_up" else "Up = green, down = red; ")
+                    + "Up = green, down = red; "
                     + "B = buy, S = sell (hover for shares and fill price).",
                 ))
             else:
@@ -1458,21 +1463,6 @@ def render_2025_backtest(
             st.error(T(f"讀取 {k25_ticker} 嘅 K 線數據失敗：{exc}。請檢查網絡後重試。",
                        f"Failed to load candlestick data for {k25_ticker}: {exc}. Check your network and retry."))
 
-    # --- 買賣熱力圖（2025 年）---
-    with st.container(border=True):
-        ui.section(T("買賣熱力圖", "Trade heatmap"), T("2025 年 · 每格一日", "2025 · one cell per day"))
-        if trades.empty:
-            st.info(T("2025 年回測期間沒有產生任何交易。", "No trades were generated during the 2025 backtest."))
-        else:
-            st.caption(T("每行一隻有交易嘅股票。綠 = 買入，紅 = 賣出，灰 = 冇交易；滑鼠移上去睇股數、成交價同原因。",
-                         "One row per traded stock. Green = buy, red = sell, grey = no trade; hover for shares, "
-                         "fill price and reason."))
-            # 注意：test_prices 係小時線（1,710 bar），index 有重複日期；heatmap 只要 246 個交易日。
-            heat_fig = eda.trade_heatmap_figure(
-                trades, pd.to_datetime(test_prices.index).normalize().unique(),
-                names={k: tc(v) for k, v in du.ASSET_UNIVERSE.items()},
-            )
-            st.plotly_chart(heat_fig, width="stretch")
 
 
 def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_matrix: pd.DataFrame, mean_returns: pd.Series) -> None:
@@ -1615,13 +1605,14 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
 def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, config: SidebarConfig) -> None:
     """滾動再平衡回測的持倉、交易明細與每日市值（訓練期，冇 2025 年交易）。"""
     try:
-        result = load_backtest(
-            prices,
-            profile.key,
-            config.rebalance_freq,
-            config.fee_rate,
-            config.initial_capital,
-        )
+        with st.spinner(T("正在模擬持倉與交易明細…", "Simulating holdings and trade details…")):
+            result = load_backtest(
+                prices,
+                profile.key,
+                config.rebalance_freq,
+                config.fee_rate,
+                config.initial_capital,
+            )
     except ValueError as exc:
         st.error(T(f"無法執行回測：{exc}", f"Could not run the backtest: {exc}"))
         return
@@ -1670,10 +1661,10 @@ def render_investment_records(prices: pd.DataFrame, profile: rp.RiskProfile, con
             "using only prices up to that day and the weights re-optimised; fills are at that day's close.",
         ))
         st.caption(T(
-            "呢頁嘅回測只覆蓋訓練期（2020-01-01 → 2024-12-31，實際由 2021-07-07 開始），"
+            "呢頁嘅回測只覆蓋訓練期（2020-01-01 → 2024-12-31，60 個交易日暖機期後由 2020-03-30 首次建倉），"
             "所以將交易記錄篩選到 2025 年會顯示「沒有符合篩選條件的交易記錄」—— 唔係壞咗，"
             "係呢個回測入面根本冇 2025 年交易。想睇 2025 年回測，請去「2025 實戰回測」頁。",
-            "This backtest only covers the training period (2020-01-01 → 2024-12-31, effectively from 2021-07-07), "
+            "This backtest only covers the training period (2020-01-01 → 2024-12-31, with the first position opened on 2020-03-30 after a 60-trading-day warm-up), "
             "so filtering the trade log to 2025 shows \"No trades match the current filters\" — that is not a bug; "
             "this backtest simply has no 2025 trades. For the 2025 backtest, open the \"2025 Live Backtest\" page.",
         ))
@@ -1996,9 +1987,9 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
             )
             st.caption(T(
                 f"{k_freq}共 {len(ohlc_res)} 支蠟燭，{ohlc_res.index[0].date()} → {ohlc_res.index[-1].date()}。"
-                + ("升 = 紅、跌 = 綠；" if k_candle == "red_up" else "升 = 綠、跌 = 紅；") + "滑鼠移上去睇開高低收同成交量，拖曳放大、雙擊還原。",
+                + "升 = 綠、跌 = 紅；滑鼠移上去睇開高低收同成交量，拖曳放大、雙擊還原。",
                 f"{period_label(k_freq)}: {len(ohlc_res)} candles, {ohlc_res.index[0].date()} → {ohlc_res.index[-1].date()}. "
-                + ("Up = red, down = green; " if k_candle == "red_up" else "Up = green, down = red; ")
+                + "Up = green, down = red; "
                 + "hover for OHLC and volume, drag to zoom, double-click to reset.",
             ))
             with st.expander(T("圖表說明", "About this chart"), icon=":material/info:"):
@@ -2019,7 +2010,7 @@ def render_eda(prices: pd.DataFrame, data: du.MarketData) -> None:
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
-@st.cache_data(show_spinner="正在計算 2025 / 2022 驗證表…")
+@st.cache_data(show_spinner=False)  # 2026-11-18：spinner 文字改由呼叫處 st.spinner(T(...)) 譯
 def _regime_validation(force_mock: bool):
     """三層跟蹤框架的對照表（2025 升市 + 2022 跌市），即時計算。
 
@@ -2170,7 +2161,8 @@ def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
             width="stretch",
         )
         with st.expander(T("框架驗證數據（即時計算）", "Framework validation (computed live)"), icon=":material/fact_check:"):
-            val = _regime_validation(config.force_mock)
+            with st.spinner(T("正在計算 2025 / 2022 驗證表…", "Computing the 2025 / 2022 validation table…")):
+                val = _regime_validation(config.force_mock)
             if val is None:
                 st.caption(T("樣本不足，無法計算驗證表。", "Not enough data to compute the validation table."))
             else:
@@ -2275,15 +2267,15 @@ def page_portfolio() -> None:
         CTX["returns"], CTX["mean_returns"], CTX["cov_matrix"],
         get_ml_predictions(), get_vol_forecast(),
     )
-    next_step("history", T("下一步：歷史回測（2021–2024 模擬持倉）", "Next: historical backtest (2021–2024 simulated holdings)"))
+    next_step("history", T("下一步：歷史回測（2020–2024 模擬持倉）", "Next: historical backtest (2020–2024 simulated holdings)"))
 
 
 def page_history() -> None:
     page_header(
         T("歷史回測", "Historical Backtest"),
-        T("喺訓練期（2021-07 → 2024-12）逐日用「當日及之前」數據重新優化，"
+        T("喺訓練期（2020-01 → 2024-12）逐日用「當日及之前」數據重新優化，"
           "模擬整手持倉、交易明細同每日市值。",
-          "Re-optimises daily over the training period (2021-07 → 2024-12) using only data up to each day, "
+          "Re-optimises daily over the training period (2020-01 → 2024-12) using only data up to each day, "
           "simulating board-lot holdings, trade details and daily portfolio value."),
         step=2,
     )
@@ -2368,7 +2360,8 @@ def main() -> None:
                    "The start date must be before the end date; adjust it in the sidebar."))
         st.stop()
 
-    data = load_market_data(cfg.start, cfg.end, cfg.force_mock)
+    with st.spinner(T("正在下載並清洗港股日線數據…", "Downloading and cleaning HK daily data…")):
+        data = load_market_data(cfg.start, cfg.end, cfg.force_mock)
     prices = data.prices
 
     if prices.empty:

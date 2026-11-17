@@ -15,7 +15,7 @@ import threading
 import pandas as pd
 
 LANGS: dict[str, str] = {"中文": "zh", "English": "en"}
-DEFAULT_LANG_LABEL = "中文"
+DEFAULT_LANG_LABEL = "English"  # 2026-11-18 使用者最終決定：預設英文（中間一度話改返中文，23:23 更正話講錯咗，預設應該係英文）
 
 # ponytail: Streamlit 每個 session 嘅 script 喺自己條 thread 跑，所以用 thread-local 記語言就夠，唔使周圍傳參數。
 _local = threading.local()
@@ -26,7 +26,7 @@ def set_lang(code: str) -> None:
 
 
 def lang() -> str:
-    return getattr(_local, "lang", "zh")
+    return getattr(_local, "lang", "en")
 
 
 def is_en() -> bool:
@@ -326,6 +326,7 @@ FRAGMENTS: list[tuple[str, str]] = [
     ("（", " ("),
     ("）", ")"),
     ("、", ", "),
+    ("，", ", "),  # 2026-11-18 補：葛蘭碧原因入面用全形逗號分隔各條 MA（例「MA5 上穿 MA，MA20 貼近 MA60 回升」）
     ("；", "; "),
     ("：", ": "),
     ("。", "."),
@@ -353,7 +354,10 @@ def tdf(df: pd.DataFrame) -> pd.DataFrame:
     out.columns.name = tc(out.columns.name)
     out.index.name = tc(out.index.name)
     for col in out.columns:
-        if out[col].dtype == object:
+        # 2026-11-18 修正：pandas 3.x 字串欄 dtype 係 str 唔係 object，
+        # 舊寫法 `dtype == object` 會跳過晒所有文字欄（股票名、觸發訊號原因），
+        # 英文模式下表頭譯咗、格仔內容留返中文。改用 is_string_dtype 涵蓋 object / str / StringDtype。
+        if pd.api.types.is_string_dtype(out[col].dtype):
             out[col] = out[col].map(tc)
     return out
 

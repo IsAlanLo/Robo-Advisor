@@ -279,9 +279,9 @@ def kline_frame_dates(ohlc, display_from=None, display_to=None):
     return [d.date() for d in frame_labels]
 
 
-# 蠟燭顏色（2026-11-17 新增）：(升, 跌)。預設港股慣例紅升綠跌；歐美慣例綠升紅跌。
+# 蠟燭顏色（2026-11-17 新增，2026-11-18 起只留綠升紅跌）：(升, 跌)。
+# 2026-11-18 使用者決定：移除港股慣例「紅升綠跌」，全站統一歐美慣例綠升紅跌。
 CANDLE_SCHEMES: dict[str, tuple[str, str]] = {
-    "red_up": ("#ef5350", "#26a69a"),
     "green_up": ("#26a69a", "#ef5350"),
 }
 
@@ -296,7 +296,7 @@ def kline_animated(
     display_to: str | None = None,
     frame_ms: int | None = None,
     initial_index: int | None = None,
-    candle: str = "red_up",
+    candle: str = "green_up",
 ) -> "go.Figure":
     """動畫版 K 線圖 + 買賣點：Plotly frames + 播放掣，蠟燭逐格畫出，B／S 標記喺交易嗰格出現。
 
@@ -316,7 +316,7 @@ def kline_animated(
       等個圖唔會太大、播得順。
     - 小時線輸入會先重抽樣做每日收市嘅問題唔存在：呢度直接用返傳入嘅 OHLC（已經係所選週期）。
     """
-    up_c, down_c = CANDLE_SCHEMES.get(candle, CANDLE_SCHEMES["red_up"])
+    up_c, down_c = CANDLE_SCHEMES.get(candle, CANDLE_SCHEMES["green_up"])
     import bisect
 
     import plotly.graph_objects as go
@@ -598,10 +598,10 @@ def kline_figure(
     trades: pd.DataFrame | None = None,
     display_from: str | None = None,
     display_to: str | None = None,
-    candle: str = "red_up",
+    candle: str = "green_up",
 ) -> "go.Figure":
     """富途式互動 K 線圖：蠟燭 + 成交量，滑鼠移到邊支蠟燭就會顯示嗰日／嗰月／
-    嗰年嘅開／高／低／收／成交量。港股習慣：升 = 紅色，跌 = 綠色。
+    嗰年嘅開／高／低／收／成交量。升 = 綠色，跌 = 紅色（2026-11-18 起全站統一綠升紅跌）。
     X 軸只顯示交易日（跳過星期六／日同 2025 年港股假期，唔會留空位）。
     成交量有數據先至顯示副圖，冇數據（例如 mock）就唔畫，唔會留空框。
     mas：要顯示嘅均線，例如 ("MA5", "MA10", "MA20")，用家喺 app 勾選。
@@ -611,7 +611,7 @@ def kline_figure(
     display_from / display_to：只顯示呢段日期嘅蠟燭（例如 2025 年回測 tab 只睇
     2025-01-01 → 2025-12-31），技術指標仍然用成段歷史計，
     唔會因為得 246 日就出唔到 MA250。"""
-    up_c, down_c = CANDLE_SCHEMES.get(candle, CANDLE_SCHEMES["red_up"])
+    up_c, down_c = CANDLE_SCHEMES.get(candle, CANDLE_SCHEMES["green_up"])
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 

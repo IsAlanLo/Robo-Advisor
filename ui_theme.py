@@ -6,7 +6,7 @@
   （`use_theme()` 喺執行期改 theme.*）全部由佢衍生。`.streamlit/config.toml` 只係首次載入嘅預設（黑色）。
 * 取向（impeccable：Operate 模式）：呢個係做嘢嘅工具，標準控件同清楚層級優先；
   視覺只借字體（IBM Plex Sans + Noto Sans TC）、色板、密度，同一個招牌細節——
-  港股「紅升綠跌」貫穿 K 線、KPI 升跌同組合回報（見 app.kpis 嘅 delta_color="inverse"）。
+  「綠升紅跌」貫穿 K 線、KPI 升跌同組合回報（見 app.kpis 嘅 delta_color="normal"；2026-11-18 起移除「紅升綠跌」）。
 * 唔做：眉標（eyebrow）、卡中卡、粗色左邊框、彩色光暈陰影、裝飾性漸變 / 模糊、
   emoji 充當圖示（用 Streamlit 嘅 :material/...: 圖示）、monospace 扮「技術感」（數字用 tabular-nums）。
 * 對比度：所有文字 token 喺 bg / surface / surface2 上 ≥ 4.5:1（兩套主題都驗過）。
