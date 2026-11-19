@@ -272,18 +272,34 @@ def page_header(title: str, subtitle_html: str, step: int | None = None) -> None
 
 
 def require_profile(what: str) -> rp.RiskProfile | None:
-    """流程頁嘅前置條件：未做問卷就顯示空狀態 + 去問卷嘅連結。"""
-    if st.session_state.get("assessment_done"):
-        return rp.profile_from_key(st.session_state["risk_profile_key"])
-    ui.empty_state(
-        T("先完成風險評估", "Complete the risk assessment first"),
-        T(f"{what}要用你嘅風險等級計算。8 條問題，大約 1 分鐘。",
-          f"{what} is calculated from your risk profile. 8 questions, about 1 minute."),
-    )
-    _, mid, _ = st.columns([1, 1, 1])
-    mid.page_link(PAGES["assess"], label=T("開始風險評估", "Start risk assessment"),
-                  icon=":material/arrow_forward:", width="stretch")
-    return None
+    """流程頁嘅前置條件（硬閘）：未做問卷 → 去問卷；未確認合規風險 → 去監管頁。
+
+    2026-11-19 由軟閘改硬閘：確認步驟以前只係監管頁底嘅按鈕，頂部導航可以直接繞過；
+    而家六個內容頁（推薦組合／歷史回測／2025 實戰回測／市場數據／技術訊號／波動率）
+    都要問卷＋確認齊晒先睇到；淨係問卷同監管頁唔閘。
+    """
+    if not st.session_state.get("assessment_done"):
+        ui.empty_state(
+            T("先完成風險評估", "Complete the risk assessment first"),
+            T(f"{what}要用你嘅風險等級計算。8 條問題，大約 1 分鐘。",
+              f"{what} is calculated from your risk profile. 8 questions, about 1 minute."),
+        )
+        _, mid, _ = st.columns([1, 1, 1])
+        mid.page_link(PAGES["assess"], label=T("開始風險評估", "Start risk assessment"),
+                      icon=":material/arrow_forward:", width="stretch")
+        return None
+    if not st.session_state.get("compliance_acknowledged"):
+        ui.empty_state(
+            T("先確認合規風險", "Confirm the compliance risks first"),
+            T(f"{what}要你先確認已了解系統限制（無 KYC、無盡職調查、無審計軌跡）。",
+              f"{what} requires you to confirm you understand the system limitations "
+              "(no KYC, no due diligence, no audit trail)."),
+        )
+        _, mid, _ = st.columns([1, 1, 1])
+        mid.page_link(PAGES["regulatory"], label=T("去確認合規風險", "Review and confirm the compliance risks"),
+                      icon=":material/arrow_forward:", width="stretch")
+        return None
+    return rp.profile_from_key(st.session_state["risk_profile_key"])
 
 
 def next_step(key: str, label: str) -> None:
@@ -2307,6 +2323,8 @@ def page_market() -> None:
           "Cleaned prices, return and risk statistics, correlations and interactive candlestick charts for "
           "10 Hong Kong stocks."),
     )
+    if require_profile(T("市場數據", "Market data")) is None:
+        return
     render_eda(CTX["prices"], CTX["data"])
 
 
@@ -2317,6 +2335,8 @@ def page_signals() -> None:
           "Latest Bollinger / Granville trading actions for each stock (the rules used in the 2025 backtest), "
           "plus two tracking frameworks for reference only."),
     )
+    if require_profile(T("技術訊號", "Technical signals")) is None:
+        return
     render_signals(CTX["prices"], CTX["cfg"])
 
 
@@ -2328,14 +2348,15 @@ def page_volatility() -> None:
           "Forecasts 5-day forward volatility with <b>HAR-RV</b> (genuine out-of-sample skill in walk-forward "
           "tests) and feeds the risk forecast back into portfolio weights."),
     )
+    profile = require_profile(T("波動率模型", "The volatility model"))
+    if profile is None:
+        return
     fc = get_vol_forecast()
     if fc is None:
         ui.empty_state(T("ML 模式未開啟", "ML mode is off"),
                        T("側邊欄「ML 模式」揀「波動率預測」就會載入這個頁面。",
                          "Choose \"Volatility forecast\" under \"ML mode\" in the sidebar to load this page."))
         return
-    profile = rp.profile_from_key(st.session_state.get("risk_profile_key")) if \
-        st.session_state.get("assessment_done") else rp.RISK_PROFILES["balanced"]
     render_volatility(fc, profile, CTX["cov_matrix"], CTX["mean_returns"])
 
 
