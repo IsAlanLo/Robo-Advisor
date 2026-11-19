@@ -685,7 +685,7 @@ def render_questionnaire() -> None:
     st.session_state["risk_score"] = score
     st.session_state["risk_profile_key"] = profile.key
     st.session_state["assessment_done"] = True
-    st.switch_page(PAGES["portfolio"])
+    st.switch_page(PAGES["regulatory"])
 
 
 # ---------------------------------------------------------------------------
@@ -2524,20 +2524,37 @@ def page_regulatory() -> None:
         "discuss transparency (feature importance is provided), human oversight (questionnaire + risk profile "
         "confirmed by the user), and data governance (public market data only, no personal data).",
     ))
+    st.divider()
+
+    if st.session_state.get("compliance_acknowledged", False):
+        st.success(T("✅ 您已確認合規風險，可以繼續使用系統。", "✅ You have acknowledged the compliance risks. You may proceed."))
+        next_step("portfolio", T("Next: Recommended Portfolio", "Next: Recommended Portfolio"))
+        
+    else:
+        st.warning(T("請確認您已閱讀並了解上述所有風險與系統限制。", "Please confirm that you have read and understood all the above risks and system limitations."))
+        
+        if st.button(
+            T("我了解上述限制（無 KYC、無盡職調查、無審計軌跡），並同意繼續", 
+              "I notice the above limitations (No KYC, No Due-Diligence, No Audit Trail) and agree to proceed."), 
+            type="primary"
+        ):
+            st.session_state["compliance_acknowledged"] = True
+            st.rerun()
 
 
 def main() -> None:
     PAGES.clear()
     PAGES.update(
         assess=st.Page(page_assess, title=T("風險評估", "Risk Assessment"), icon=":material/assignment:", url_path="assessment", default=True),
+        regulatory=st.Page(page_regulatory, title=T("監管與合規", "Regulatory & Compliance"), icon=":material/policy:", url_path="regulatory"),
         portfolio=st.Page(page_portfolio, title=T("推薦組合", "Portfolio"), icon=":material/donut_large:", url_path="portfolio"),
         history=st.Page(page_history, title=T("歷史回測", "Backtest"), icon=":material/history:", url_path="history"),
         oos=st.Page(page_oos, title=T("2025 實戰回測", "2025 Backtest"), icon=":material/query_stats:", url_path="backtest-2025"),
         market=st.Page(page_market, title=T("市場數據", "Market Data"), icon=":material/monitoring:", url_path="market"),
         signals=st.Page(page_signals, title=T("技術訊號", "Signals"), icon=":material/sensors:", url_path="signals"),
         volatility=st.Page(page_volatility, title=T("波動率模型", "Volatility"), icon=":material/ssid_chart:", url_path="volatility"),
-        regulatory=st.Page(page_regulatory, title=T("監管與合規", "Regulatory & Compliance"), icon=":material/policy:", url_path="regulatory"),
-    )
+        )
+
     # 頂部導航：只會執行目前嗰頁（舊版 st.tabs 每次互動都要跑晒 5 個 tab）。
     current = st.navigation(list(PAGES.values()), position="top")
 
