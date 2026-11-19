@@ -2339,6 +2339,193 @@ def page_volatility() -> None:
     render_volatility(fc, profile, CTX["cov_matrix"], CTX["mean_returns"])
 
 
+def page_regulatory() -> None:
+    page_header(
+        T("監管與合規", "Regulatory & Compliance"),
+        T("呢個 Robo-Advisor 原型喺香港嘅監管座標：要攞咩牌、SFC 2019 年 robo-advice 通函點要求、"
+          "以及本原型未做到啲咩。以下不是法律意見。",
+          "Where this robo-advisor prototype sits under Hong Kong regulation: which licences apply, what the "
+          "SFC's 2019 robo-advice circular requires, and what this prototype does not do. Not legal advice."),
+    )
+
+    ui.section(T("1 · SFC 牌照", "1 · SFC licences"))
+    st.markdown(T(
+        "提供證券交易／就證券提供意見／資產管理，分別對應 **Type 1 / 4 / 9** 牌照。"
+        "以下係三類牌照同本專案嘅關係：",
+        "Dealing in securities / advising on securities / asset management correspond to "
+        "**Type 1 / 4 / 9** licences respectively. How each relates to this project:",
+    ))
+    st.dataframe(
+        pd.DataFrame({
+            T("牌照", "Licence"): [
+                T("Type 1 證券交易", "Type 1 — Dealing in securities"),
+                T("Type 4 就證券提供意見", "Type 4 — Advising on securities"),
+                T("Type 9 提供資產管理", "Type 9 — Asset management"),
+            ],
+            T("受規管活動", "Regulated activity"): [
+                T("為客戶買賣證券", "Buying and selling securities for clients"),
+                T("提供個人化投資建議", "Giving personalised investment advice"),
+                T("代客管理投資組合", "Managing investment portfolios for clients"),
+            ],
+            T("本專案", "This project"): [
+                T("模擬交易，不涉及真實交易", "Simulated trading only; no real trades"),
+                T("問卷 → 三檔 → 推薦組合即屬此類，上線要牌", "Questionnaire → 3 profiles → recommended portfolio falls here; a licence is required to go live"),
+                T("不代客操作，只提供建議", "No discretionary management; advice only"),
+            ],
+        }),
+        hide_index=True,
+    )
+    st.markdown(T(
+        "**SFC 2019 年 robo-advice 通函**要求：客戶風險承受能力評估、適合性匹配、"
+        "演算法治理（algo governance）、人工覆核機制、完整紀錄保存。",
+        "**The SFC's 2019 robo-advice circular** requires: client risk-tolerance assessment, suitability matching, "
+        "algorithm governance, human review, and complete record keeping.",
+    ))
+    st.markdown(T(
+        "**本專案已做到的**：8 題問卷 → 3 檔風險等級 → 目標函數與單一資產上限 → 組合約束。"
+        "呢條線本身就係「風險評估 → 適合性 → 產品建議」嘅合規敘事。",
+        "**What this project already does**: 8-question questionnaire → 3 risk profiles → objective function and "
+        "single-asset cap → portfolio constraints. That chain is itself the \"risk assessment → suitability → "
+        "product recommendation\" compliance story.",
+    ))
+    st.markdown(T(
+        "**未做到的**：沒有客戶身份驗證、沒有產品盡職審查紀錄、沒有建議留痕。",
+        "**Not done**: no client identity verification, no product due-diligence records, no advice audit trail.",
+    ))
+
+    ui.section(T("2 · 適合性（suitability）對照表", "2 · Suitability mapping"))
+    st.markdown(T(
+        "問卷每條題目對應 SFC 風險評估嘅邊個要素，以及佢點樣影響組合：",
+        "How each questionnaire item maps to an SFC risk-assessment element, and how it affects the portfolio:",
+    ))
+    st.dataframe(
+        pd.DataFrame({
+            T("問卷題目", "Questionnaire item"): [
+                T("投資目標", "Investment objective"),
+                T("投資期限／最長年期", "Investment horizon / maximum term"),
+                T("收入分配百分比", "Share of income allocated"),
+                T("緊急備用資金", "Emergency reserve"),
+                T("投資經驗", "Investment experience"),
+                T("可接受最大回撤", "Maximum acceptable drawdown"),
+                T("下跌 15% 的反應", "Reaction to a 15% fall"),
+            ],
+            T("對應 SFC 風險評估要素", "SFC risk-assessment element"): [
+                T("投資目標", "Investment objective"),
+                T("投資年期", "Investment horizon"),
+                T("財務狀況", "Financial situation"),
+                T("財政能力", "Financial capacity"),
+                T("投資知識", "Investment knowledge"),
+                T("風險承受能力", "Risk tolerance"),
+                T("風險取向（行為面）", "Risk attitude (behavioural)"),
+            ],
+            T("影響", "Effect"): [
+                T("決定目標函數（min_variance / max_sharpe / max_return）", "Sets the objective (min_variance / max_sharpe / max_return)"),
+                T("決定目標函數（同上）", "Sets the objective (as above)"),
+                T("加權計分", "Weighted score"),
+                T("加權計分", "Weighted score"),
+                T("加權計分", "Weighted score"),
+                T("加權計分", "Weighted score"),
+                T("加權計分", "Weighted score"),
+            ],
+        }),
+        hide_index=True,
+    )
+
+    ui.section(T("3 · KYC / AML", "3 · KYC / AML"))
+    st.markdown(T(
+        "客戶盡職審查（CDD）、實益擁有人識別、資金來源、制裁與 PEP 名單篩查、"
+        "可疑交易報告（STR）到 JFIU。",
+        "Customer due diligence (CDD), beneficial-owner identification, source of funds, sanctions and PEP screening, "
+        "and suspicious transaction reports (STR) to the JFIU.",
+    ))
+    st.markdown(T(
+        "**注意：本原型完全不含 KYC，上線前必須接入。**",
+        "**Note: this prototype contains no KYC; it must be added before launch.**",
+    ))
+
+    ui.section(T("4 · 個人資料（PDPO）", "4 · Personal data (PDPO)"))
+    st.markdown(T(
+        "問卷收集財務狀況，屬於個人資料。需寫明：收集目的（風險評估）、保留期限、"
+        "查閱與更正權利、跨境傳輸（本專案資料留在本地）。",
+        "The questionnaire collects financial information, which is personal data. State the purpose of collection "
+        "(risk assessment), retention period, rights to access and correct, and cross-border transfer "
+        "(data stays local in this project).",
+    ))
+
+    ui.section(T("5 · 演算法風控：kill switch", "5 · Algorithmic risk controls: kill switch"))
+    st.markdown(T(
+        "課程用 Knight Capital（2012，45 分鐘虧 US$460M）與 AP 假推文（2013）說明"
+        "「沒有 kill switch 的代價」。本專案對應的設計：",
+        "The course uses Knight Capital (2012, US$460M lost in 45 minutes) and the AP fake tweet (2013) to show "
+        "the cost of having no kill switch. The corresponding controls in this project:",
+    ))
+    st.dataframe(
+        pd.DataFrame({
+            T("層級", "Layer"): [
+                T("組合層", "Portfolio"),
+                T("委託層", "Order"),
+                T("模型層", "Model"),
+                T("營運層", "Operations"),
+            ],
+            T("控制", "Control"): [
+                T("單一資產上限（硬性）", "Single-asset cap (hard limit)"),
+                T("單筆金額／單日換手上限", "Per-order amount / daily turnover cap"),
+                T("ML 預測漂移監控", "ML forecast drift monitoring"),
+                T("分階段部署、告警有人負責", "Staged rollout, alerts with an owner"),
+            ],
+            T("本專案實現", "Implemented here"): [
+                T("已實作（max_weight + RISK_CAP_TRIM 漂移修剪）", "Yes (max_weight + RISK_CAP_TRIM drift trimming)"),
+                T("未實作（報告列為 future work）", "No (listed as future work in the report)"),
+                T("部分（有 walk-forward R² 指標，但沒有自動停用）", "Partial (walk-forward R² tracked, no auto shut-off)"),
+                T("不適用（課堂原型），但要說明", "Not applicable (class prototype), but must be stated"),
+            ],
+        }),
+        hide_index=True,
+    )
+    st.markdown(T(
+        "**建議寫入報告的 kill-switch 清單（4 項）：**"
+        "（1）觸發條件：組合單日跌幅 > 3%，或最大回撤 > 該等級上限"
+        "（保守 10% / 平穩 20% / 進取 30%）；"
+        "（2）誰能停：`kill_switch()` 單一函數，任何持份者可執行，60 秒內生效"
+        "（停止再平衡 + 取消未成交委託）；"
+        "（3）停止後行為：不再下單，現有持倉保留，發告警；"
+        "（4）測試：上線前演練一次（故意觸發限額，確認有人能在 60 秒內停）。",
+        "**Kill-switch checklist for the report (4 items):** "
+        "(1) Trigger: portfolio falls > 3% in a day, or max drawdown exceeds the profile limit "
+        "(conservative 10% / balanced 20% / aggressive 30%); "
+        "(2) Who can stop it: a single `kill_switch()` function, executable by any stakeholder, effective within "
+        "60 seconds (stops rebalancing + cancels unfilled orders); "
+        "(3) After stopping: no new orders, existing holdings kept, alert raised; "
+        "(4) Test: rehearse once before launch (deliberately trip a limit and confirm someone can stop it within "
+        "60 seconds).",
+    ))
+
+    ui.section(T("6 · 費用與交易規則披露", "6 · Fee and trading-rule disclosure"))
+    st.markdown(T(
+        "已實作嘅 HKEX 交易規則：整手交易（`LOT_SIZES` / `LOT_SIZE_SCHEDULE`，含生效日期）、"
+        "檔位價（`TICK_TABLE` / `round_to_tick`）。",
+        "HKEX trading rules already implemented: board-lot trading (`LOT_SIZES` / `LOT_SIZE_SCHEDULE`, with "
+        "effective dates) and tick sizes (`TICK_TABLE` / `round_to_tick`).",
+    ))
+    st.markdown(T(
+        "實際交易成本：印花稅 0.1%（不足 $1 按 $1）、交易費、SFC 徵費、FRC 徵費、CCASS 收費。"
+        "**本專案回測不計這些成本（$0 假設，組別決定）**，但已在文件記錄實際費率供討論。",
+        "Real trading costs: stamp duty 0.1% (minimum $1), trading fee, SFC levy, FRC levy, CCASS charges. "
+        "**This project's backtests exclude these costs ($0 assumption, group decision)**, but the actual rates are "
+        "recorded in the documentation for discussion.",
+    ))
+
+    ui.section(T("7 · EU AI Act 對照", "7 · EU AI Act comparison"))
+    st.markdown(T(
+        "信貸評分屬 Annex III 5(b) 高風險 AI。本專案的 ML 用於投資決策，可討論："
+        "透明度（特徵重要性已提供）、人類覆核（問卷 + 風險等級人為確認）、"
+        "資料治理（只用公開市場數據，不涉個人資料）。",
+        "Credit scoring is high-risk AI under Annex III 5(b). The ML here supports investment decisions; "
+        "discuss transparency (feature importance is provided), human oversight (questionnaire + risk profile "
+        "confirmed by the user), and data governance (public market data only, no personal data).",
+    ))
+
+
 def main() -> None:
     PAGES.clear()
     PAGES.update(
@@ -2349,6 +2536,7 @@ def main() -> None:
         market=st.Page(page_market, title=T("市場數據", "Market Data"), icon=":material/monitoring:", url_path="market"),
         signals=st.Page(page_signals, title=T("技術訊號", "Signals"), icon=":material/sensors:", url_path="signals"),
         volatility=st.Page(page_volatility, title=T("波動率模型", "Volatility"), icon=":material/ssid_chart:", url_path="volatility"),
+        regulatory=st.Page(page_regulatory, title=T("監管與合規", "Regulatory & Compliance"), icon=":material/policy:", url_path="regulatory"),
     )
     # 頂部導航：只會執行目前嗰頁（舊版 st.tabs 每次互動都要跑晒 5 個 tab）。
     current = st.navigation(list(PAGES.values()), position="top")
