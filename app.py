@@ -477,7 +477,7 @@ def render_sidebar() -> SidebarConfig:
                    "When ticked, no market data is downloaded; simulated prices from a fixed random seed (seed=42) are used instead."),
         )
         # 2026-11-16：ML 由「單一 checkbox」改為三個模式。
-        # 收益預測版保留（誠實報告 R² −0.07），新增波動率預測版（walk-forward R² +0.04，勝 naive）。
+        # 收益預測版保留（誠實報告 R² −0.10），新增波動率預測版（walk-forward R² +0.033，勝 naive）。
         ml_mode_label = st.segmented_control(
             T("ML 模式", "ML mode"),
             list(ML_MODES),
@@ -486,25 +486,25 @@ def render_sidebar() -> SidebarConfig:
             width="stretch",
             format_func=ml_mode_label_text,
             help=T("OFF：只用歷史平均收益。\n"
-                   "收益預測：RandomForest 預測未來 5 日收益（×50 年化）當 μ——實測樣本外 R² −0.07。\n"
-                   "波動率預測：HAR-RV 預測未來 5 日波動，重組協方差矩陣——walk-forward R² +0.04（勝 naive）。",
+                   "收益預測：RandomForest 預測未來 5 日收益（×50 年化）當 μ——實測樣本外 R² −0.10。\n"
+                   "波動率預測：HAR-RV 預測未來 5 日波動，重組協方差矩陣——walk-forward R² +0.033（勝 naive）。",
                    "Off: historical mean returns only.\n"
                    "Return forecast: RandomForest predicts 5-day forward returns (×50 annualised) as μ — "
-                   "out-of-sample R² −0.07.\n"
+                   "out-of-sample R² −0.10.\n"
                    "Volatility forecast: HAR-RV predicts 5-day forward volatility to rebuild the covariance "
-                   "matrix — walk-forward R² +0.04 (beats naive)."),
+                   "matrix — walk-forward R² +0.033 (beats naive)."),
         ) or st.session_state.get("_ml_mode_last", ML_MODE_OFF)
         st.session_state["_ml_mode_last"] = ml_mode_label
         ml_mode = ML_MODES[ml_mode_label]
         use_ml = ml_mode == "return"
         if ml_mode == "return":
-            st.caption(T(":material/warning: 收益 ML 樣本外 R² 為負（−0.07），只作對照，不建議用來落單。",
-                         ":material/warning: Return ML has a negative out-of-sample R² (−0.07); "
+            st.caption(T(":material/warning: 收益 ML 樣本外 R² 為負（−0.10），只作對照，不建議用來落單。",
+                         ":material/warning: Return ML has a negative out-of-sample R² (−0.10); "
                          "shown for comparison only, not for placing orders."))
         elif ml_mode == "vol":
-            st.caption(T(":material/check_circle: 波動率 ML 有真實樣本外預測力（R² +0.04，QLIKE 勝 naive 8/10）。",
+            st.caption(T(":material/check_circle: 波動率 ML 有真實樣本外預測力（R² +0.033，QLIKE 勝 naive 8/10）。",
                          ":material/check_circle: Volatility ML has genuine out-of-sample skill "
-                         "(R² +0.04, beats naive on QLIKE 8/10)."))
+                         "(R² +0.033, beats naive on QLIKE 8/10)."))
 
         if st.session_state.get("assessment_done"):
             profile = rp.profile_from_key(st.session_state["risk_profile_key"])
@@ -1195,7 +1195,7 @@ def render_2025_backtest(
         max_weight=profile.max_weight,
     )
     # 對照組（2026-11-16 新增）：等權重 1/N，同一組成本假設。沒有這個基準，
-    # 「跑贏恆指」看起來像選股能力，其實 2025 年 1/N 有 +50.7%，多數風險等級都跑輸它。
+    # 「跑贏恆指」看起來像選股能力，其實 2025 年 1/N 有 +50.79%，多數風險等級都跑輸它。
     _n = len(test_prices.columns)
     _eq_weights = pd.Series([1.0 / _n] * _n, index=test_prices.columns)
     result_1n = _cached_2025_backtest(
@@ -1516,11 +1516,11 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
                T(f"HAR-RV · horizon {fc.horizon} 日 · walk-forward（purged, embargo={vb.EMBARGO}）",
                  f"HAR-RV · {fc.horizon}-day horizon · walk-forward (purged, embargo={vb.EMBARGO})"))
     st.caption(T(
-        "**為何預測波動而唔預測回報：**日線特徵對 5 日收益幾乎冇解釋力（本專案收益 ML 的樣本外 R² = −0.07，"
+        "**為何預測波動而唔預測回報：**日線特徵對 5 日收益幾乎冇解釋力（本專案收益 ML 的樣本外 R² = −0.10，"
         "即比「直接猜平均值」更差）。波動率不同——它有聚集性（volatility clustering），"
         "今日的高波動會延續到明日，所以可以預測。把 ML 放在它真正擅長的維度，是更誠實的用法。",
         "**Why forecast volatility rather than returns:** daily features have almost no explanatory power for "
-        "5-day returns (this project's return ML has an out-of-sample R² of −0.07, worse than guessing the mean). "
+        "5-day returns (this project's return ML has an out-of-sample R² of −0.10, worse than guessing the mean). "
         "Volatility is different — it clusters, so today's high volatility tends to persist into tomorrow and "
         "is therefore predictable. Applying ML where it actually works is the more honest use.",
     ))
@@ -1535,13 +1535,13 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
         "R² 是相對「測試期平均值」的解釋力（> 0 = 比直接猜平均好）；QLIKE 是波動率預測的標準損失函數"
         "（`mean(log σ̂² + σ²/σ̂²)`，越低越好，對低估波動的懲罰重過高估——適合風險管理）。"
         "**訓練集與測試集之間強制留 5 日 embargo**：target 是「未來 5 日波動」，唔隔開就會同測試期重疊。"
-        "（開發過程中就踩過這個坑：用同期已實現波動當 target，得到假 R² +0.64；改成嚴格向前看之後跌回 +0.04。）",
+        "（開發過程中就踩過這個坑：用同期已實現波動當 target，得到假 R² +0.64；改成嚴格向前看之後跌回 +0.03。）",
         "R² measures explanatory power relative to the test-period mean (> 0 = better than guessing the mean); "
         "QLIKE is the standard loss for volatility forecasts (`mean(log σ̂² + σ²/σ̂²)`, lower is better, and it "
         "penalises under-forecasting more than over-forecasting — suited to risk management). "
         "**A 5-day embargo is enforced between training and test sets**: the target is 5-day forward volatility, "
         "so without a gap it would overlap the test period. (We hit this pitfall during development: using "
-        "contemporaneous realised volatility as the target gave a spurious R² of +0.64, which fell back to +0.04 "
+        "contemporaneous realised volatility as the target gave a spurious R² of +0.64, which fell back to +0.03 "
         "once made strictly forward-looking.)",
     ))
 
@@ -1565,10 +1565,10 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
         )
         st.caption(T(
             "**HAR 贏 RandomForest。**樣本只有 1,230 個交易日 × 10 隻股票，RF（200 棵樹、深度 4）明顯過擬合："
-            "平均 R² −0.055，HAR 是 +0.044。這正是 Session 9「先問資料有沒有訊號、再揀模型」的實證——"
+            "平均 R² −0.068，HAR 是 +0.033。這正是 Session 9「先問資料有沒有訊號、再揀模型」的實證——"
             "在低訊噪比的小樣本上，參數少的線性模型通常勝過彈性大的樹模型。RF 保留在此表作對照。",
             "**HAR beats RandomForest.** With only 1,230 trading days × 10 stocks, RF (200 trees, depth 4) clearly "
-            "overfits: mean R² −0.055 vs +0.044 for HAR. This is Session 9's lesson in practice — first ask whether "
+            "overfits: mean R² −0.068 vs +0.033 for HAR. This is Session 9's lesson in practice — first ask whether "
             "the data has signal, then pick the model. On small, low signal-to-noise samples, a parsimonious linear "
             "model usually beats a flexible tree model. RF is kept in the table for comparison.",
         ))
@@ -1606,14 +1606,14 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
             st.markdown(T("**2. 風險預算（inverse-vol）**", "**2. Risk budgeting (inverse-vol)**"))
             st.caption(T(
                 "權重 ∝ 1/σ̂，再按單一資產上限 water-fill。這是最直觀的「用風險預測做配置」。\n\n"
-                "**實測 2025 年（小時線、$0 費）：**inverse-vol +41.9%（MDD −12.1%），"
-                "低過等權重 1/N 的 +50.7%（MDD −14.7%），但回撤細 2.6pp。\n\n"
+                "**實測 2025 年（小時線、$0 費）：**inverse-vol cap 15% → +42.46%（MDD −12.12%），"
+                "低過等權重 1/N 的 +50.79%（MDD −14.71%），但回撤細 2.6pp。\n\n"
                 "這是風險／回報取捨，**唔係「更好」**——2025 年是升市，低波動股拖低回報。"
                 "報告要老實寫這個負面結果。",
                 "Weights ∝ 1/σ̂, then water-filled under the single-asset cap. This is the most intuitive way to "
                 "allocate using a risk forecast.\n\n"
-                "**Measured on 2025 (hourly bars, $0 fees):** inverse-vol +41.9% (MDD −12.1%), below equal-weight "
-                "1/N at +50.7% (MDD −14.7%), but with a 2.6pp smaller drawdown.\n\n"
+                "**Measured on 2025 (hourly bars, $0 fees):** inverse-vol cap 15% +42.46% (MDD −12.12%), below equal-weight "
+                "1/N at +50.79% (MDD −14.71%), but with a 2.6pp smaller drawdown.\n\n"
                 "This is a risk/return trade-off, **not \"better\"** — 2025 was a bull market and low-volatility "
                 "stocks dragged on returns. The report should state this negative result honestly.",
             ))
