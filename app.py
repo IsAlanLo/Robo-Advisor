@@ -349,6 +349,19 @@ def get_vol_forecast() -> "vb.VolForecastResult | None":
     return None
 
 
+def _to_hkt(values) -> pd.Series:
+    """交易時間戳係 UTC（naive），轉做 HKT 字串顯示／下載。
+
+    2025 回測用小時線跑、每日再平衡，成交時間戳係 UTC 嘅小時 bar 時間
+    （01:30 = 開市 09:30 HKT；07:30 = 收市 15:30 HKT）。歷史回測嗰啲
+    午夜時間戳係日期本身，唔好用呢個函數轉。
+    """
+    ts = pd.to_datetime(values)
+    if ts.dt.tz is None:
+        ts = ts.dt.tz_localize("UTC")
+    return ts.dt.tz_convert("Asia/Hong_Kong").dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def render_trade_table(
     trades: pd.DataFrame,
     *,
@@ -380,25 +393,29 @@ def render_trade_table(
     display = tdf(filtered.rename(columns=bt.trade_display_columns()))
     if date_only:
         display[tc("日期")] = pd.to_datetime(display[tc("日期")]).dt.strftime("%Y-%m-%d")
+    else:
+        # 交易時間戳係 UTC，轉 HKT 顯示（2026-11-20 使用者要求）
+        display[tc("日期")] = _to_hkt(display[tc("日期")])
     formats = fmt({"價格": "{:,.3f}" if date_only else "{:,.2f}", "股數": "{:,.0f}", "成交金額": "{:,.2f}", "手續費": "{:,.2f}"})
     styler = display.style.format({k: v for k, v in formats.items() if k in display.columns})
     if style_rows:
         styler = styler.apply(_trade_row_background, axis=1)
-    # 2026-11-18：觸發訊號欄要夠闊先睇到成句原因——Streamlit 會將超出欄闊嘅文字截斷（用 …），
-    # 唔係撳入去都睇唔到。闊度按當下篩選後最長嗰句計；每字預留得更鬆（中文字 20px、英文字母 9px，
-    # 另加 80px cell padding），因為實測 17px/字都唔夠——中文版最長嗰句（94 字）計得 1154px，
-    # 實際顯示仍爭「250）」幾隻字先睇得晒（Windows 中文字體＋padding 比預期闊）。
-    # 最長英文原因 179 字 ≈ 1690px、中文 94 字 ≈ 1400px，全部喺 1800px 上限內。
+    # 2026-11-20：觸發訊號欄闊按內容實際像素闊度計——PIL 實測 Noto Sans CJK 14px：
+    # 最長中文原因（94 字）≈ 997px、英文（179 字）≈ 1177px；舊版每字 20px/9px
+    # 高估約 25%，欄位闊過顯示範圍，碌去右邊睇原因嗰陣開頭會被裁走。
+    # 中文字＋全形標點 16px、英文字母 7.5px，另加 60px cell padding；上限 1500px。
+    # （st.dataframe 唔識折行，欄闊一定要夠放成句；闊度按當下篩選後最長嗰句計。）
     column_config = {}
     _detail_col = tc("觸發訊號")
     if _detail_col in display.columns:
         _max_px = max(
-            (sum(20 if "\u4e00" <= _ch <= "\u9fff" else 9 for _ch in str(_v))
+            (sum(16 if ("\u4e00" <= _ch <= "\u9fff" or "\u3000" <= _ch <= "\u303f"
+                        or "\uff00" <= _ch <= "\uffef") else 7.5 for _ch in str(_v))
              for _v in display[_detail_col]),
             default=0,
         )
         column_config[_detail_col] = st.column_config.TextColumn(
-            _detail_col, width=max(300, min(1800, _max_px + 80)))
+            _detail_col, width=max(300, min(1500, int(_max_px + 60))))
     st.dataframe(styler, hide_index=True, height=420, column_config=column_config or None)
     fee_text = (T(f"、手續費 {float(filtered['fee'].sum()):,.2f} HKD", f", fees {float(filtered['fee'].sum()):,.2f} HKD")
                 if "fee" in filtered.columns else "")
@@ -1377,9 +1394,11 @@ def render_2025_backtest(
                 trades, key="trade2025", tickers=list(test_prices.columns),
                 start=metrics["start_date"], end=metrics["end_date"], date_only=False, style_rows=True,
             )
+            _csv_trades = trades.copy()
+            _csv_trades["date"] = _to_hkt(_csv_trades["date"])
             st.download_button(
                 T("2025 年交易記錄 CSV", "2025 trade log CSV"),
-                data=trades.to_csv(index=False).encode("utf-8-sig"),
+                data=_csv_trades.to_csv(index=False).encode("utf-8-sig"),
                 file_name="trade_records_2025.csv",
                 mime="text/csv",
                 icon=":material/download:",
