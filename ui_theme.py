@@ -201,19 +201,44 @@ h1.ui-page-title {
 .ui-pill.warn .ui-dot { background: var(--gold); }
 .ui-pill.info .ui-dot { background: var(--accent); }
 
-.ui-stepper { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; margin: 0 0 1.25rem; }
-.ui-step { display: inline-flex; align-items: center; gap: 0.45rem; font-size: 0.82rem; color: var(--faint); white-space: nowrap; }
-.ui-step .ui-step-n {
+/* 流程步驟條（ui.stepper）：每步係 st.page_link，包喺 st-key-step_<狀態>_<i> 入面。
+   序號由 CSS counter 畫；頁面本身嘅 icon 隱藏；步與步之間嘅橫線係 wrapper 嘅 ::before。 */
+.st-key-stepper { counter-reset: ui-step; gap: 0.2rem 0 !important; align-items: center; }
+.st-key-stepper > [data-testid="stLayoutWrapper"] { display: flex; flex-direction: row; align-items: center; flex: 0 0 auto; }
+.st-key-stepper > [data-testid="stLayoutWrapper"]:not(:first-child)::before {
+    content: "";
+    flex: none;
+    width: 1.75rem; height: 1px;
+    margin: 0 0.2rem;
+    background: var(--border);
+}
+.st-key-stepper [data-testid="stPageLink"] a {
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    padding: 0.25rem 0.7rem 0.25rem 0.3rem;
+    gap: 0.45rem;
+    transition: background-color 0.15s ease-out;
+}
+.st-key-stepper [data-testid="stPageLink"] a:hover { background: var(--surface2); }
+.st-key-stepper [data-testid="stPageLink"] a > span:has(> [data-testid="stIconMaterial"]) { display: none; }
+.st-key-stepper [data-testid="stPageLink"] a::before {
+    counter-increment: ui-step;
+    content: counter(ui-step);
+    flex: none;
     width: 1.4rem; height: 1.4rem; border-radius: 50%%;
     display: grid; place-items: center;
     font-size: 0.72rem; font-weight: 600; font-variant-numeric: tabular-nums;
-    border: 1px solid var(--border); background: var(--surface);
+    border: 1px solid var(--border); background: var(--surface); color: var(--muted);
 }
-.ui-step.done { color: var(--muted); }
-.ui-step.done .ui-step-n { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
-.ui-step.current { color: var(--text); font-weight: 600; }
-.ui-step.current .ui-step-n { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
-.ui-step-line { flex: 0 1 2rem; min-width: 0.75rem; height: 1px; background: var(--border); }
+.st-key-stepper [data-testid="stPageLink"] a p { font-size: 0.82rem; font-weight: 400; color: var(--muted); white-space: nowrap; }
+.st-key-stepper [data-testid="stPageLink"] a:hover p { color: var(--text); }
+.st-key-stepper [class*="st-key-step_done_"] a::before {
+    content: "✓";
+    background: var(--accent-soft); border-color: transparent; color: var(--accent);
+}
+.st-key-stepper [class*="st-key-step_current_"] a::before { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.st-key-stepper [class*="st-key-step_current_"] a p { color: var(--text); font-weight: 600; }
 
 /* ==========================================================================
    4. 區塊標題、KPI
@@ -227,7 +252,7 @@ h2.ui-section-title {
 }
 h2.ui-section-title .ui-section-sub { margin-left: 0.6rem; font-size: 0.8rem; font-weight: 400; color: var(--muted); letter-spacing: 0; }
 /* Streamlit 喺 markdown 容器加 -1rem 下邊距；自訂區塊唔要，否則同下一個元素重疊 */
-[data-testid="stMarkdownContainer"]:has(> .ui-side-label, > .ui-info-card, > .ui-stepper, > .ui-page-head) { margin-bottom: 0 !important; }
+[data-testid="stMarkdownContainer"]:has(> .ui-side-label, > .ui-info-card, > .ui-page-head, > .ui-empty, > .ui-brand) { margin-bottom: 0 !important; }
 
 [data-testid="stMetric"] {
     background: var(--surface);
@@ -304,12 +329,15 @@ h2.ui-section-title .ui-section-sub { margin-left: 0.6rem; font-size: 0.8rem; fo
 [class*="st-key-note_info"] [data-testid="stIconMaterial"] { color: var(--accent); }
 [class*="st-key-note_caution"] [data-testid="stIconMaterial"] { color: var(--gold); }
 
-.ui-empty {
-    text-align: center;
-    padding: 2.4rem 1.5rem 1.6rem;
+/* 虛線框喺 keyed container 度（ui.empty_state），CTA 按鈕先可以放入框入面 */
+.st-key-empty_state {
+    align-items: center;
+    gap: 1.1rem !important;
+    padding: 2.4rem 1.5rem 2rem;
     border: 1px dashed var(--border);
     border-radius: 14px;
 }
+.ui-empty { text-align: center; }
 .ui-empty .ui-empty-title { font-size: 1.1rem; font-weight: 650; color: var(--text); }
 .ui-empty .ui-empty-body { font-size: 0.88rem; color: var(--muted); margin-top: 0.35rem; }
 
@@ -361,6 +389,34 @@ h2.ui-section-title .ui-section-sub { margin-left: 0.6rem; font-size: 0.8rem; fo
    ========================================================================== */
 [data-testid="stSidebar"] { border-right: 1px solid var(--border-soft); }
 [data-testid="stSidebar"] [data-testid="stVerticalBlock"] { gap: 0.55rem; }
+/* 側邊欄頂：Streamlit 預設留一條 60px + 16px 嘅空行淨係放收合掣（«）。
+   將嗰行壓到 0 高，收合掣浮喺品牌列右邊，品牌就貼返頂。 */
+[data-testid="stSidebarHeader"] {
+    position: relative;
+    z-index: 2;
+    height: 0 !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+}
+[data-testid="stSidebarHeader"] [data-testid="stLogoSpacer"] { display: none; }
+[data-testid="stSidebarHeader"] [data-testid="stSidebarCollapseButton"] { position: absolute; top: 1.2rem; right: 0; }
+[data-testid="stSidebarUserContent"] { padding-top: 1rem; }
+/* 側邊欄開關列：一行排晒、每格等闊。Streamlit 預設 flex-wrap + 按字長分闊，
+   三格放唔落 300px 側邊欄時第三格會跌落第二行。 */
+[data-testid="stSidebar"] [data-testid="stButtonGroup"] [role="radiogroup"]:has(> button[data-variant="segmented_control"]) {
+    flex-wrap: nowrap;
+}
+[data-testid="stSidebar"] [data-testid="stButtonGroup"] button[data-variant="segmented_control"] {
+    flex: 1 1 0;
+    min-width: 0;
+    padding-left: 0.4rem;
+    padding-right: 0.4rem;
+}
+[data-testid="stSidebar"] [data-testid="stButtonGroup"] button[data-variant="segmented_control"] p {
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
 .ui-side-label { font-size: 0.75rem; font-weight: 600; color: var(--faint); margin: 0.6rem 0 0; }
 .ui-brand {
     display: flex;
@@ -407,6 +463,10 @@ h2.ui-section-title .ui-section-sub { margin-left: 0.6rem; font-size: 0.8rem; fo
     color: var(--faint);
 }
 .ui-footer b { color: var(--muted); }
+/* 頁腳貼底：內容區最少一個視窗高，頁腳用 margin-top:auto 推到底。
+   轉頁／重新計算嗰陣內容暫時清空，頁腳留喺底，唔會彈上頁頭下面。 */
+[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] { min-height: calc(100vh - 8rem); }  /* 7.4rem 上下 padding + 少少餘量，短頁唔會多咗條捲軸 */
+[data-testid="stMainBlockContainer"] > [data-testid="stVerticalBlock"] > [data-testid="stElementContainer"]:has(.ui-footer) { margin-top: auto; }
 </style>
 """
 
@@ -537,19 +597,18 @@ def sidebar_brand(name: str, sub: str, mark: str = "HK") -> None:
     )
 
 
-def stepper(steps: Sequence[str], current: int, done: int) -> None:
-    """流程步驟條（純顯示；序號本身有資訊）。current = 而家嗰步（0 起計），done = 已完成步數。"""
-    items = []
-    for i, label in enumerate(steps):
-        state = "current" if i == current else ("done" if i < done else "todo")
-        mark = "✓" if state == "done" else str(i + 1)
-        items.append(
-            f'<span class="ui-step {state}"><span class="ui-step-n">{mark}</span>{escape(label)}</span>'
-        )
-    st.markdown(
-        '<div class="ui-stepper">' + '<span class="ui-step-line"></span>'.join(items) + "</div>",
-        unsafe_allow_html=True,
-    )
+def stepper(steps: Sequence[tuple[str, object]], current: int, done: int) -> None:
+    """流程步驟條，每步都撳得：steps = (標籤, st.Page)。current = 而家嗰步（0 起計），done = 已完成步數。
+
+    用 st.page_link 而唔係裸 <a href>：裸連結會成頁重新載入、開新 session，問卷答案就冇晒。
+    page_link 冇 key，所以每步包一個 keyed container，CSS 靠 st-key-step_<狀態>_<i> 上樣式；
+    序號／✓ 由 CSS counter 畫（page_link 嘅 label 放唔到 HTML）。
+    """
+    with st.container(key="stepper", horizontal=True, gap=None, vertical_alignment="center"):
+        for i, (label, page) in enumerate(steps):
+            state = "current" if i == current else ("done" if i < done else "todo")
+            with st.container(key=f"step_{state}_{i}", width="content"):
+                st.page_link(page, label=label)
 
 
 def note(text: str, kind: str = "info") -> None:
@@ -568,13 +627,20 @@ def note(text: str, kind: str = "info") -> None:
         st.markdown(f"{icon} {text}")
 
 
-def empty_state(title: str, body: str) -> None:
-    """未完成前置步驟時嘅空狀態。呼叫方自己喺下面放 st.page_link 做 CTA。"""
-    st.markdown(
-        f'<div class="ui-empty"><div class="ui-empty-title">{escape(title)}</div>'
-        f'<div class="ui-empty-body">{escape(body)}</div></div>',
-        unsafe_allow_html=True,
-    )
+def empty_state(title: str, body: str, cta: tuple[object, str] | None = None) -> None:
+    """未完成前置步驟時嘅空狀態。cta = (st.Page, 按鈕文字)：CTA 畫喺虛線框入面、置中。
+
+    一頁最多一個空狀態（key 固定）。
+    """
+    with st.container(key="empty_state", horizontal_alignment="center"):
+        st.markdown(
+            f'<div class="ui-empty"><div class="ui-empty-title">{escape(title)}</div>'
+            f'<div class="ui-empty-body">{escape(body)}</div></div>',
+            unsafe_allow_html=True,
+        )
+        if cta is not None:
+            page, label = cta
+            st.page_link(page, label=label, icon=":material/arrow_forward:")
 
 
 def side_label(text: str) -> None:

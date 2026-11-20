@@ -51,7 +51,8 @@ ML_MODES: dict[str, str] = {ML_MODE_OFF: "off", ML_MODE_RETURN: "return", ML_MOD
 
 
 def ml_mode_label_text(label: str) -> str:
-    return T(label, {ML_MODE_OFF: "Off", ML_MODE_RETURN: "Return forecast", ML_MODE_VOL: "Volatility forecast"}[label])
+    # 英文用短標籤：三格要一行放得落 300px 側邊欄（"Volatility forecast" 放唔落）；詳情喺 tooltip。
+    return T(label, {ML_MODE_OFF: "Off", ML_MODE_RETURN: "Return", ML_MODE_VOL: "Volatility"}[label])
 
 
 def disclaimer() -> str:
@@ -223,9 +224,12 @@ class SidebarConfig:
 # ---------------------------------------------------------------------------
 # 頁面骨架：頁面註冊表、共用數據、頁頭、空狀態、下一步
 # ---------------------------------------------------------------------------
-def flow_steps() -> list[str]:
-    return [T("風險評估", "Risk Assessment"), T("推薦組合", "Recommended Portfolio"),
-            T("歷史回測", "Historical Backtest"), T("2025 實戰回測", "2025 Live Backtest")]
+def flow_steps() -> list[tuple[str, st.Page]]:
+    """步驟條：(標籤, 頁面)。後三頁喺頂部導航隱藏咗，步驟條係佢哋嘅入口。"""
+    return [(T("風險評估", "Risk Assessment"), PAGES["assess"]),
+            (T("推薦組合", "Recommended Portfolio"), PAGES["portfolio"]),
+            (T("歷史回測", "Historical Backtest"), PAGES["history"]),
+            (T("2025 實戰回測", "2025 Live Backtest"), PAGES["oos"])]
 
 
 PAGES: dict[str, st.Page] = {}  # main() 每次 run 重新填：key → st.Page
@@ -283,10 +287,8 @@ def require_profile(what: str) -> rp.RiskProfile | None:
             T("先完成風險評估", "Complete the risk assessment first"),
             T(f"{what}要用你嘅風險等級計算。8 條問題，大約 1 分鐘。",
               f"{what} is calculated from your risk profile. 8 questions, about 1 minute."),
+            cta=(PAGES["assess"], T("開始風險評估", "Start risk assessment")),
         )
-        _, mid, _ = st.columns([1, 1, 1])
-        mid.page_link(PAGES["assess"], label=T("開始風險評估", "Start risk assessment"),
-                      icon=":material/arrow_forward:", width="stretch")
         return None
     if not st.session_state.get("compliance_acknowledged"):
         ui.empty_state(
@@ -294,10 +296,8 @@ def require_profile(what: str) -> rp.RiskProfile | None:
             T(f"{what}要你先確認已了解系統限制（無 KYC、無盡職調查、無審計軌跡）。",
               f"{what} requires you to confirm you understand the system limitations "
               "(no KYC, no due diligence, no audit trail)."),
+            cta=(PAGES["regulatory"], T("去確認合規風險", "Review and confirm the compliance risks")),
         )
-        _, mid, _ = st.columns([1, 1, 1])
-        mid.page_link(PAGES["regulatory"], label=T("去確認合規風險", "Review and confirm the compliance risks"),
-                      icon=":material/arrow_forward:", width="stretch")
         return None
     return rp.profile_from_key(st.session_state["risk_profile_key"])
 
@@ -665,15 +665,16 @@ def render_questionnaire() -> None:
                         help=tc(question.help),
                     )
 
-        submitted = st.form_submit_button(
-            T("提交問卷並生成推薦組合", "Submit and generate portfolio"), type="primary", icon=":material/check:",
-        )
-
-    # V2: 唔顯示分數 / 分數區間。分數只係內部用嚟分檔，唔想用家由分數
-    # 反推邊個分數區間對應邊個風險等級。
-    st.caption(T("分檔由系統內部決定，只會顯示結果風險等級，唔會顯示分數或分數區間。",
-                 "Profiles are assigned internally; only the resulting risk profile is shown, "
-                 "never the score or score bands."))
+        # V2: 唔顯示分數 / 分數區間。分數只係內部用嚟分檔，唔想用家由分數
+        # 反推邊個分數區間對應邊個風險等級。（2026-11-20：由提交掣下面搬到上面。）
+        st.caption(T("分檔由系統內部決定，只會顯示結果風險等級，唔會顯示分數或分數區間。",
+                     "Profiles are assigned internally; only the resulting risk profile is shown, "
+                     "never the score or score bands."))
+        # 提交掣靠右（2026-11-20 使用者要求）：答完最後一題（右下）之後順手撳。
+        with st.container(horizontal_alignment="right"):
+            submitted = st.form_submit_button(
+                T("提交問卷並生成推薦組合", "Submit and generate portfolio"), type="primary", icon=":material/check:",
+            )
 
     if not submitted:
         return
@@ -701,6 +702,9 @@ def render_questionnaire() -> None:
     st.session_state["risk_score"] = score
     st.session_state["risk_profile_key"] = profile.key
     st.session_state["assessment_done"] = True
+    # 每次交問卷都要喺監管頁重新確認一次：舊版「重新填寫問卷」之後 compliance_acknowledged 仲係 True，
+    # 一交卷市場數據／技術訊號／波動率就即刻出返嚟，睇落似「做完風險評估就解鎖」。
+    st.session_state.pop("compliance_acknowledged", None)
     st.switch_page(PAGES["regulatory"])
 
 
@@ -2237,15 +2241,79 @@ def render_signals(prices: pd.DataFrame, config: SidebarConfig) -> None:
                 ))
 
 
+def page_heads() -> dict[str, tuple[str, str, int | None]]:
+    """每頁頁頭：key → (標題, 說明 HTML, 流程步驟；非流程頁 = None)。
+
+    由 main() 喺 current.run() 之前畫，唔係各頁自己畫（2026-11-20）：轉頁嗰刻 Streamlit 會即時清走
+    「頁面函數」畫嘅元素，但 main() 畫嘅會留低。頁頭／步驟條留喺原位，撳步驟條就唔會成頁閃走
+    （舊版轉頁嗰下得返免責聲明喺度）。說明 HTML 係寫死嘅，唔係使用者輸入。
+    """
+    return {
+        "assess": (
+            T("風險評估", "Risk Assessment"),
+            T("回答 8 條問題，系統會分為 <b>保守 / 平穩 / 激進</b> 三檔，"
+              "再決定 Markowitz 嘅目標函數同單資產上限。",
+              "Answer 8 questions to be placed in one of three profiles — <b>Conservative / Balanced / Aggressive</b> — "
+              "which sets the Markowitz objective and single-asset cap."),
+            0,
+        ),
+        "portfolio": (
+            T("推薦組合", "Recommended Portfolio"),
+            T("按你嘅風險等級用 <b>Markowitz</b> 優化權重（不做空、設單資產上限），"
+              "附有效前沿同樣本內表現。",
+              "Weights optimised with <b>Markowitz</b> for your risk profile (no shorting, single-asset cap), "
+              "with the efficient frontier and in-sample performance."),
+            1,
+        ),
+        "history": (
+            T("歷史回測", "Historical Backtest"),
+            T("喺訓練期（2020-01 → 2024-12）逐日用「當日及之前」數據重新優化，"
+              "模擬整手持倉、交易明細同每日市值。",
+              "Re-optimises daily over the training period (2020-01 → 2024-12) using only data up to each day, "
+              "simulating board-lot holdings, trade details and daily portfolio value."),
+            2,
+        ),
+        "oos": (
+            T("2025 實戰回測", "2025 Live Backtest"),
+            T("權重由訓練期計出、成個 2025 年唔變；買賣由 <b>BOLL + 葛蘭碧</b> 訊號觸發，對比恆生指數。",
+              "Weights are fixed from the training period for all of 2025; trades are triggered by "
+              "<b>Bollinger + Granville</b> signals and benchmarked against the Hang Seng Index."),
+            3,
+        ),
+        "market": (
+            T("市場數據", "Market Data"),
+            T("10 隻港股嘅清洗後價格、收益與風險統計、相關性同互動 K 線。",
+              "Cleaned prices, return and risk statistics, correlations and interactive candlestick charts for "
+              "10 Hong Kong stocks."),
+            None,
+        ),
+        "signals": (
+            T("技術訊號", "Technical Signals"),
+            T("每隻股票最新嘅 BOLL／葛蘭碧買賣動作（2025 回測用呢套），以及兩套只供參考嘅追蹤框架。",
+              "Latest Bollinger / Granville trading actions for each stock (the rules used in the 2025 backtest), "
+              "plus two tracking frameworks for reference only."),
+            None,
+        ),
+        "volatility": (
+            T("波動率模型", "Volatility Model"),
+            T("用 <b>HAR-RV</b> 預測未來 5 日波動（walk-forward 有真實樣本外預測力），"
+              "再把風險預測接回組合權重。",
+              "Forecasts 5-day forward volatility with <b>HAR-RV</b> (genuine out-of-sample skill in walk-forward "
+              "tests) and feeds the risk forecast back into portfolio weights."),
+            None,
+        ),
+        "regulatory": (
+            T("監管與合規", "Regulatory & Compliance"),
+            T("呢個 Robo-Advisor 原型喺香港嘅監管座標：要攞咩牌、SFC 2019 年 robo-advice 通函點要求、"
+              "以及本原型未做到啲咩。以下不是法律意見。",
+              "Where this robo-advisor prototype sits under Hong Kong regulation: which licences apply, what the "
+              "SFC's 2019 robo-advice circular requires, and what this prototype does not do. Not legal advice."),
+            None,
+        ),
+    }
+
+
 def page_assess() -> None:
-    page_header(
-        T("風險評估", "Risk Assessment"),
-        T("回答 8 條問題，系統會分為 <b>保守 / 平穩 / 激進</b> 三檔，"
-          "再決定 Markowitz 嘅目標函數同單資產上限。",
-          "Answer 8 questions to be placed in one of three profiles — <b>Conservative / Balanced / Aggressive</b> — "
-          "which sets the Markowitz objective and single-asset cap."),
-        step=0,
-    )
     if not st.session_state.get("assessment_done"):
         render_questionnaire()
         return
@@ -2269,14 +2337,6 @@ def page_assess() -> None:
 
 
 def page_portfolio() -> None:
-    page_header(
-        T("推薦組合", "Recommended Portfolio"),
-        T("按你嘅風險等級用 <b>Markowitz</b> 優化權重（不做空、設單資產上限），"
-          "附有效前沿同樣本內表現。",
-          "Weights optimised with <b>Markowitz</b> for your risk profile (no shorting, single-asset cap), "
-          "with the efficient frontier and in-sample performance."),
-        step=1,
-    )
     if require_profile(T("推薦組合", "The recommended portfolio")) is None:
         return
     render_result(
@@ -2287,14 +2347,6 @@ def page_portfolio() -> None:
 
 
 def page_history() -> None:
-    page_header(
-        T("歷史回測", "Historical Backtest"),
-        T("喺訓練期（2020-01 → 2024-12）逐日用「當日及之前」數據重新優化，"
-          "模擬整手持倉、交易明細同每日市值。",
-          "Re-optimises daily over the training period (2020-01 → 2024-12) using only data up to each day, "
-          "simulating board-lot holdings, trade details and daily portfolio value."),
-        step=2,
-    )
     profile = require_profile(T("歷史回測", "The historical backtest"))
     if profile is None:
         return
@@ -2303,13 +2355,6 @@ def page_history() -> None:
 
 
 def page_oos() -> None:
-    page_header(
-        T("2025 實戰回測", "2025 Live Backtest"),
-        T("權重由訓練期計出、成個 2025 年唔變；買賣由 <b>BOLL + 葛蘭碧</b> 訊號觸發，對比恆生指數。",
-          "Weights are fixed from the training period for all of 2025; trades are triggered by "
-          "<b>Bollinger + Granville</b> signals and benchmarked against the Hang Seng Index."),
-        step=3,
-    )
     profile = require_profile(T("2025 實戰回測", "The 2025 live backtest"))
     if profile is None:
         return
@@ -2317,37 +2362,18 @@ def page_oos() -> None:
 
 
 def page_market() -> None:
-    page_header(
-        T("市場數據", "Market Data"),
-        T("10 隻港股嘅清洗後價格、收益與風險統計、相關性同互動 K 線。",
-          "Cleaned prices, return and risk statistics, correlations and interactive candlestick charts for "
-          "10 Hong Kong stocks."),
-    )
     if require_profile(T("市場數據", "Market data")) is None:
         return
     render_eda(CTX["prices"], CTX["data"])
 
 
 def page_signals() -> None:
-    page_header(
-        T("技術訊號", "Technical Signals"),
-        T("每隻股票最新嘅 BOLL／葛蘭碧買賣動作（2025 回測用呢套），以及兩套只供參考嘅追蹤框架。",
-          "Latest Bollinger / Granville trading actions for each stock (the rules used in the 2025 backtest), "
-          "plus two tracking frameworks for reference only."),
-    )
     if require_profile(T("技術訊號", "Technical signals")) is None:
         return
     render_signals(CTX["prices"], CTX["cfg"])
 
 
 def page_volatility() -> None:
-    page_header(
-        T("波動率模型", "Volatility Model"),
-        T("用 <b>HAR-RV</b> 預測未來 5 日波動（walk-forward 有真實樣本外預測力），"
-          "再把風險預測接回組合權重。",
-          "Forecasts 5-day forward volatility with <b>HAR-RV</b> (genuine out-of-sample skill in walk-forward "
-          "tests) and feeds the risk forecast back into portfolio weights."),
-    )
     profile = require_profile(T("波動率模型", "The volatility model"))
     if profile is None:
         return
@@ -2355,19 +2381,12 @@ def page_volatility() -> None:
     if fc is None:
         ui.empty_state(T("ML 模式未開啟", "ML mode is off"),
                        T("側邊欄「ML 模式」揀「波動率預測」就會載入這個頁面。",
-                         "Choose \"Volatility forecast\" under \"ML mode\" in the sidebar to load this page."))
+                         "Choose \"Volatility\" under \"ML mode\" in the sidebar to load this page."))
         return
     render_volatility(fc, profile, CTX["cov_matrix"], CTX["mean_returns"])
 
 
 def page_regulatory() -> None:
-    page_header(
-        T("監管與合規", "Regulatory & Compliance"),
-        T("呢個 Robo-Advisor 原型喺香港嘅監管座標：要攞咩牌、SFC 2019 年 robo-advice 通函點要求、"
-          "以及本原型未做到啲咩。以下不是法律意見。",
-          "Where this robo-advisor prototype sits under Hong Kong regulation: which licences apply, what the "
-          "SFC's 2019 robo-advice circular requires, and what this prototype does not do. Not legal advice."),
-    )
 
     ui.section(T("1 · SFC 牌照", "1 · SFC licences"))
     st.markdown(T(
@@ -2564,16 +2583,23 @@ def page_regulatory() -> None:
 
 
 def main() -> None:
+    # 頂部導航顯示邊啲頁（2026-11-20）：hidden 嘅頁仍然有路由，只係唔出現喺導航列。
+    # · 推薦組合／歷史回測／2025 實戰回測：永遠隱藏，由頁頭步驟條（ui.stepper）入去。
+    # · 市場數據／技術訊號／波動率：確認咗「監管與合規」先出現（同 require_profile 硬閘一致：
+    #   問卷＋合規確認齊晒先睇到內容，所以兩樣都要；重做問卷期間會暫時收返埋）。
+    flow_only = "hidden"
+    unlocked = st.session_state.get("assessment_done") and st.session_state.get("compliance_acknowledged")
+    after_compliance = "visible" if unlocked else "hidden"
     PAGES.clear()
     PAGES.update(
         assess=st.Page(page_assess, title=T("風險評估", "Risk Assessment"), icon=":material/assignment:", url_path="assessment", default=True),
         regulatory=st.Page(page_regulatory, title=T("監管與合規", "Regulatory & Compliance"), icon=":material/policy:", url_path="regulatory"),
-        portfolio=st.Page(page_portfolio, title=T("推薦組合", "Portfolio"), icon=":material/donut_large:", url_path="portfolio"),
-        history=st.Page(page_history, title=T("歷史回測", "Backtest"), icon=":material/history:", url_path="history"),
-        oos=st.Page(page_oos, title=T("2025 實戰回測", "2025 Backtest"), icon=":material/query_stats:", url_path="backtest-2025"),
-        market=st.Page(page_market, title=T("市場數據", "Market Data"), icon=":material/monitoring:", url_path="market"),
-        signals=st.Page(page_signals, title=T("技術訊號", "Signals"), icon=":material/sensors:", url_path="signals"),
-        volatility=st.Page(page_volatility, title=T("波動率模型", "Volatility"), icon=":material/ssid_chart:", url_path="volatility"),
+        portfolio=st.Page(page_portfolio, title=T("推薦組合", "Portfolio"), icon=":material/donut_large:", url_path="portfolio", visibility=flow_only),
+        history=st.Page(page_history, title=T("歷史回測", "Backtest"), icon=":material/history:", url_path="history", visibility=flow_only),
+        oos=st.Page(page_oos, title=T("2025 實戰回測", "2025 Backtest"), icon=":material/query_stats:", url_path="backtest-2025", visibility=flow_only),
+        market=st.Page(page_market, title=T("市場數據", "Market Data"), icon=":material/monitoring:", url_path="market", visibility=after_compliance),
+        signals=st.Page(page_signals, title=T("技術訊號", "Signals"), icon=":material/sensors:", url_path="signals", visibility=after_compliance),
+        volatility=st.Page(page_volatility, title=T("波動率模型", "Volatility"), icon=":material/ssid_chart:", url_path="volatility", visibility=after_compliance),
         )
 
     # 頂部導航：只會執行目前嗰頁（舊版 st.tabs 每次互動都要跑晒 5 個 tab）。
@@ -2610,6 +2636,9 @@ def main() -> None:
         cov_matrix=du.annualized_covariance(returns),
     )
 
+    # 頁頭由 main() 畫（原因見 page_heads()）；頁面函數只畫內容。
+    page_key = next(k for k, p in PAGES.items() if p.url_path == current.url_path)
+    page_header(*page_heads()[page_key])
     current.run()
     ui.footer(disclaimer())
 
