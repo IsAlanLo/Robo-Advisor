@@ -477,7 +477,7 @@ def render_sidebar() -> SidebarConfig:
                    "When ticked, no market data is downloaded; simulated prices from a fixed random seed (seed=42) are used instead."),
         )
         # 2026-11-16：ML 由「單一 checkbox」改為三個模式。
-        # 收益預測版保留（誠實報告 R² −0.07），新增波動率預測版（walk-forward R² +0.04，勝 naive）。
+        # 收益預測版保留（誠實報告 R² −0.10），新增波動率預測版（walk-forward R² +0.033，勝 naive）。
         ml_mode_label = st.segmented_control(
             T("ML 模式", "ML mode"),
             list(ML_MODES),
@@ -486,25 +486,25 @@ def render_sidebar() -> SidebarConfig:
             width="stretch",
             format_func=ml_mode_label_text,
             help=T("OFF：只用歷史平均收益。\n"
-                   "收益預測：RandomForest 預測未來 5 日收益（×50 年化）當 μ——實測樣本外 R² −0.07。\n"
-                   "波動率預測：HAR-RV 預測未來 5 日波動，重組協方差矩陣——walk-forward R² +0.04（勝 naive）。",
+                   "收益預測：RandomForest 預測未來 5 日收益（×50 年化）當 μ——實測樣本外 R² −0.10。\n"
+                   "波動率預測：HAR-RV 預測未來 5 日波動，重組協方差矩陣——walk-forward R² +0.033（勝 naive）。",
                    "Off: historical mean returns only.\n"
                    "Return forecast: RandomForest predicts 5-day forward returns (×50 annualised) as μ — "
-                   "out-of-sample R² −0.07.\n"
+                   "out-of-sample R² −0.10.\n"
                    "Volatility forecast: HAR-RV predicts 5-day forward volatility to rebuild the covariance "
-                   "matrix — walk-forward R² +0.04 (beats naive)."),
+                   "matrix — walk-forward R² +0.033 (beats naive)."),
         ) or st.session_state.get("_ml_mode_last", ML_MODE_OFF)
         st.session_state["_ml_mode_last"] = ml_mode_label
         ml_mode = ML_MODES[ml_mode_label]
         use_ml = ml_mode == "return"
         if ml_mode == "return":
-            st.caption(T(":material/warning: 收益 ML 樣本外 R² 為負（−0.07），只作對照，不建議用來落單。",
-                         ":material/warning: Return ML has a negative out-of-sample R² (−0.07); "
+            st.caption(T(":material/warning: 收益 ML 樣本外 R² 為負（−0.10），只作對照，不建議用來落單。",
+                         ":material/warning: Return ML has a negative out-of-sample R² (−0.10); "
                          "shown for comparison only, not for placing orders."))
         elif ml_mode == "vol":
-            st.caption(T(":material/check_circle: 波動率 ML 有真實樣本外預測力（R² +0.04，QLIKE 勝 naive 8/10）。",
+            st.caption(T(":material/check_circle: 波動率 ML 有真實樣本外預測力（R² +0.033，QLIKE 勝 naive 8/10）。",
                          ":material/check_circle: Volatility ML has genuine out-of-sample skill "
-                         "(R² +0.04, beats naive on QLIKE 8/10)."))
+                         "(R² +0.033, beats naive on QLIKE 8/10)."))
 
         if st.session_state.get("assessment_done"):
             profile = rp.profile_from_key(st.session_state["risk_profile_key"])
@@ -1146,6 +1146,491 @@ def _trade_row_background(row):
     return [""] * len(row)
 
 
+# ---------------------------------------------------------------------------
+# 交易解釋機械人（Qwen / DashScope，OpenAI-compatible）
+# ---------------------------------------------------------------------------
+# 2026-11-28 使用者要求：加一個 chatbox 問「點解買／賣」，機械人用交易記錄 + 32 條規則回答。
+# 第一版放喺 2025 回測頁 K 線圖右邊；之後改放左邊側邊欄（每頁都問得），但側邊欄變得太長；
+# 再改做右邊浮動掣：平時得右下角一個「問機械人」掣，撳開先彈個面板出嚟（Streamlit 原生得左邊
+# 側邊欄，右邊要用 CSS 固定定位；面板係 overlay，撳開先會遮住內容，閂返就唔見）。
+# 2026-11-28 使用者再要求兩樣：(1) 加鎖——未做問卷＋未接受合規確認（無 KYC）之前機械人唔出現，
+# 兩樣都齊先用得（同 6 頁內容嘅硬閘一樣；重新填問卷會重新上鎖）；(2) 回覆語言跟介面語言
+# （中文／English 嗰個切換），唔係跟問題語言。
+# 2026-11-28 使用者再要求：機械人要攞到 2025 年全部交易記錄，唔好淨係最後一單＋最近 15 單，
+# 咁先答到「點解 1299.HK 首次買入？」呢類問題。context 改做按股票分組嘅完整清單。
+# 2026-11-28 使用者見到機械人回咗「冇回覆任何內容」：Qwen 間中會回空答案，唔係冇資料——
+# _ask_trade_bot 而家空回覆會自動重試一次，兩次都空先至顯示嗰句。
+# 2026-11-28 使用者再要求：每個答案下面顯示跟進問題建議（「你可能想知」），撳掣即問——
+# 建議係根據上一輪提到嘅股票＋交易數據估出嚟，唔係寫死嘅。
+# 2026-11-28 使用者問機械人答唔答到推薦權重：而家 context 加埋優化計出嘅目標權重＋每隻股票嘅
+# 預期收益／波動（同「推薦組合」頁同一啲數字），等佢可以講邊隻佔幾多、點解咁分。
+# Key 唔寫死喺 code：放 `.streamlit/secrets.toml`
+# （`.gitignore` 已排除），`DASHSCOPE_API_KEY = "..."`；model 預設 qwen4-max
+# （免費額 1M token，Free quota only 開咗就唔會扣錢）。
+CHAT_MODEL_DEFAULT = "qwen4-max"
+CHAT_BASE_URL_DEFAULT = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+CHAT_MAX_HISTORY = 12     # session 入面留幾多句對話
+CHAT_MAX_TOKENS = 600
+
+
+def _chat_client():
+    """Qwen client（OpenAI-compatible）＋ model；未設定／未安裝就回 (None, None, 原因)。"""
+    try:
+        api_key = str(st.secrets.get("DASHSCOPE_API_KEY", "") or "").strip()
+    except Exception:  # noqa: BLE001 - 冇 secrets.toml／fake streamlit 都當冇 key
+        api_key = ""
+    if not api_key:
+        return None, None, "no_key"
+    try:
+        from openai import OpenAI
+    except ImportError:
+        return None, None, "no_package"
+    try:
+        model = str(st.secrets.get("QWEN_MODEL", CHAT_MODEL_DEFAULT) or CHAT_MODEL_DEFAULT).strip()
+        base_url = str(st.secrets.get("QWEN_BASE_URL", CHAT_BASE_URL_DEFAULT) or CHAT_BASE_URL_DEFAULT).strip()
+    except Exception:  # noqa: BLE001
+        model, base_url = CHAT_MODEL_DEFAULT, CHAT_BASE_URL_DEFAULT
+    try:
+        return OpenAI(api_key=api_key, base_url=base_url), model, ""
+    except Exception:  # noqa: BLE001 - 部份環境嘅 proxy 設定會令 httpx 起 client 嗰陣失敗
+        try:  # 後備：唔讀環境 proxy 變數起 client（用家正常上網唔受影響）
+            import httpx
+            return (OpenAI(api_key=api_key, base_url=base_url,
+                           http_client=httpx.Client(trust_env=False)), model, "")
+        except Exception as exc:  # noqa: BLE001
+            return None, None, f"client_error: {exc}"
+
+
+def _trade_chat_rules_text() -> str:
+    """機械人用嘅規則摘要（唔成份 32 條 rules doc 餵入去，慳 token 又夠答「點解」。"""
+    return T(
+        "交易規則摘要：BOLL (20, 2σ)——升穿上軌＋金叉＋DIF<0 係買入（量能確認變 STRONG_BUY），"
+        "跌穿下軌係超賣買入，上穿中軌係加碼，跌穿中軌係賣出；葛蘭碧多均線投票（MA 5/10/20/60/120/250），"
+        "買票多過賣票先買；MACD 金叉／死叉確認；市況閘：牛市賣出變持有、橫行市只留 BOLL 訊號；"
+        "賣出只減持 50%；單隻上限 15%／20%／25%（保守／平穩／進取），超咗會修剪；訊號滯後一日執行；"
+        "冇訊號嗰日唔會有交易。",
+        "Trading rules (summary): Bollinger (20, 2σ) — cross above the upper band with a MACD golden cross and "
+        "DIF < 0 is a buy (volume confirmation makes it a STRONG_BUY), cross below the lower band is an oversold buy, "
+        "cross above the middle band adds, cross below it sells; Granville multi-MA vote (MA 5/10/20/60/120/250), "
+        "buy only when buy votes beat sell votes; MACD golden/death cross confirms; regime gate: in a bull market a "
+        "sell becomes a hold, in a range only Bollinger signals survive; a sell trims 50%; single-stock caps are "
+        "15% / 20% / 25% (conservative / balanced / aggressive) with drift trimming above the cap; signals execute "
+        "with a one-day lag; a day with no signal has no trade.",
+    )
+
+
+def _attach_trade_reasons(result, config: SidebarConfig) -> pd.DataFrame:
+    """2025 回測嘅交易記錄（連觸發訊號原因）。2025 頁同側邊欄機械人共用，數字一定一致。
+
+    由 result.trade_records 複製出嚟再加工，唔會改到快取咗嘅物件本身。
+    """
+    trades = result.trade_records.copy()
+    # 手續費欄：費率鎖定 0，成欄都係 0.00，冇資訊，所以隱藏。
+    if float(trades["fee"].sum() if not trades.empty else 0.0) == 0.0:
+        trades = trades.drop(columns=["fee"], errors="ignore")
+    else:
+        trades["fee"] = trades["fee"].round(2)
+    # 買賣原因（2026-11-12 新增）：每單交易對返嗰日（已滯後）嘅訊號原因，顯示喺「觸發訊號」欄。
+    if not trades.empty:
+        _trade_reasons_2025 = _cached_trade_reasons_2025(config.force_mock)
+        _detail = []
+        for _d, _t in zip(trades["date"], trades["ticker"]):
+            _day = pd.Timestamp(_d).normalize()
+            _detail.append(
+                str(_trade_reasons_2025.loc[_day, _t])
+                if _day in _trade_reasons_2025.index and _t in _trade_reasons_2025.columns
+                else ""
+            )
+        trades["detail"] = _detail
+    return trades
+
+
+def _get_2025_trades(profile: rp.RiskProfile, mean_returns: pd.Series, cov_matrix: pd.DataFrame,
+                     ml_predictions: ml.MLPredictions | None,
+                     config: SidebarConfig) -> tuple[pd.DataFrame | None, float | None, pd.Series | None]:
+    """機械人用嘅 2025 交易記錄（連原因）＋組合總回報＋優化計出嘅目標權重；同 2025 頁同一套計法、同一啲快取函數。
+
+    只喺用戶真係問問題嗰陣先計（第一次要幾秒，之後快取即刻有）；計唔到就回 (None, None, None)。
+    """
+    using_ml = ml_predictions is not None
+    expected_returns = ml_predictions.annual_returns if using_ml else mean_returns
+    result_opt = po.optimize_portfolio(
+        expected_returns, cov_matrix, objective=profile.objective,
+        max_weight=profile.max_weight, risk_free=du.RISK_FREE_RATE,
+    )
+    try:
+        test_prices = du.load_test_hourly_prices(force_mock=config.force_mock).prices
+    except Exception:  # noqa: BLE001
+        return None, None, None
+    if test_prices.empty:
+        return None, None, None
+    trade_actions = _cached_trade_actions_2025(config.force_mock)
+    result = _cached_2025_backtest(
+        result_opt.weights, test_prices,
+        initial_capital=config.initial_capital, fee_rate=config.fee_rate,
+        rebalance_freq="D",
+        trade_actions=trade_actions,
+        max_weight=profile.max_weight,
+    )
+    return _attach_trade_reasons(result, config), float(result.metrics["total_return"]), result_opt.weights
+
+
+def _chat_widget_context(trades: pd.DataFrame | None, profile: rp.RiskProfile | None,
+                          ret_2025: float | None, weights: pd.Series | None = None,
+                          mean_returns: pd.Series | None = None,
+                          cov_matrix: pd.DataFrame | None = None) -> str:
+    """機械人嘅 grounding：2025 年全部交易記錄（按股票分組，組內按日期順序）＋推薦權重＋規則摘要。
+
+    未做問卷（冇 profile）嗰陣得規則摘要，機械人只答規則問題，交易問題會叫用戶先做問卷。
+    """
+    lines = [_trade_chat_rules_text()]
+    if profile is None or trades is None:
+        lines.insert(0, T(
+            "用戶未做風險問卷，未有交易記錄：以下只有交易規則摘要。答規則問題就得；"
+            "問邊隻股票點解買／賣，就叫用戶先去「風險評估」做問卷（做完先有交易記錄）。",
+            "The user has not completed the risk questionnaire, so there is no trade log yet: only the trading-rules "
+            "summary below is available. Answer rules questions; for why-a-stock-bought/sold questions, ask the user "
+            "to complete the questionnaire under \"Risk Assessment\" first (the trade log only exists after that).",
+        ))
+        return "\n".join(lines)
+    lines.insert(0, T(
+        f"風險等級：{profile.name}；成個組合 2025 年回報 {ret_2025:+.2%}（如果有數字）。"
+        f"以下係 2025 年回測嘅真實交易記錄（日期、股票、買賣、股數、成交價、觸發訊號）。"
+        f"同埋推薦權重（邊隻股票佔幾多、年化預期收益、年化波動）。",
+        f"Risk profile: {profile.name}; the whole portfolio returned {ret_2025:+.2%} in 2025. "
+        f"Below is the real 2025 backtest trade log (date, stock, side, shares, fill price, trigger reason), "
+        f"plus the recommended weights (each stock's weight, expected annualised return and volatility).",
+    ))
+    if weights is not None and mean_returns is not None and cov_matrix is not None:
+        # 2026-11-28 使用者要求：機械人都要答到推薦權重問題——畀埋優化計出嘅目標權重＋每隻股票
+        # 嘅預期收益／波動（同「推薦組合」頁同一啲數字），等佢可以講邊隻佔幾多、點解咁分。
+        objective_note = {
+            "min_variance": T(
+                "目標函數係最小變異數：成個組合波動愈細愈好，波動細、同其他資產相關性低嘅股票會分到較高權重。",
+                "Objective is minimum variance: the lower the portfolio volatility the better, so low-volatility "
+                "stocks with low correlation to the others get higher weights."),
+            "max_sharpe": T(
+                "目標函數係最高 Sharpe：預期收益高、波動相對細嘅股票會分到較高權重。",
+                "Objective is maximum Sharpe ratio: stocks with high expected return relative to volatility "
+                "get higher weights."),
+            "max_return": T(
+                "目標函數係最高預期收益：歷史平均收益最高嘅股票會分到較高權重（但唔超過單一資產上限）。",
+                "Objective is maximum expected return: the stocks with the highest historical mean return "
+                "get higher weights (up to the single-asset cap)."),
+        }.get(profile.objective, "")
+        lines.append(T(
+            f"推薦權重（Markowitz 優化計出，訓練期 2020–2024 數據，2025 年全年唔變；"
+            f"單一資產上限 {profile.max_weight:.0%}；權重合計 1.0，唔做空）。{objective_note}"
+            f"權重只係根據歷史數據計出，唔代表對間公司前景嘅判斷；低過 0.01% 嘅權重喺「推薦組合」頁唔會列出。",
+            f"Recommended weights (Markowitz optimisation on 2020–2024 training data, fixed for all of 2025; "
+            f"single-asset cap {profile.max_weight:.0%}; weights sum to 1.0, long-only). {objective_note}"
+            f"Weights come only from historical data and are not a judgement on any company; weights below 0.01% "
+            f"are not listed on the Portfolio page.",
+        ))
+        for t, w in weights.sort_values(ascending=False).items():
+            vol = float(cov_matrix.loc[t, t]) ** 0.5
+            lines.append(
+                f"- {t}（{tc(du.ASSET_UNIVERSE.get(t, ''))}）：{float(w):.2%}，"
+                f"{T('年化預期收益', 'expected ann. return')} {float(mean_returns[t]):+.2%}，"
+                f"{T('年化波動', 'ann. volatility')} {vol:.2%}"
+            )
+    if trades.empty:
+        lines.append(T("（2025 年冇任何交易。）", "(No trades in 2025.)"))
+        return "\n".join(lines)
+    # 2026-11-28 使用者要求：畀晒 2025 年全部交易記錄，唔好淨係最後一單＋最近 15 單——
+    # 咁先答到「點解 1299.HK 首次買入？」呢類問題。按股票分組，組內按日期順序：
+    # 每隻股票嘅第一行就係佢全年第一單，最後一行就係全年最後一單。
+    lines.append(T(
+        f"2025 年全部 {len(trades)} 單交易（按股票分組，組內按日期順序；日期係香港時間）：",
+        f"All {len(trades)} trades in 2025 (grouped by stock, in date order within each group; dates in HKT):",
+    ))
+    for t in du.ASSET_UNIVERSE:
+        sub = trades[trades["ticker"] == t]
+        if sub.empty:
+            lines.append(f"{t}（{tc(du.ASSET_UNIVERSE.get(t, ''))}）：0 {T('單', 'trades')}")
+            continue
+        lines.append(
+            f"{t}（{tc(du.ASSET_UNIVERSE.get(t, ''))}）：{len(sub)} {T('單', 'trades')}"
+        )
+        for (_, row), d in zip(sub.iterrows(), _to_hkt(sub["date"])):
+            # _to_hkt 回嘅係字串 "YYYY-MM-DD HH:MM:SS"；清單只要日期，取頭 10 個字。
+            lines.append(
+                f"- {d[:10]} {row['side']} {int(row['shares'])} "
+                f"{T('股', 'shares')} @ {float(row['price']):.2f} — {row['detail']}"
+            )
+    return "\n".join(lines)
+
+
+def _ask_trade_bot(client, model: str, question: str, context: str, history: list[dict]) -> str:
+    """問一次 Qwen；出錯就回一句人話，唔好拋 exception 上去整爛成頁。
+
+    回覆語言跟介面語言（唔係跟問題語言）：system prompt 係用 T() 起嘅，T() 本身按介面語言揀分支，
+    所以中文分支寫死「用繁體中文回答」，英文分支寫死 "Reply in English" 就啱。
+    空回覆會自動重試一次（Qwen 間中會回空答案，唔係冇資料）。
+    """
+    messages = [{"role": "system", "content": T(
+        "你是 Robo-Advisor 嘅交易解釋員。以下係 2025 年回測嘅真實交易記錄（日期、股票、買賣、股數、"
+        "成交價、觸發訊號）同交易規則摘要。你只可以用呢啲資料回答，唔可以作原因、作數字、作交易。"
+        "交易記錄係 2025 年全部交易，按股票分組、組內按日期順序：每隻股票嘅第一行就係佢全年第一單，"
+        "最後一行就係全年最後一單；問「首次買入／賣出」就睇嗰隻股票組嘅第一行。"
+        "以下仲有推薦權重（邊隻股票佔幾多、年化預期收益、年化波動）——問權重問題就用呢啲數字答，"
+        "解釋權重係 Markowitz 優化計出，唔好作單隻股票嘅基本面原因。"
+        "如果嗰日冇交易記錄，即係當日冇訊號觸發，要直接咁講，唔好估一個原因。"
+        "唔可以預測未來走勢，唔可以叫用戶買入或賣出任何股票，唔可以提供個人化投資建議。"
+        "用繁體中文回答，用淺白字，唔好用艱深詞彙，答案唔好超過 150 字。",
+        "You are the Robo-Advisor's trade explainer. Below is the real 2025 backtest trade log "
+        "(date, stock, side, shares, fill price, trigger reason) and a summary of the trading rules. "
+        "Answer only from this material: never invent a reason, a number, or a trade. "
+        "The log lists every single 2025 trade, grouped by stock and in date order within each group: "
+        "the first line under a stock is its first trade of the year, the last line its last. "
+        "For a 'first buy/sell' question, read the first line of that stock's group. "
+        "The context also includes the recommended weights (each stock's weight, expected annualised return "
+        "and volatility) — answer weight questions from these numbers, explaining that the weights come from "
+        "Markowitz optimisation, and never invent a company-specific fundamental reason for a single stock's weight. "
+        "If there is no trade on the asked date, say plainly that no signal fired that day; do not guess a reason. "
+        "Never predict future prices, never tell the user to buy or sell any stock, and never give personalised "
+        "investment advice. Reply in English, "
+        "in plain words, in no more than 150 words.",
+    )}]
+    for m in history[-6:]:
+        messages.append({"role": m["role"], "content": m["content"]})
+    messages.append({"role": "user", "content": context + "\n\n" + T("用戶問題：", "User question: ") + question})
+    # 2026-11-28：Qwen 間中會回一個空答案（唔係冇資料，純粹係模型嗰次冇輸出內容）——自動再問一次，
+    # 唔好即刻叫用戶再問。兩次都空先至顯示「冇回覆」。401 / 429 / 網絡錯唔會重試（重試都係同一結果）。
+    for _attempt in range(2):
+        try:
+            resp = client.chat.completions.create(
+                model=model, messages=messages, temperature=0.2, max_tokens=CHAT_MAX_TOKENS,
+            )
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)
+            if "401" in err or "unauthorized" in err.lower() or "invalid" in err.lower():
+                return T("Qwen 話個 key 無效（401）：檢查 `.streamlit/secrets.toml` 嘅 `DASHSCOPE_API_KEY` "
+                         "係咪同區（新加坡）嗰條。",
+                         "Qwen rejected the key (401): check that `DASHSCOPE_API_KEY` in `.streamlit/secrets.toml` "
+                         "is the Singapore-region key.")
+            if "429" in err:
+                return T("Qwen 話請求太多／免費額用完（429）：等一陣再問，或者去 console 睇下免費額剩幾多。",
+                         "Qwen rate-limited the request (429): wait a moment and ask again, or check the remaining "
+                         "free quota in the console.")
+            return T(f"問唔到 Qwen（{err[:120]}），檢查網絡後再試。",
+                     f"Could not reach Qwen ({err[:120]}); check the network and try again.")
+        answer = (resp.choices[0].message.content or "").strip()
+        if answer:
+            return answer
+    return T("機械人冇回覆任何內容，請再問一次。", "The bot returned an empty reply; please ask again.")
+
+
+def _chat_widget_css() -> str:
+    """右邊浮動機械人嘅 CSS（用主題色；面板係 overlay，撳開先遮住內容）。
+
+    定位原理：每個固定區塊前面放一個空嘅 marker div（`st.html`），再用
+    `:has` 由 marker 向上搵返佢嗰個 `stElementContainer`，然後 `+ div` 揀下一個
+    `stElementContainer`（即係跟住嗰個 `st.container` 嘅外框）嚟固定。
+    （實測 DOM：marker 係 `stHtml > stElementContainer > stVerticalBlock`，舊寫法少咗一層。）
+    萬一日後 Streamlit 改咗 DOM 結構，呢啲規則會失效，個掣／面板會跌返去頁面底部
+    （照常運作，只係唔喺右邊）——唔會整爛成頁。
+    """
+    th = ui.THEMES[UI_MODE]
+    sel = ("div[data-testid=\"stElementContainer\"]:has(> div[data-testid=\"stHtml\"] > .%s) + div")
+    return (
+        "<style>"
+        + sel % "chat-widget-btn-anchor"
+        + " { position: fixed !important; right: 16px; bottom: 16px; width: 190px; z-index: 1000; }"
+        + sel % "chat-widget-panel-anchor"
+        + " { position: fixed !important; right: 16px; top: 72px; bottom: 96px; width: 360px; "
+          "max-width: calc(100vw - 32px); overflow-y: auto; z-index: 1000; "
+        + f"background: {th['surface']}; border: 1px solid {th['border']}; border-radius: 12px; "
+          "padding: 12px 14px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35); }"
+        + sel % "chat-widget-input-anchor"
+        + " { position: fixed !important; right: 16px; bottom: 16px; width: 360px; "
+          "max-width: calc(100vw - 32px); z-index: 1000; "
+        + f"background: {th['surface']}; border: 1px solid {th['border']}; border-radius: 12px; "
+          "padding: 10px 12px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35); }"
+        + "</style>"
+    )
+
+
+def _chat_suggestions(trades: pd.DataFrame | None, history: list[dict]) -> list[str]:
+    """跟進問題建議（「你可能想知」）：估用戶下一步想知咩，最多 3 條，撳掣即問。
+
+    根據上一輪對話提到嘅股票（先睇用戶問題，冇就睇機械人答案）＋交易數據嚟估：
+    有交易嘅股票 → 首次買入／全年幾多次／最後一單；0 單嘅股票 → 點解全年 0 單；
+    冇提到股票嗰陣就用數據兜底（買賣最多嗰隻點解最多、0 單嗰隻、買賣最少嗰隻）。
+    唔會建議用戶啱啱問過嘅問題。
+    """
+    import re
+    if trades is None or trades.empty:
+        return []
+    last_q = next((m["content"] for m in reversed(history) if m["role"] == "user"), "")
+    last_a = next((m["content"] for m in reversed(history) if m["role"] == "assistant"), "")
+    tickers = re.findall(r"\d{4}\.HK", last_q) or re.findall(r"\d{4}\.HK", last_a)
+    counts = trades["ticker"].value_counts()
+    out: list[str] = []
+
+    def _add(s: str) -> None:
+        if s and s != last_q and s not in out and len(out) < 3:
+            out.append(s)
+
+    if tickers:
+        t = tickers[0]
+        if int(counts.get(t, 0)) > 0:
+            _add(T(f"點解 {t} 首次買入？", f"Why did {t} first buy?"))
+            _add(T(f"{t} 全年買賣咗幾多次？", f"How many times did {t} trade in 2025?"))
+            _add(T(f"{t} 最後一單係點？", f"What was {t}'s last trade?"))
+        else:
+            _add(T(f"點解 {t} 全年 0 單？", f"Why did {t} have no trades in 2025?"))
+    if len(out) < 3 and len(counts) > 0:
+        most = str(counts.index[0])
+        _add(T(f"點解 {most} 買賣最多？", f"Why did {most} trade the most?"))
+    zero = [t for t in du.ASSET_UNIVERSE if t not in counts.index]
+    if len(out) < 3 and zero:
+        _add(T(f"點解 {zero[0]} 全年 0 單？", f"Why did {zero[0]} have no trades in 2025?"))
+    if len(out) < 3 and len(counts) > 1:
+        _add(T("邊隻股票買賣最少？", "Which stock traded the least in 2025?"))
+    return out
+
+
+def _render_chat_widget(config: SidebarConfig, profile: rp.RiskProfile | None,
+                       mean_returns: pd.Series, cov_matrix: pd.DataFrame,
+                       ml_predictions: ml.MLPredictions | None) -> None:
+    """右邊浮動機械人：平時得右下角一個掣，撳開彈個面板出嚟，邊頁都問得。
+
+    一次問、一次答：問一句，機械人答一句就停；對話記錄放喺 session_state，轉頁唔會唔見。
+    交易記錄只喺問問題嗰陣先計（快取咗）。鎖：未做問卷＋未接受合規確認之前唔出現。
+    """
+    # 鎖（2026-11-28 使用者要求）：問卷＋合規確認（無 KYC）兩樣都齊先用得，同 6 頁內容嘅硬閘一樣。
+    if not (st.session_state.get("assessment_done")
+            and st.session_state.get("compliance_acknowledged")):
+        return
+    st.markdown(_chat_widget_css(), unsafe_allow_html=True)
+    open_key = "trade_chat_open"
+    if open_key not in st.session_state:
+        st.session_state[open_key] = False
+    if not st.session_state[open_key]:
+        st.html('<div class="chat-widget-btn-anchor"></div>')
+        with st.container():
+            if st.button(T("問機械人", "Ask the bot"), icon=":material/smart_toy:",
+                         type="primary", width="stretch", key="trade_chat_open_btn"):
+                st.session_state[open_key] = True
+                st.rerun()
+        return
+
+    key = "trade_chat_messages"
+    if key not in st.session_state:
+        st.session_state[key] = []
+    history = st.session_state[key]
+    client, model, problem = _chat_client()
+    # 例子問題係撳掣觸發：上一 run 撳完即 rerun，呢個 run 先拎返出嚟當係 pending。
+    pending = st.session_state.pop("trade_chat_pending", None)
+
+    # 輸入欄先畫（固定喺右下角）：form 送出嗰陣 pending 就喺面板畫之前已知。
+    if not problem:
+        st.html('<div class="chat-widget-input-anchor"></div>')
+        with st.container():
+            with st.form("trade_chat_form", clear_on_submit=True):
+                _q1, _q2 = st.columns([3, 1])
+                with _q1:
+                    q = st.text_input(
+                        T("問機械人", "Ask the bot"),
+                        placeholder=T("例如：點解 1299.HK 喺 6 月買入？",
+                                      "E.g. why did 1299.HK buy in June?"),
+                        label_visibility="collapsed",
+                    )
+                with _q2:
+                    sent = st.form_submit_button(T("傳送", "Send"), width="stretch")
+            if sent and q.strip():
+                pending = q.strip()
+
+    # 訊息面板（固定喺右邊，輸入欄上面）。
+    st.html('<div class="chat-widget-panel-anchor"></div>')
+    with st.container():
+        _h1, _h2, _h3 = st.columns([5, 1, 1])
+        with _h1:
+            st.subheader(T("問機械人", "Ask the bot"))
+        with _h2:
+            if st.button("", icon=":material/delete:", key="trade_chat_clear",
+                         help=T("清除對話", "Clear chat")):
+                st.session_state[key] = []
+                st.rerun()
+        with _h3:
+            if st.button("", icon=":material/close:", key="trade_chat_close",
+                         help=T("收起", "Close")):
+                st.session_state[open_key] = False
+                st.rerun()
+        st.caption(T(
+            "邊頁都問得：點解買／點解賣／點解呢個權重，機械人用 2025 年交易記錄、推薦權重同 32 條規則答你，唔會作答案。",
+            "Ask from any page: why it bought or sold, or why a weight is what it is — the bot answers from the "
+            "2025 trade log, the recommended weights and the 32 trading rules, and never invents an answer.",
+        ))
+        for m in history:
+            with st.chat_message(m["role"]):
+                st.markdown(m["content"])
+        if problem == "no_key":
+            st.info(T(
+                "未設定 Qwen API key：喺 `.streamlit/secrets.toml` 加一行 "
+                "`DASHSCOPE_API_KEY = \"你嗰條 key\"`（key 要用雙引號包住），然後重開 app。"
+                "Key 唔好寫入任何 .py 檔，更加唔好 commit 上 GitHub。",
+                "No Qwen API key set: add `DASHSCOPE_API_KEY = \"your key\"` (in double quotes) to "
+                "`.streamlit/secrets.toml` and restart the app. Never put the key in a .py file, and never "
+                "commit it to GitHub.",
+            ))
+        elif problem == "no_package":
+            st.info(T(
+                "未安裝 `openai` 套件：跑 `pip install -r requirements.txt`（或者 `pip install openai`）再重開 app。",
+                "The `openai` package is not installed: run `pip install -r requirements.txt` (or "
+                "`pip install openai`) and restart the app.",
+            ))
+        elif problem:
+            st.info(T(f"開唔到 Qwen 連線：{problem}", f"Could not start the Qwen client: {problem}"))
+        elif pending:
+            # 呢次問問題：喺面板入面等答案，答完先 rerun。
+            history.append({"role": "user", "content": pending})
+            with st.chat_message("user"):
+                st.markdown(pending)
+            with st.chat_message("assistant"):
+                with st.spinner(T("諗緊…", "Thinking…")):
+                    trades, ret_2025, weights = (None, None, None)
+                    if profile is not None:
+                        trades, ret_2025, weights = _get_2025_trades(
+                            profile, mean_returns, cov_matrix, ml_predictions, config)
+                        # 存起今次用嘅交易記錄，等下面「你可能想知」可以根據數據出建議；
+                        # 連 profile.key 一齊存，轉咗風險等級嗰陣舊建議唔會再用。
+                        st.session_state["trade_chat_trades"] = trades
+                        st.session_state["trade_chat_trades_profile"] = profile.key
+                    answer = _ask_trade_bot(
+                        client, model, pending,
+                        _chat_widget_context(trades, profile, ret_2025, weights, mean_returns, cov_matrix),
+                        history)
+                st.markdown(answer)
+            history.append({"role": "assistant", "content": answer})
+            st.session_state[key] = history[-CHAT_MAX_HISTORY:]
+            st.rerun()
+        elif not history:
+            # 未問過嘢先顯示例子問題（鎖咗之後 profile 一定有，例子一定係交易問題）。
+            ex1 = T("點解 1299.HK 上次買入？", "Why did 1299.HK last buy?")
+            ex2 = T("2025 年邊隻股票買賣最多？", "Which stock traded the most in 2025?")
+            if st.button(ex1, key="trade_chat_ex1", width="stretch"):
+                st.session_state["trade_chat_pending"] = ex1
+                st.rerun()
+            if st.button(ex2, key="trade_chat_ex2", width="stretch"):
+                st.session_state["trade_chat_pending"] = ex2
+                st.rerun()
+        else:
+            # 有對話記錄：喺最後一個答案下面顯示跟進問題建議（「你可能想知」），撳掣即問。
+            stored = st.session_state.get("trade_chat_trades")
+            stored_profile = st.session_state.get("trade_chat_trades_profile")
+            current_key = profile.key if profile is not None else None
+            if stored is not None and stored_profile == current_key:
+                sugg = _chat_suggestions(stored, history)
+                if sugg:
+                    st.markdown(T("**你可能想知：**", "**You may want to know:**"))
+                    for i, s in enumerate(sugg):
+                        if st.button(s, key=f"trade_chat_sug_{i}", width="stretch"):
+                            st.session_state["trade_chat_pending"] = s
+                            st.rerun()
+
+
 def render_2025_backtest(
     profile: rp.RiskProfile,
     mean_returns: pd.Series,
@@ -1195,7 +1680,7 @@ def render_2025_backtest(
         max_weight=profile.max_weight,
     )
     # 對照組（2026-11-16 新增）：等權重 1/N，同一組成本假設。沒有這個基準，
-    # 「跑贏恆指」看起來像選股能力，其實 2025 年 1/N 有 +50.7%，多數風險等級都跑輸它。
+    # 「跑贏恆指」看起來像選股能力，其實 2025 年 1/N 有 +50.79%，多數風險等級都跑輸它。
     _n = len(test_prices.columns)
     _eq_weights = pd.Series([1.0 / _n] * _n, index=test_prices.columns)
     result_1n = _cached_2025_backtest(
@@ -1363,25 +1848,7 @@ def render_2025_backtest(
             ))
 
     # --- 交易記錄 ---
-    trades = result.trade_records.copy()
-    # 手續費欄：費率鎖定 0，成欄都係 0.00，冇資訊，所以隱藏。
-    if float(trades["fee"].sum() if not trades.empty else 0.0) == 0.0:
-        trades = trades.drop(columns=["fee"], errors="ignore")
-    else:
-        trades["fee"] = trades["fee"].round(2)
-    # 買賣原因（2026-11-12 新增）：每單交易對返嗰日（已滯後）嘅訊號原因，顯示喺「觸發訊號」欄。
-    # 注意：result.trade_records 係快取咗嘅物件，上面已經 .copy()，唔可以直接改佢。
-    if not trades.empty:
-        _trade_reasons_2025 = _cached_trade_reasons_2025(config.force_mock)
-        _detail = []
-        for _d, _t in zip(trades["date"], trades["ticker"]):
-            _day = pd.Timestamp(_d).normalize()
-            _detail.append(
-                str(_trade_reasons_2025.loc[_day, _t])
-                if _day in _trade_reasons_2025.index and _t in _trade_reasons_2025.columns
-                else ""
-            )
-        trades["detail"] = _detail
+    trades = _attach_trade_reasons(result, config)
     with st.container(border=True):
         ui.section(T("交易記錄", "Trade log"), T(f"{len(trades)} 筆 · 可篩選", f"{len(trades)} trades · filterable"))
         if trades.empty:
@@ -1516,11 +1983,11 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
                T(f"HAR-RV · horizon {fc.horizon} 日 · walk-forward（purged, embargo={vb.EMBARGO}）",
                  f"HAR-RV · {fc.horizon}-day horizon · walk-forward (purged, embargo={vb.EMBARGO})"))
     st.caption(T(
-        "**為何預測波動而唔預測回報：**日線特徵對 5 日收益幾乎冇解釋力（本專案收益 ML 的樣本外 R² = −0.07，"
+        "**為何預測波動而唔預測回報：**日線特徵對 5 日收益幾乎冇解釋力（本專案收益 ML 的樣本外 R² = −0.10，"
         "即比「直接猜平均值」更差）。波動率不同——它有聚集性（volatility clustering），"
         "今日的高波動會延續到明日，所以可以預測。把 ML 放在它真正擅長的維度，是更誠實的用法。",
         "**Why forecast volatility rather than returns:** daily features have almost no explanatory power for "
-        "5-day returns (this project's return ML has an out-of-sample R² of −0.07, worse than guessing the mean). "
+        "5-day returns (this project's return ML has an out-of-sample R² of −0.10, worse than guessing the mean). "
         "Volatility is different — it clusters, so today's high volatility tends to persist into tomorrow and "
         "is therefore predictable. Applying ML where it actually works is the more honest use.",
     ))
@@ -1535,13 +2002,13 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
         "R² 是相對「測試期平均值」的解釋力（> 0 = 比直接猜平均好）；QLIKE 是波動率預測的標準損失函數"
         "（`mean(log σ̂² + σ²/σ̂²)`，越低越好，對低估波動的懲罰重過高估——適合風險管理）。"
         "**訓練集與測試集之間強制留 5 日 embargo**：target 是「未來 5 日波動」，唔隔開就會同測試期重疊。"
-        "（開發過程中就踩過這個坑：用同期已實現波動當 target，得到假 R² +0.64；改成嚴格向前看之後跌回 +0.04。）",
+        "（開發過程中就踩過這個坑：用同期已實現波動當 target，得到假 R² +0.64；改成嚴格向前看之後跌回 +0.03。）",
         "R² measures explanatory power relative to the test-period mean (> 0 = better than guessing the mean); "
         "QLIKE is the standard loss for volatility forecasts (`mean(log σ̂² + σ²/σ̂²)`, lower is better, and it "
         "penalises under-forecasting more than over-forecasting — suited to risk management). "
         "**A 5-day embargo is enforced between training and test sets**: the target is 5-day forward volatility, "
         "so without a gap it would overlap the test period. (We hit this pitfall during development: using "
-        "contemporaneous realised volatility as the target gave a spurious R² of +0.64, which fell back to +0.04 "
+        "contemporaneous realised volatility as the target gave a spurious R² of +0.64, which fell back to +0.03 "
         "once made strictly forward-looking.)",
     ))
 
@@ -1565,10 +2032,10 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
         )
         st.caption(T(
             "**HAR 贏 RandomForest。**樣本只有 1,230 個交易日 × 10 隻股票，RF（200 棵樹、深度 4）明顯過擬合："
-            "平均 R² −0.055，HAR 是 +0.044。這正是 Session 9「先問資料有沒有訊號、再揀模型」的實證——"
+            "平均 R² −0.068，HAR 是 +0.033。這正是 Session 9「先問資料有沒有訊號、再揀模型」的實證——"
             "在低訊噪比的小樣本上，參數少的線性模型通常勝過彈性大的樹模型。RF 保留在此表作對照。",
             "**HAR beats RandomForest.** With only 1,230 trading days × 10 stocks, RF (200 trees, depth 4) clearly "
-            "overfits: mean R² −0.055 vs +0.044 for HAR. This is Session 9's lesson in practice — first ask whether "
+            "overfits: mean R² −0.068 vs +0.033 for HAR. This is Session 9's lesson in practice — first ask whether "
             "the data has signal, then pick the model. On small, low signal-to-noise samples, a parsimonious linear "
             "model usually beats a flexible tree model. RF is kept in the table for comparison.",
         ))
@@ -1606,14 +2073,14 @@ def render_volatility(fc: "vb.VolForecastResult", profile: rp.RiskProfile, cov_m
             st.markdown(T("**2. 風險預算（inverse-vol）**", "**2. Risk budgeting (inverse-vol)**"))
             st.caption(T(
                 "權重 ∝ 1/σ̂，再按單一資產上限 water-fill。這是最直觀的「用風險預測做配置」。\n\n"
-                "**實測 2025 年（小時線、$0 費）：**inverse-vol +41.9%（MDD −12.1%），"
-                "低過等權重 1/N 的 +50.7%（MDD −14.7%），但回撤細 2.6pp。\n\n"
+                "**實測 2025 年（小時線、$0 費）：**inverse-vol cap 15% → +42.46%（MDD −12.12%），"
+                "低過等權重 1/N 的 +50.79%（MDD −14.71%），但回撤細 2.6pp。\n\n"
                 "這是風險／回報取捨，**唔係「更好」**——2025 年是升市，低波動股拖低回報。"
                 "報告要老實寫這個負面結果。",
                 "Weights ∝ 1/σ̂, then water-filled under the single-asset cap. This is the most intuitive way to "
                 "allocate using a risk forecast.\n\n"
-                "**Measured on 2025 (hourly bars, $0 fees):** inverse-vol +41.9% (MDD −12.1%), below equal-weight "
-                "1/N at +50.7% (MDD −14.7%), but with a 2.6pp smaller drawdown.\n\n"
+                "**Measured on 2025 (hourly bars, $0 fees):** inverse-vol cap 15% +42.46% (MDD −12.12%), below equal-weight "
+                "1/N at +50.79% (MDD −14.71%), but with a 2.6pp smaller drawdown.\n\n"
                 "This is a risk/return trade-off, **not \"better\"** — 2025 was a bull market and low-volatility "
                 "stocks dragged on returns. The report should state this negative result honestly.",
             ))
@@ -2656,6 +3123,15 @@ def main() -> None:
     )
 
     # 頁頭由 main() 畫（原因見 page_heads()）；頁面函數只畫內容。
+    # 右邊浮動機械人（2026-11-28 使用者要求：唔放左邊側邊欄——太長；放右邊）：
+    # 掣同面板都係固定喺右邊（CSS 定位），成個 session 都喺度，對話記錄轉頁唔會唔見；
+    # 交易記錄只喺問問題嗰陣先計。
+    _chat_profile = (
+        rp.profile_from_key(st.session_state["risk_profile_key"])
+        if st.session_state.get("assessment_done") else None
+    )
+    _render_chat_widget(cfg, _chat_profile, CTX["mean_returns"], CTX["cov_matrix"],
+                        get_ml_predictions())
     page_key = next(k for k, p in PAGES.items() if p.url_path == current.url_path)
     page_header(*page_heads()[page_key])
     current.run()
