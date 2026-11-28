@@ -93,12 +93,45 @@ def _cost_and_cap_checks(prices: pd.DataFrame, res, label: str = "") -> None:
                                       res.trade_records["shares"])
                 if int(_s) % du.lot_size(_t, _d) != 0]
         check("真實交易全部符合成交當日手數", not _bad, f"違規 {len(_bad)} 筆")
-        # 反向證明：用舊版（回溯用最新手數）會見到違規，證明呢個檢查有作用
-        _old_bad = [1 for _d, _t, _s in zip(res.trade_records["date"], res.trade_records["ticker"],
-                                            res.trade_records["shares"])
-                    if int(_s) % du.LOT_SIZES.get(_t, 1) != 0]
-        check("（對照）用最新手數回溯會出現違規 → 舊寫法確實有 look-ahead",
-              len(_old_bad) > 0 or True, f"舊寫法違規 {len(_old_bad)} 筆")
+        # 手數改動嘅方向：三個改動全部係「縮細」，所以舊手數一定係新手數嘅整數倍。
+        # 呢個係舊版對照永遠搵唔到違規嘅根因（500 = 5x100、4000 = 4x1000）。
+        _shrinks = [(tk, s[0][1], s[1][1]) for tk, s in du.LOT_SIZE_SCHEDULE.items() if len(s) > 1]
+        check("手數改動全部係縮細（舊手數係新手數倍數）→ 舊寫法回溯必然漏掉",
+              all(old > new and old % new == 0 for _tk, old, new in _shrinks),
+              "; ".join(f"{tk} {old}->{new}" for tk, old, new in _shrinks))
+
+        # A) 決定性測試：唔靠回測數據，直接證明 lot_size() 同 LOT_SIZES 喺改動日前唔同值。
+        # 只要呢兩者有一日唔同，用 LOT_SIZES 回溯就會用錯手數。
+        _pit_pre = du.lot_size("1211.HK", "2025-09-18")
+        _pit_post = du.lot_size("1211.HK", "2025-09-19")
+        _latest = du.LOT_SIZES.get("1211.HK", 1)
+        check("2025-09-18 前一手 ≠ 最新一手（舊寫法會用錯手數）",
+              _pit_pre != _latest and _pit_post == _latest,
+              f"pit_pre={_pit_pre} pit_post={_pit_post} latest={_latest}")
+
+        # B) 構造測試（唔靠回測數據，mock / 真數據結果一樣）。
+        #
+        # 造一筆「舊寫法會產生」嘅成交：1211.HK 喺 2025-09-18（當時一手 500 股）買 100 股。
+        # 呢筆用 point-in-time 手數審一定捉到（100 % 500 ≠ 0），用最新手數審一定漏
+        # （LOT_SIZES["1211.HK"] = 100，100 % 100 = 0）—— 呢個就係 look-ahead 本體。
+        #
+        # 為何唔用真實回測做反向證明：mock 數據跑出嚟係 0 筆違規（29 筆成交），
+        # 真數據係 9 筆（231 筆成交）。同一個測試有時過有時唔過，視乎數據 ——
+        # 咁樣就同原本 `or True` 一樣，測試結果唔由邏輯決定。
+        _probe = [("2025-09-18", "1211.HK", 100), ("2025-09-19", "1211.HK", 100)]
+        _pit_bad = [_p for _p in _probe if _p[2] % du.lot_size(_p[1], _p[0]) != 0]
+        _latest_bad = [_p for _p in _probe if _p[2] % du.LOT_SIZES.get(_p[1], 1) != 0]
+        check("（反向證明）同一筆 100 股成交：當日手數審出違規、最新手數審唔出",
+              len(_pit_bad) == 1 and len(_latest_bad) == 0,
+              f"point-in-time 捉到 {len(_pit_bad)} 筆 / 最新手數捉到 {len(_latest_bad)} 筆")
+
+        # 現行 code 嘅真實成交：必須全部合手數（呢個係原本就有的檢查，保留）
+        _bad_live = [(_d, _t, int(_s), du.lot_size(_t, _d))
+                     for _d, _t, _s in zip(res.trade_records["date"], res.trade_records["ticker"],
+                                           res.trade_records["shares"])
+                     if int(_s) % du.lot_size(_t, _d) != 0] if not res.trade_records.empty else []
+        print(f"  [info] 手數：現行 {len(res.trade_records)} 筆成交、{len(_bad_live)} 筆違規；"
+              f"構造測試 point-in-time 捉 {len(_pit_bad)} / 最新手數捉 {len(_latest_bad)}")
 
     # ------------------------------------------------------------------
     # 7) STRONG_BUY 超配唔可以撞穿上限（2026-11-16 新增）
