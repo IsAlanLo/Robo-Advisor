@@ -45,12 +45,12 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+import portfolio_optimizer as po
 import signals as sg
 
-MA_SHORT = (5, 10, 20, 60)
 SLOPE_LOOKBACK = 5  # 斜率 = 今日 MA − 5 個交易日前 MA
 MID_BREAK_DAYS = 2  # 中軌有效跌破／站回嘅確認日數
-BELOW_MA_DAYS = 2  # MA10／MA20 有效跌破嘅確認日數
+BELOW_MA_DAYS = 2  # MA20 有效跌破嘅確認日數
 
 
 def _slope(series: pd.Series, lookback: int = SLOPE_LOOKBACK) -> pd.Series:
@@ -60,7 +60,7 @@ def _slope(series: pd.Series, lookback: int = SLOPE_LOOKBACK) -> pd.Series:
 
 def compute_features(close: pd.Series) -> pd.DataFrame:
     """由一日線收市價計出框架需要嘅全部特徵（MA／斜率／BOLL／MACD／連續日數）。"""
-    close = close.astype(float)
+    close = close.astype(float).sort_index()
     indicators = sg.compute_indicators(close)
     out = indicators[["close"] + [f"MA{n}" for n in sg.MA_PERIODS]].copy()
     out["slope120"] = _slope(out["MA120"])
@@ -68,13 +68,11 @@ def compute_features(close: pd.Series) -> pd.DataFrame:
     boll_columns = ["BOLL_mid", "BOLL_upper", "BOLL_lower", "pct_b"]
     out[boll_columns] = indicators[boll_columns]
     mid = out["BOLL_mid"]
-    out["mid_slope"] = _slope(mid)
     macd_columns = ["DIF", "DEA", "MACD_hist"]
     out[macd_columns] = indicators[macd_columns]
     # 連續收於某條線下方嘅日數（用 rolling sum 計，唔使逐日 loop）
-    for level in ("MA10", "MA20"):
-        below = (close < out[level]).astype(int)
-        out[f"below_{level}_days"] = below.rolling(BELOW_MA_DAYS).sum()
+    below_ma20 = (close < out["MA20"]).astype(int)
+    out["below_MA20_days"] = below_ma20.rolling(BELOW_MA_DAYS).sum()
     below_mid = (close < mid).astype(int)
     out["below_mid_days"] = below_mid.rolling(MID_BREAK_DAYS).sum()
     above_mid = (close > mid).astype(int)
@@ -115,9 +113,12 @@ def classify_mode(feat: pd.DataFrame) -> pd.Series:
 
 def weekly_mode(close: pd.Series) -> pd.Series:
     """週線模式（星期五收市價計），ffill 返去每日 index，做大週期方向閘。"""
-    weekly_close = close.resample("W-FRI").last()
+    close = close.astype(float).sort_index()
+    weekly_close = close.resample("W-FRI").last().dropna()
+    if weekly_close.empty:
+        return pd.Series("range", index=close.index, dtype=object)
     mode_w = classify_mode(compute_features(weekly_close))
-    return mode_w.reindex(close.index, method="ffill")
+    return mode_w.reindex(close.index, method="ffill").fillna("range")
 
 
 def daily_actions(close: pd.Series) -> pd.DataFrame:
@@ -145,7 +146,7 @@ def daily_actions(close: pd.Series) -> pd.DataFrame:
     # .fillna 再 downcast 會出 FutureWarning（pandas 3.x 會改行為），fill_value 直接避開 NaN。
     death_recent = feat["death_cross_above_zero"] | feat["death_cross_above_zero"].shift(1, fill_value=False)
 
-    action = pd.Series("hold", index=close.index, dtype=object)
+    action = pd.Series("hold", index=feat.index, dtype=object)
     # 多頭：買入；但中軌有效跌破 2 日 → 暫停；零軸上方死叉 → 暫停。
     bull_buy = (mode == "bull") & (feat["below_mid_days"] < MID_BREAK_DAYS) & (~death_recent.fillna(False))
     action = action.where(~bull_buy, "buy")
@@ -166,6 +167,8 @@ def daily_actions(close: pd.Series) -> pd.DataFrame:
 
 def panel_actions(prices: pd.DataFrame) -> pd.DataFrame:
     """成個資產池每日動作表（index = 日期，columns = 股票代碼），畀回測用。"""
+    if prices.empty:
+        return pd.DataFrame(index=prices.index, columns=prices.columns)
     return pd.DataFrame(
         {ticker: daily_actions(prices[ticker])["action"] for ticker in prices.columns},
         index=prices.index,
@@ -174,17 +177,34 @@ def panel_actions(prices: pd.DataFrame) -> pd.DataFrame:
 
 def panel_modes(prices: pd.DataFrame) -> pd.DataFrame:
     """成個資產池每日模式表（index = 日期，columns = 股票代碼），畀儀表板用。"""
+    if prices.empty:
+        return pd.DataFrame(index=prices.index, columns=prices.columns)
     return pd.DataFrame(
         {ticker: daily_actions(prices[ticker])["mode"] for ticker in prices.columns},
         index=prices.index,
     )
 
 
+def execution_actions(actions: pd.DataFrame, lag: int = 1) -> pd.DataFrame:
+    """把當日收市計出嘅框架動作滯後 lag 日執行（預設 1 日，避免 look-ahead）。"""
+    if lag < 0:
+        raise ValueError(f"lag 必須 >= 0：{lag}")
+    if actions.empty:
+        return actions
+    return actions.shift(lag).fillna("buy")
+
+
 def latest_regime(prices: pd.DataFrame) -> pd.DataFrame:
     """每隻股票最新一日嘅模式 + 動作 + BOLL 位置 + MACD 狀態（儀表板表格用）。"""
+    cols = ["收市價", "模式", "週線模式", "動作", "BOLL %B", "MACD DIF", "DIF 喺零軸上"]
+    if prices.empty:
+        return pd.DataFrame(columns=cols, index=pd.Index([], name="股票代碼"))
     rows = []
     for ticker in prices.columns:
-        d = daily_actions(prices[ticker]).iloc[-1]
+        close = prices[ticker].dropna()
+        if close.empty:
+            continue
+        d = daily_actions(close).iloc[-1]
         rows.append(
             {
                 "股票代碼": ticker,
@@ -197,6 +217,8 @@ def latest_regime(prices: pd.DataFrame) -> pd.DataFrame:
                 "DIF 喺零軸上": bool(d["DIF"] > 0),
             }
         )
+    if not rows:
+        return pd.DataFrame(columns=cols, index=pd.Index([], name="股票代碼"))
     return pd.DataFrame(rows).set_index("股票代碼")
 
 
@@ -205,6 +227,7 @@ def effective_weights(
     actions: pd.DataFrame,
     date,
     current_weights: pd.Series,
+    max_weight: float | None = None,
 ) -> pd.Series | None:
     """將三層框架嘅動作轉做再平衡日嘅有效權重。
 
@@ -215,23 +238,51 @@ def effective_weights(
       （唔可以轉做現金，呢個係使用者「全部資金買股票」嘅規則）。
     - 未有動作數據嘅日子（框架未計得出）當全部 buy，唔會無端端唔買。
     """
-    day = pd.Timestamp(date).normalize()
-    past = actions.index[actions.index <= day]
-    if len(past) == 0:
+    if actions is None or actions.empty:
         return base_weights
-    row = actions.loc[past[-1]].reindex(base_weights.index).fillna("buy")
-    base = base_weights.fillna(0.0)
-    current = current_weights.reindex(base_weights.index).fillna(0.0)
-    eff = pd.Series(0.0, index=base.index)
+    ts = pd.Timestamp(date)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("Asia/Hong_Kong").tz_localize(None)
+    is_intraday = (ts.hour != 0) or (ts.minute != 0) or (ts.second != 0)
+    day = ts.normalize()
+
+    idx = pd.DatetimeIndex(actions.index)
+    if idx.tz is not None:
+        idx = idx.tz_convert("Asia/Hong_Kong").tz_localize(None)
+    idx_norm = idx.normalize()
+    order = np.argsort(idx_norm.to_numpy())
+    sorted_idx = idx_norm[order]
+    mask = (sorted_idx < day) if is_intraday else (sorted_idx <= day)
+    positions = order[mask]
+    if len(positions) == 0:
+        return base_weights
+
+    row = actions.iloc[int(positions[-1])].reindex(base_weights.index).fillna("buy")
+    base = base_weights.fillna(0.0).clip(lower=0.0)
+    current = current_weights.reindex(base_weights.index).fillna(0.0).clip(lower=0.0)
+    eff = pd.Series(0.0, index=base.index, dtype=float)
     eff[row == "hold"] = current[row == "hold"]
+    hold_sum = float(eff.sum())
+    if hold_sum > 1.0:
+        eff = eff / hold_sum
+        remainder = 0.0
+    else:
+        remainder = max(0.0, 1.0 - hold_sum)
+
     buy_mask = row == "buy"
-    remainder = 1.0 - float(eff.sum())
-    if bool(buy_mask.any()) and float(base[buy_mask].sum()) > 0:
-        eff[buy_mask] = base[buy_mask] / float(base[buy_mask].sum()) * remainder
-    elif remainder > 1e-12:
-        hold_mask = row == "hold"
-        if bool(hold_mask.any()) and float(base[hold_mask].sum()) > 0:
-            eff[hold_mask] = eff[hold_mask] + remainder * base[hold_mask] / float(base[hold_mask].sum())
+    if remainder > 1e-12:
+        if bool(buy_mask.any()) and float(base[buy_mask].sum()) > 0:
+            eff[buy_mask] = base[buy_mask] / float(base[buy_mask].sum()) * remainder
         else:
-            return None
+            hold_mask = row == "hold"
+            if bool(hold_mask.any()) and float(base[hold_mask].sum()) > 0:
+                eff[hold_mask] = eff[hold_mask] + remainder * base[hold_mask] / float(base[hold_mask].sum())
+            else:
+                return None
+
+    if max_weight is not None and float(eff.sum()) > 0:
+        active = eff > 0
+        eff_cap = max(float(max_weight), 1.0 / max(int(active.sum()), 1))
+        capped = po.cap_and_normalise(eff[active].to_numpy(dtype=float), eff_cap)
+        eff.loc[active] = capped
     return eff

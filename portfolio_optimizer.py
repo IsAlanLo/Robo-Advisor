@@ -48,6 +48,24 @@ WEIGHT_TOLERANCE = 1e-8
 # ---------------------------------------------------------------------------
 # 組合表現函數
 # ---------------------------------------------------------------------------
+def _align_inputs(
+    mean_returns: pd.Series,
+    cov_matrix: pd.DataFrame,
+    weights: Sequence[float] | None = None,
+) -> tuple[List[str], np.ndarray, np.ndarray, np.ndarray | None]:
+    tickers = list(mean_returns.index)
+    mu = mean_returns.to_numpy(dtype=float)
+    cov_aligned = cov_matrix.reindex(index=tickers, columns=tickers)
+    cov = cov_aligned.to_numpy(dtype=float)
+    if weights is None:
+        return tickers, mu, cov, None
+    if isinstance(weights, pd.Series):
+        w = weights.reindex(tickers).fillna(0.0).to_numpy(dtype=float)
+    else:
+        w = np.asarray(weights, dtype=float)
+    return tickers, mu, cov, w
+
+
 def portfolio_performance(
     weights: Sequence[float],
     mean_returns: pd.Series,
@@ -55,14 +73,14 @@ def portfolio_performance(
     risk_free: float = du.RISK_FREE_RATE,
 ) -> Dict[str, float]:
     """組合的預期年化收益、年化波動與 Sharpe。"""
-    w = np.asarray(weights, dtype=float)
-    mu = np.asarray(mean_returns, dtype=float)
-    cov = np.asarray(cov_matrix, dtype=float)
+    _, mu, cov, w = _align_inputs(mean_returns, cov_matrix, weights)
+    if w is None or w.size == 0:
+        return {"annual_return": float("nan"), "annual_volatility": float("nan"), "sharpe": float("nan")}
 
     annual_return = float(w @ mu)
     variance = float(w @ cov @ w)
-    annual_volatility = float(np.sqrt(max(variance, 0.0)))
-    sharpe = float((annual_return - risk_free) / annual_volatility) if annual_volatility > 0 else float("nan")
+    annual_volatility = float(np.sqrt(variance)) if np.isfinite(variance) and variance > 0 else (0.0 if np.isfinite(variance) else float("nan"))
+    sharpe = float((annual_return - risk_free) / annual_volatility) if np.isfinite(annual_volatility) and annual_volatility > 0 else float("nan")
 
     return {
         "annual_return": annual_return,
@@ -76,7 +94,12 @@ def portfolio_daily_returns(
     weights: Sequence[float],
 ) -> pd.Series:
     """固定權重下的組合日收益率序列（不做再平衡，等同每日再平衡到固定權重的近似）。"""
-    w = np.asarray(weights, dtype=float)
+    if returns.empty:
+        return pd.Series(dtype=float, index=returns.index, name="portfolio")
+    if isinstance(weights, pd.Series):
+        w = weights.reindex(returns.columns).fillna(0.0).to_numpy(dtype=float)
+    else:
+        w = np.asarray(weights, dtype=float)
     values = returns.to_numpy(dtype=float) @ w
     return pd.Series(values, index=returns.index, name="portfolio")
 
@@ -92,8 +115,12 @@ def cumulative_curve(
     之後每日乘以 (1 + 組合日收益)，因此 nav.iloc[-1] / base - 1 就是樣本內累計收益。
     """
     daily = portfolio_daily_returns(returns, weights)
+    if daily.empty:
+        return pd.Series(dtype=float, name="portfolio_value")
     growth = (1.0 + daily).cumprod().to_numpy(dtype=float) * base
-    start_point = pd.Series([base], index=[daily.index[0] - pd.Timedelta(days=1)])
+    first_idx = daily.index[0]
+    start_idx = first_idx - pd.Timedelta(days=1) if isinstance(first_idx, pd.Timestamp) else 0
+    start_point = pd.Series([base], index=[start_idx])
     curve = pd.concat([start_point, pd.Series(growth, index=daily.index)])
     return curve.rename("portfolio_value")
 
@@ -103,7 +130,7 @@ def max_drawdown(nav: pd.Series) -> float:
     series = pd.Series(nav).dropna()
     if series.empty:
         return float("nan")
-    peak = series.cummax()
+    peak = series.cummax().replace(0.0, np.nan)
     return float((series / peak - 1.0).min())
 
 
@@ -128,6 +155,8 @@ def cap_and_normalise(
     """
     w = np.asarray(weights, dtype=float).copy()
     n = w.size
+    if n == 0:
+        return np.array([], dtype=float)
     cap = max(float(max_weight), 1.0 / n)   # 可行性保險
 
     w = np.where(np.isfinite(w), w, 0.0)
@@ -144,16 +173,15 @@ def cap_and_normalise(
         w[over] = cap
         room = np.where(w < cap - tol)[0]
         if room.size == 0:
-            break
+            return np.full(n, 1.0 / n)
         space = cap - w[room]
         w[room] = w[room] + excess * space / space.sum()
 
-    # IMPROVED: 原版最後 clip 再除以總和，會令權重再次輕微超出上限
-    # (clip 後總和 < 1，除法會把所有權重放大)。改為 clip 後若仍越界，
-    # 再做一次按剩餘空間的再分配，確保回傳值真正滿足 w <= cap。
     w = np.clip(w, 0.0, cap)
-    total = w.sum()
-    if total > 0:
+    total = float(w.sum())
+    if total <= 0:
+        return np.full(n, 1.0 / n)
+    if abs(total - 1.0) > tol:
         w = w / total
     if np.any(w > cap + tol):
         excess = float((w[w > cap] - cap).sum())
@@ -162,9 +190,12 @@ def cap_and_normalise(
         if room.size:
             space = cap - w[room]
             w[room] = w[room] + excess * space / space.sum()
-            w = w / w.sum()
             w = np.clip(w, 0.0, cap)
-            w = w / w.sum()
+            s = float(w.sum())
+            if s > 0:
+                w = w / s
+        else:
+            return np.full(n, 1.0 / n)
     return w if w.sum() > 0 else np.full(n, 1.0 / n)
 
 
@@ -189,27 +220,56 @@ class OptimizationResult:
         return self.weights.to_numpy(dtype=float)
 
 
-def _objective_function(
+def _objective_and_jac(
     objective: str,
     mu: np.ndarray,
     cov: np.ndarray,
     risk_free: float,
 ):
+    cov_sym = 0.5 * (cov + cov.T)
+
     if objective == "min_variance":
-        return lambda w: float(w @ cov @ w)
+        return (
+            lambda w: float(w @ cov_sym @ w),
+            lambda w: 2.0 * (cov_sym @ w),
+        )
 
     if objective == "max_sharpe":
         def neg_sharpe(w: np.ndarray) -> float:
             ret = float(w @ mu)
-            vol = float(np.sqrt(max(w @ cov @ w, 1e-16)))
+            var = float(w @ cov_sym @ w)
+            vol = float(np.sqrt(var if np.isfinite(var) and var > 1e-16 else 1e-16))
             return -(ret - risk_free) / vol
 
-        return neg_sharpe
+        def neg_sharpe_jac(w: np.ndarray) -> np.ndarray:
+            excess = float(w @ mu) - risk_free
+            cov_w = cov_sym @ w
+            var = float(w @ cov_w)
+            if not np.isfinite(var) or var <= 1e-16:
+                return -mu / 1e-8
+            vol = np.sqrt(var)
+            return -(mu * vol - excess * (cov_w / vol)) / var
+
+        return neg_sharpe, neg_sharpe_jac
 
     if objective == "max_return":
-        return lambda w: -float(w @ mu)
+        return (lambda w: -float(w @ mu)), (lambda w: -mu)
 
     raise ValueError(f"未知的目標函數：{objective}（可選 {OBJECTIVES}）")
+
+
+def _solve_max_return_closed_form(mu: np.ndarray, cap: float) -> np.ndarray:
+    """線性目標 max(w @ mu) 在 {0 <= w <= cap, sum(w) = 1} 的精確閉式解。"""
+    n = mu.size
+    w = np.zeros(n, dtype=float)
+    remaining = 1.0
+    for idx in np.argsort(-mu, kind="mergesort"):
+        alloc = min(cap, remaining)
+        w[idx] = alloc
+        remaining -= alloc
+        if remaining <= 1e-15:
+            break
+    return cap_and_normalise(w, cap)
 
 
 def optimize_portfolio(
@@ -226,10 +286,10 @@ def optimize_portfolio(
     if objective not in OBJECTIVES:
         raise ValueError(f"objective 必須是 {OBJECTIVES} 之一，收到 {objective!r}")
 
-    tickers = list(mean_returns.index)
+    tickers, mu, cov, _ = _align_inputs(mean_returns, cov_matrix)
     n = len(tickers)
-    mu = np.asarray(mean_returns, dtype=float)
-    cov = np.asarray(cov_matrix, dtype=float)
+    if n == 0:
+        raise ValueError("mean_returns 為空，無法執行組合優化")
 
     notes: List[str] = []
     effective_cap = float(max_weight)
@@ -240,33 +300,66 @@ def optimize_portfolio(
             f"已自動放寬上限到 {effective_cap:.2%}。"
         )
 
-    bounds = [(0.0, effective_cap)] * n
-    constraints = ({"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)},)
     x0 = np.full(n, 1.0 / n)                 # 可行起點（因 effective_cap >= 1/n）
-    objective_fn = _objective_function(objective, mu, cov, risk_free)
+    if not (np.all(np.isfinite(mu)) and np.all(np.isfinite(cov))):
+        notes.append("輸入收益或協方差矩陣含 NaN／Inf，回退到上限內的等權重組合。")
+        weights = cap_and_normalise(x0, effective_cap)
+        series = pd.Series(weights, index=pd.Index(tickers, name="股票代碼"), name="權重")
+        return OptimizationResult(
+            weights=series, objective=objective, max_weight=max_weight,
+            effective_max_weight=effective_cap, success=False,
+            message="non-finite inputs",
+            performance=portfolio_performance(series, mean_returns, cov_matrix, risk_free=risk_free),
+            notes=notes,
+        )
+
+    solve_objective = objective
+    if objective == "max_sharpe" and bool(np.all(mu <= risk_free)):
+        solve_objective = "min_variance"
+        notes.append(
+            f"全部標的預期收益均不高於無風險利率（{risk_free:.1%}），直接最大化負 Sharpe 會偏向高波動資產；"
+            "已自動改用最小方差求解。"
+        )
 
     success = False
     message = ""
     raw_weights = x0
-    try:
-        res = minimize(
-            objective_fn,
-            x0,
-            method="SLSQP",
-            bounds=bounds,
-            constraints=constraints,
-            options={"maxiter": 500, "ftol": 1e-12},
+
+    if solve_objective == "max_return":
+        raw_weights = _solve_max_return_closed_form(mu, effective_cap)
+        success = True
+        message = "Optimization terminated successfully (closed-form)"
+    else:
+        bounds = [(0.0, effective_cap)] * n
+        constraints = (
+            {"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0), "jac": lambda w: np.ones(n)},
         )
-        message = str(getattr(res, "message", ""))
-        raw_weights = np.asarray(res.x, dtype=float)
-        success = bool(res.success)
-        if not success:
-            notes.append(f"SLSQP 未完全收斂（{message}），已對結果做可行性投影。")
-    except Exception as exc:                 # noqa: BLE001 - 數值異常不應讓 UI 崩潰
-        message = f"{type(exc).__name__}: {exc}"
-        notes.append(f"優化求解失敗（{message}），回退到上限內的等權重組合。")
-        raw_weights = x0
-        success = False
+        objective_fn, jac_fn = _objective_and_jac(solve_objective, mu, cov, risk_free)
+        try:
+            res = minimize(
+                objective_fn,
+                x0,
+                jac=jac_fn,
+                method="SLSQP",
+                bounds=bounds,
+                constraints=constraints,
+                options={"maxiter": 500, "ftol": 1e-12},
+            )
+            message = str(getattr(res, "message", ""))
+            raw_weights = np.asarray(res.x, dtype=float)
+            success = bool(res.success)
+            if not success:
+                proj = cap_and_normalise(raw_weights, effective_cap)
+                if not np.all(np.isfinite(proj)) or objective_fn(proj) > objective_fn(x0):
+                    raw_weights = x0
+                    notes.append(f"SLSQP 未收斂且解劣於等權重（{message}），回退到等權重組合。")
+                else:
+                    notes.append(f"SLSQP 未完全收斂（{message}），已對結果做可行性投影。")
+        except Exception as exc:                 # noqa: BLE001 - 數值異常不應讓 UI 崩潰
+            message = f"{type(exc).__name__}: {exc}"
+            notes.append(f"優化求解失敗（{message}），回退到上限內的等權重組合。")
+            raw_weights = x0
+            success = False
 
     weights = cap_and_normalise(raw_weights, effective_cap)
     if not np.all(np.isfinite(weights)):
@@ -327,9 +420,10 @@ def random_portfolios(
 
     回傳欄位：annual_return、annual_volatility、sharpe。
     """
-    mu = np.asarray(mean_returns, dtype=float)
-    cov = np.asarray(cov_matrix, dtype=float)
+    _, mu, cov, _ = _align_inputs(mean_returns, cov_matrix)
     n = len(mu)
+    if n == 0:
+        return pd.DataFrame(columns=["annual_return", "annual_volatility", "sharpe"])
     cap = max(float(max_weight), 1.0 / n)
     rng = np.random.default_rng(seed)
 
@@ -389,28 +483,55 @@ def efficient_frontier_envelope(
     n_bins: int = 20,
     min_points: int = 12,
 ) -> pd.DataFrame:
-    """由隨機散點近似有效前沿（每個波動分箱取最高收益）。"""
+    """由隨機散點近似有效前沿（每個波動分箱取真實最高收益點，再取單調遞增上包絡）。"""
+    empty = pd.DataFrame(columns=["annual_volatility", "annual_return"])
     if scatter.empty:
-        return pd.DataFrame(columns=["annual_volatility", "annual_return"])
+        return empty
 
     vols = scatter["annual_volatility"].to_numpy(dtype=float)
     rets = scatter["annual_return"].to_numpy(dtype=float)
-    bins = np.linspace(vols.min(), vols.max(), n_bins + 1)
-    index = np.clip(np.digitize(vols, bins) - 1, 0, n_bins - 1)
+    finite = np.isfinite(vols) & np.isfinite(rets)
+    vols, rets = vols[finite], rets[finite]
+    if vols.size == 0 or vols.max() <= vols.min():
+        return empty
+
+    peak_idx = int(np.argmax(rets))
+    peak_vol = float(vols[peak_idx])
+    lo_vol = float(vols.min())
+    hi_vol = peak_vol if peak_vol > lo_vol else float(vols.max())
+
+    eff_mask = (vols >= lo_vol) & (vols <= hi_vol)
+    eff_vols, eff_rets = vols[eff_mask], rets[eff_mask]
+    if eff_vols.size == 0 or hi_vol <= lo_vol:
+        return empty
+
+    bins = np.linspace(lo_vol, hi_vol, n_bins + 1)
+    index = np.clip(np.digitize(eff_vols, bins) - 1, 0, n_bins - 1)
 
     rows = []
     for b in range(n_bins):
         mask = index == b
-        if mask.sum() < min_points:
+        if mask.sum() < min(min_points, 3):
             continue
+        sub_vols = eff_vols[mask]
+        sub_rets = eff_rets[mask]
+        best = int(np.argmax(sub_rets))
         rows.append(
             {
-                "annual_volatility": float(vols[mask].mean()),
-                "annual_return": float(rets[mask].max()),
+                "annual_volatility": float(sub_vols[best]),
+                "annual_return": float(sub_rets[best]),
             }
         )
+    if not rows:
+        return empty
     envelope = pd.DataFrame(rows).sort_values("annual_volatility").reset_index(drop=True)
-    return envelope
+    keep: List[int] = []
+    best_ret = -np.inf
+    for idx_row, ret_val in enumerate(envelope["annual_return"].to_numpy(dtype=float)):
+        if ret_val > best_ret:
+            keep.append(idx_row)
+            best_ret = ret_val
+    return envelope.iloc[keep].reset_index(drop=True)
 
 
 def frontier_markers(
@@ -421,19 +542,29 @@ def frontier_markers(
     risk_free: float = du.RISK_FREE_RATE,
     recommended_result: Optional["OptimizationResult"] = None,
 ) -> List[Dict[str, object]]:
-    """IMPROVED: 傳入 recommended_result 可避免為同一個推薦組合重複求解
-    SLSQP (原版 render_result 每次要解 3 次：推薦組合 + 2 個標記點中的推薦點)。"""
-    """在有效前沿圖上標出的三個點：最小方差點、最大 Sharpe 點、當前推薦點。"""
+    """在有效前沿圖上標出的三個點：最小方差點、最大 Sharpe 點、當前推薦點。
+
+    傳入與 `max_weight` 一致的 `recommended_result` 可避免為同一個目標重複求解 SLSQP。
+    """
     markers: List[Dict[str, object]] = []
+    can_reuse = (
+        recommended_result is not None
+        and abs(float(recommended_result.max_weight) - float(max_weight)) <= 1e-9
+    )
+    solved: Dict[str, OptimizationResult] = {}
 
     for objective, label, color in (
         ("min_variance", "Min variance", "#1f77b4"),
         ("max_sharpe", "Max Sharpe", "#2ca02c"),
     ):
-        result = optimize_portfolio(
-            mean_returns, cov_matrix, objective=objective,
-            max_weight=max_weight, risk_free=risk_free,
-        )
+        if can_reuse and recommended_result is not None and recommended_result.objective == objective:
+            result = recommended_result
+        else:
+            result = optimize_portfolio(
+                mean_returns, cov_matrix, objective=objective,
+                max_weight=max_weight, risk_free=risk_free,
+            )
+        solved[objective] = result
         markers.append(
             {
                 "label": label,
@@ -447,8 +578,10 @@ def frontier_markers(
             }
         )
 
-    if recommended_result is not None and recommended_result.objective == recommended_objective:
+    if can_reuse and recommended_result is not None and recommended_result.objective == recommended_objective:
         recommended = recommended_result
+    elif recommended_objective in solved:
+        recommended = solved[recommended_objective]
     else:
         recommended = optimize_portfolio(
             mean_returns, cov_matrix, objective=recommended_objective,
@@ -480,7 +613,7 @@ def weights_table(
 ) -> pd.DataFrame:
     """推薦權重表：只列出實際持有（權重 > min_weight）的標的。"""
     vol = pd.Series(
-        np.sqrt(np.diag(np.asarray(cov_matrix, dtype=float))),
+        np.sqrt(np.clip(np.diag(np.asarray(cov_matrix, dtype=float)), 0.0, None)),
         index=cov_matrix.index,
     )
     table = pd.DataFrame(

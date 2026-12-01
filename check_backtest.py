@@ -1,7 +1,7 @@
 """投資記錄模組驗收腳本：驗證滾動再平衡回測的持倉、交易與無未來函數。
 
 用法（PowerShell / cmd 皆可）：
-    python check_backtest.py            # 用富途真實數據
+    python check_backtest.py            # 用本地鎖定 JSON 真實數據
     python check_backtest.py --mock     # 強制模擬數據（離線可用）
     python check_backtest.py --out reports
 
@@ -242,7 +242,7 @@ def main() -> int:
                     for tk in prices.columns:
                         max_lot_weight = max(
                             max_lot_weight,
-                            float(prices.loc[d, tk]) * du.lot_size(tk) / pv,
+                            float(prices.loc[d, tk]) * du.lot_size(tk, d) / pv,
                         )
         checks.append(_check(f"單一資產權重不超過上限（容差 = 最大 1 手權重 {max_lot_weight:.2%}）",
                              per_asset_max <= profile.max_weight + max_lot_weight,
@@ -263,7 +263,7 @@ def main() -> int:
                          bt.run_rebalance_backtest(prices, profile, bt.BacktestConfig(fee_rate=0.003))
                          .metrics["total_fees"] > metrics["total_fees"]))
     quarterly = bt.run_rebalance_backtest(prices, profile, bt.BacktestConfig(rebalance_freq="Q"))
-    checks.append(_check("每季再平衡次數少於每月",
+    checks.append(_check(f"每季再平衡次數少於{bt.FREQ_LABELS[config.rebalance_freq]}",
                          len(quarterly.rebalance_log) < len(log),
                          f"{len(quarterly.rebalance_log)} vs {len(log)}"))
     checks.append(_check("每季再平衡的交易次數也較少",

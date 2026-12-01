@@ -1,7 +1,7 @@
 """技術訊號驗收腳本：不開 Streamlit，直接驗證 signals.py。
 
 用法（PowerShell / cmd 皆可）：
-    python check_signals.py            # 用富途真實數據
+    python check_signals.py            # 用本地鎖定 JSON 真實數據
     python check_signals.py --mock     # 強制模擬數據（離線可用）
 
 全部檢查通過時 exit code = 0，否則 = 1。

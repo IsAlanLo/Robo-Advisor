@@ -147,7 +147,7 @@ RISK_PROFILES: Dict[str, RiskProfile] = {
         strategy=(
             "目標函數 **min_variance**：在可行範圍內最小化組合年化變異數，令淨值曲線盡量平順。\n\n"
             "單一資產權重上限 **15%**（最少要分散到 7 檔），避免任何一隻股票主導整個組合；"
-            "預期會偏向香港電訊、中電控股、中國移動等低波動防守型標的。\n\n"
+            "預期會偏向港燈-SS、中國移動、領展房產基金等低波動防守型標的。\n\n"
             "適合投資期限較短、對本金損失容忍度低的投資者。代價是長期預期收益通常低於進取型組合。"
         ),
         risk_note="保守不等於保本：最小方差組合仍可能在市場急跌時出現明顯回撤。",
@@ -187,7 +187,7 @@ RISK_PROFILES: Dict[str, RiskProfile] = {
 
 
 def total_score(answers: Dict[str, int]) -> int:
-    """問卷總分（每題 1–4 分，5 題共 5–20 分）。"""
+    """問卷總分（每題 1–4 分，8 題共 8–32 分）。"""
     return int(sum(answers.get(q.key, 0) for q in QUESTIONS))
 
 

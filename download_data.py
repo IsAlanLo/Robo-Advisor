@@ -29,7 +29,7 @@ Usage:
     python download_data.py            # real yfinance download
     python download_data.py --mock     # offline mock data (seed=42), same file names
     python download_data.py --force    # re-download even if the JSON files already exist
-                                        # (existing files are backed up to *.futu.bak first)
+                                        # (existing files are backed up to *.YYYYMMDD_HHMMSS.bak first)
 
 After running it, run:
     python check_data.py --mock        # (or without --mock, it reads the JSON)
@@ -48,27 +48,35 @@ import data_utils as du
 
 TRAIN_FILE = "train_prices_2020_2024.json"
 TEST_FILE = "test_prices_2025.json"
-TEST_HOURLY_FILE = "test_prices_2025_hourly.json"
+TEST_HOURLY_FILE = du.HOURLY_TEST_FILE
 
 
 def _backup(path: Path) -> None:
-    """--force 覆蓋之前，先將舊檔備份（只備份一次，唔覆蓋已有嘅 .bak）。"""
+    """--force 覆蓋之前，先將舊檔備份為帶時間戳的 .bak。"""
     if not path.exists():
         return
-    bak = path.with_suffix(path.suffix + ".futu.bak")
-    if not bak.exists():
-        shutil.copy2(path, bak)
-        print(f"[BACKUP] {path} → {bak}")
+    import datetime as _dt
+
+    stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    bak = path.with_suffix(f"{path.suffix}.{stamp}.bak")
+    shutil.copy2(path, bak)
+    print(f"[BACKUP] {path} → {bak}")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Download 2020-2024 + 2025 prices from yfinance to JSON")
     parser.add_argument("--mock", action="store_true", help="Use mock data instead of yfinance")
     parser.add_argument("--force", action="store_true", help="Re-download even if JSON files already exist")
+    parser.add_argument("--allow-mock-overwrite", action="store_true",
+                        help="Explicitly allow --mock to write into the default data/ directory")
     parser.add_argument("--data-dir", default="data")
     args = parser.parse_args()
 
     data_dir = Path(args.data_dir)
+    if args.mock and data_dir.resolve() == Path("data").resolve() and not args.allow_mock_overwrite:
+        print("[ERROR] Refusing to write --mock data into default data/ directory. "
+              "Use --data-dir <other_dir> or pass --allow-mock-overwrite.")
+        return 1
     data_dir.mkdir(parents=True, exist_ok=True)
     train_path = data_dir / TRAIN_FILE
     test_path = data_dir / TEST_FILE
@@ -89,9 +97,6 @@ def main() -> int:
         print(f"[OK] {label}: {data.source} | {data.prices.shape[0]} days x "
               f"{data.prices.shape[1]} tickers | {data.start} → {data.end} | saved to {path}")
 
-    # 成交量 (2026-11-12)：BOLL 突破上軌的量價確認用。
-    # 覆蓋 TRAIN_START → TEST_END，因為計 20 日均量要用到訓練期歷史。
-    # 下載失敗唔會阻住成個流程（量能過濾會自動關閉）。
     volume_path = data_dir / du.VOLUME_FILE
     if volume_path.exists() and not args.force:
         print(f"[SKIP] Volume 2020-2025: {volume_path} already exists (use --force to re-download)")
@@ -99,14 +104,12 @@ def main() -> int:
         _backup(volume_path)
         try:
             vol = du.download_volume_json(du.VOLUME_START, du.VOLUME_END, volume_path, force_mock=args.mock)
+            span = f"{vol.index[0].date()} -> {vol.index[-1].date()}" if not vol.empty else "empty"
             print(f"[OK] Volume 2020-2025: {vol.shape[0]} days x {vol.shape[1]} tickers | "
-                  f"{vol.index[0].date()} -> {vol.index[-1].date()} | saved to {volume_path}")
+                  f"{span} | saved to {volume_path}")
         except Exception as exc:  # noqa: BLE001 - 成交量失敗唔阻下載
             print(f"[WARN] 成交量下載失敗：{exc}（量能過濾會自動關閉，其他功能照跑）")
 
-    # 小時線 (2025 年回測專用)：yfinance 1h 每日 7 枝，最後一枝（15:30，覆蓋 15:30–16:00）
-    # 嘅收市價即係 16:00 收市價；用日線調整價逐日校正股息（見 data_utils.adjust_hourly_with_daily）。
-    # 訓練繼續用日線，只有 2025 年回測用小時線。
     hourly_path = data_dir / TEST_HOURLY_FILE
     if hourly_path.exists() and not args.force:
         print(f"[SKIP] Test  2025 (hourly): {hourly_path} already exists (use --force to re-download)")
@@ -120,8 +123,6 @@ def main() -> int:
         print(f"[OK] Test  2025 (hourly): {hourly.source} | {hourly.prices.shape[0]} bars x "
               f"{hourly.prices.shape[1]} tickers | {hourly.start} -> {hourly.end} | saved to {hourly_path}")
 
-    # 恆生指數 (2025 年比較基準)：app 2025 tab 會優先讀呢個檔。
-    # 恆指下載失敗唔會阻住成個下載（只係比較基準），警告後繼續。
     hsi_path = data_dir / du.HSI_FILE
     if hsi_path.exists() and not args.force:
         print(f"[SKIP] HSI 2025: {hsi_path} already exists (use --force to re-download)")
@@ -129,12 +130,11 @@ def main() -> int:
         _backup(hsi_path)
         try:
             hsi = du.download_hsi_json(hsi_path, force_mock=args.mock)
-            print(f"[OK] HSI 2025: {hsi.shape[0]} days | {hsi.index[0].date()} -> {hsi.index[-1].date()} | saved to {hsi_path}")
+            span = f"{hsi.index[0].date()} -> {hsi.index[-1].date()}" if not hsi.empty else "empty"
+            print(f"[OK] HSI 2025: {hsi.shape[0]} days | {span} | saved to {hsi_path}")
         except Exception as exc:  # noqa: BLE001 - 恆指失敗唔阻下載
             print(f"[WARN] HSI 2025 下載失敗：{exc}（已跳過，舊檔如有會保留）")
 
-    # 恆指總回報代理 (2800.HK，2026-11-16)：^HSI 係價格指數、組合用含息調整價，
-    # 直接比會高估組合 4–5pp。用盈富基金調整價做總回報代理。失敗唔阻流程。
     hsi_total_path = data_dir / du.HSI_TOTAL_FILE
     if hsi_total_path.exists() and not args.force:
         print(f"[SKIP] HSI total-return proxy: {hsi_total_path} already exists (use --force to re-download)")
@@ -142,8 +142,9 @@ def main() -> int:
         _backup(hsi_total_path)
         try:
             ht = du.download_hsi_total_json(hsi_total_path, force_mock=args.mock)
+            span = f"{ht.index[0].date()} -> {ht.index[-1].date()}" if not ht.empty else "empty"
             print(f"[OK] HSI total-return proxy (2800.HK): {ht.shape[0]} days | "
-                  f"{ht.index[0].date()} -> {ht.index[-1].date()} | saved to {hsi_total_path}")
+                  f"{span} | saved to {hsi_total_path}")
         except Exception as exc:  # noqa: BLE001 - 代理失敗唔阻下載
             print(f"[WARN] HSI total-return proxy 下載失敗：{exc}（2025 tab 會退回只用 ^HSI）")
 

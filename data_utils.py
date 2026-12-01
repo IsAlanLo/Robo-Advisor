@@ -141,10 +141,10 @@ def fetch_ohlc(
         prev = close.shift(1).fillna(close.iloc[0])
         return pd.DataFrame({
             "Open": prev,
-            "High": close * 1.005,
-            "Low": close * 0.995,
+            "High": np.maximum(prev, close) * 1.005,
+            "Low": np.minimum(prev, close) * 0.995,
             "Close": close,
-            "Volume": 0,
+            "Volume": 0.0,
         }, index=close.index)
     import warnings
 
@@ -173,20 +173,34 @@ def _adjust_ohlc_hourly(ohlc_raw: pd.DataFrame, daily_adj_close: pd.Series) -> p
     而每日收市價會同日線調整價完全一致（同 adjust_hourly_with_daily 一樣嘅原理，
     但一次過套落四欄，唔係逐欄計唔同因子）。"""
     out = ohlc_raw.copy()
-    daily = daily_adj_close.copy()
-    daily.index = pd.to_datetime(daily.index).normalize()
+    if out.empty:
+        return out
+    daily = pd.to_numeric(daily_adj_close, errors="coerce").dropna().copy()
+    daily.index = pd.to_datetime(daily.index)
+    if getattr(daily.index, "tz", None) is not None:
+        daily.index = daily.index.tz_convert("Asia/Hong_Kong").tz_localize(None)
+    daily.index = daily.index.normalize()
+    daily = daily[~daily.index.duplicated(keep="last")].sort_index()
+
+    day_factors: dict = {}
     for day in pd.to_datetime(out.index.date).unique():
         day = pd.Timestamp(day)
         if day not in daily.index:
             continue
         mask = out.index.date == day.date()
-        last_raw = out.loc[mask, "Close"].iloc[-1]
+        last_raw = float(out.loc[mask, "Close"].iloc[-1])
         adj = float(daily.loc[day])
-        if float(last_raw) > 0:
-            factor = adj / float(last_raw)
-            for col in ["Open", "High", "Low", "Close"]:
-                if col in out.columns:
-                    out.loc[mask, col] = out.loc[mask, col] * factor
+        if np.isfinite(last_raw) and last_raw > 0 and np.isfinite(adj) and adj > 0:
+            day_factors[day.date()] = adj / last_raw
+    if day_factors:
+        f = pd.Series(
+            [day_factors.get(ts.date(), np.nan) for ts in out.index],
+            index=out.index,
+            dtype=float,
+        ).ffill().bfill().fillna(1.0)
+        for col in ["Open", "High", "Low", "Close"]:
+            if col in out.columns:
+                out[col] = out[col].astype(float) * f
     return out
 
 
@@ -211,10 +225,10 @@ def fetch_ohlc_hourly(
         prev = hourly_close.shift(1).fillna(hourly_close.iloc[0])
         return pd.DataFrame({
             "Open": prev,
-            "High": hourly_close * 1.005,
-            "Low": hourly_close * 0.995,
+            "High": np.maximum(prev, hourly_close) * 1.005,
+            "Low": np.minimum(prev, hourly_close) * 0.995,
             "Close": hourly_close,
-            "Volume": 0,
+            "Volume": 0.0,
         }, index=hourly_close.index)
     import warnings
 
@@ -234,12 +248,34 @@ def fetch_ohlc_hourly(
     out = out.sort_index()
     out = out[~out.index.duplicated(keep="last")]
     # 校正股息：1h 係 raw 價，用日線調整價逐日校正（見 _adjust_ohlc_hourly）。
-    daily_adj = _download_close([ticker], start=start, end=end)[ticker]
-    out = _adjust_ohlc_hourly(out, daily_adj)
+    daily_adj = clean_prices(_download_close([ticker], start=start, end=end), [ticker])
+    if ticker in daily_adj.columns:
+        out = _adjust_ohlc_hourly(out, daily_adj[ticker])
     return out.loc[out.index < pd.to_datetime(end) + pd.Timedelta(days=1)]
 
 
-def _ohlc_json_path(ticker: str, hourly: bool, data_dir: str = "data") -> "_Path":
+def _write_text_atomic(path, text: str) -> None:
+    """Write text atomically via a temporary sibling file so concurrent readers never see truncated JSON."""
+    import os
+    import tempfile
+    from pathlib import Path as _Path
+
+    target = _Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _ohlc_json_path(ticker: str, hourly: bool, data_dir: str = "data"):
     from pathlib import Path as _Path
 
     name = f"ohlc_hourly_{ticker}.json" if hourly else f"ohlc_{ticker}.json"
@@ -247,12 +283,13 @@ def _ohlc_json_path(ticker: str, hourly: bool, data_dir: str = "data") -> "_Path
 
 
 def ohlc_to_json(df: pd.DataFrame, ticker: str, start: str, end: str, source: str) -> str:
-    """把 OHLC DataFrame 轉成 JSON 字串（日K 日期用 %Y-%m-%d，小時K 用 %Y-%m-%d %H:%M）。"""
+    """把 OHLC DataFrame 轉成 JSON 字串（日K 日期用 %Y-%m-%d，小時K 統一用 %Y-%m-%d %H:%M）。"""
     import json
 
+    has_time = any((ts.hour or ts.minute) for ts in df.index)
+    fmt = "%Y-%m-%d %H:%M" if has_time else "%Y-%m-%d"
     rows = []
     for ts, row in df.iterrows():
-        fmt = "%Y-%m-%d %H:%M" if (ts.hour or ts.minute) else "%Y-%m-%d"
         rows.append({
             "date": ts.strftime(fmt),
             "Open": float(row["Open"]),
@@ -274,7 +311,7 @@ def ohlc_from_json(text: str) -> pd.DataFrame:
     if not rows:
         return pd.DataFrame()
     frame = pd.DataFrame(rows)
-    frame["date"] = pd.to_datetime(frame["date"])
+    frame["date"] = pd.to_datetime(frame["date"], format="ISO8601")
     frame = frame.set_index("date").sort_index()
     frame.index.name = "Date"
     return frame[["Open", "High", "Low", "Close", "Volume"]].astype(float)
@@ -326,8 +363,7 @@ def load_ohlc_cached(
         except (ValueError, KeyError, OSError):
             pass  # 壞檔就當冇，重新下載
     df = fetch_ohlc(ticker, start=start, end=end)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(ohlc_to_json(df, ticker, start, end, source="yfinance"), encoding="utf-8")
+    _write_text_atomic(path, ohlc_to_json(df, ticker, start, end, source="yfinance"))
     return df
 
 
@@ -366,8 +402,7 @@ def load_ohlc_hourly_cached(
         except (ValueError, KeyError, OSError):
             pass  # 壞檔就當冇，重新下載
     df = fetch_ohlc_hourly(ticker, start=start, end=end)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(ohlc_to_json(df, ticker, start, end, source="yfinance-1h"), encoding="utf-8")
+    _write_text_atomic(path, ohlc_to_json(df, ticker, start, end, source="yfinance-1h"))
     return df
 
 
@@ -420,14 +455,18 @@ def tick_size(price: float) -> float:
 
 
 def round_to_tick(price: float) -> float:
-    """將價格捨入到最近嘅港交所檔位（half-up）。例如 80.2753 → 80.30（$20–$100 檔位 $0.05）。"""
+    """將價格捨入到最近嘅港交所檔位（Decimal half-up，避免 IEEE-754 浮點誤差）。例如 80.2753 → 80.30。"""
+    from decimal import Decimal, ROUND_HALF_UP
     import math
 
     price = float(price)
-    if price <= 0:
+    if not math.isfinite(price) or price <= 0:
         return price
     tick = tick_size(price)
-    return round(math.floor(price / tick + 0.5) * tick, 4)
+    d_price = Decimal(str(price))
+    d_tick = Decimal(str(tick))
+    steps = (d_price / d_tick).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return float((steps * d_tick).quantize(Decimal("0.0001")))
 
 
 def lot_size(ticker: str, on_date=None) -> int:
@@ -568,8 +607,10 @@ def clean_prices(close: pd.DataFrame, tickers: Sequence[str]) -> pd.DataFrame:
     # (c) 整列全空的標的（下載失敗）直接剔除
     df = df.dropna(axis=1, how="all")
 
-    # (d) 日期索引：轉 datetime、去重（保留最新）、升序
+    # (d) 日期索引：轉 datetime、若有時區統一轉為香港時間並去時區、去重（保留最新）、升序
     df.index = pd.to_datetime(df.index)
+    if getattr(df.index, "tz", None) is not None:
+        df.index = df.index.tz_convert("Asia/Hong_Kong").tz_localize(None)
     df = df[~df.index.duplicated(keep="last")].sort_index()
     df.index.name = "Date"
 
@@ -593,6 +634,8 @@ def _simulate_close(
 
     同一組 (tickers, start, end, seed) 永遠得到同一份數據，方便報告復現。
     """
+    import zlib
+
     start_ts = pd.to_datetime(start)
     end_ts = pd.to_datetime(end) if end is not None else pd.Timestamp.today().normalize()
     dates = pd.bdate_range(start=start_ts, end=end_ts)   # 週一至週五（不含港股假期）
@@ -604,10 +647,12 @@ def _simulate_close(
     market_shock = market_rng.normal(0.0, 1.0, n)          # 標準化共同市場因子
 
     columns: Dict[str, np.ndarray] = {}
-    for idx, ticker in enumerate(tickers):
+    for ticker in tickers:
         code = str(ticker).strip().upper()
         spec = MOCK_SPECS.get(code, MockSpec(50.0, 0.04, 0.30, 0.90))
-        rng = np.random.default_rng(seed + 101 * (idx + 1))   # 每隻股票獨立且固定
+        # 按股票代碼決定種子，令單隻 fetch_ohlc 同整個池 fetch_market_data 產生同一條模擬路徑
+        ticker_offset = zlib.crc32(code.encode("utf-8")) & 0xFFFF
+        rng = np.random.default_rng(seed + 101 + ticker_offset)
 
         daily_vol = spec.vol / np.sqrt(TRADING_DAYS)
         # beta 用來決定「市場因子能解釋多少比例的變異」，
@@ -617,13 +662,13 @@ def _simulate_close(
         systematic = daily_vol * np.sqrt(market_share) * market_shock
         idio = daily_vol * np.sqrt(1.0 - market_share) * rng.normal(0.0, 1.0, n)
 
-        daily_ret = (
+        log_ret = (
             spec.drift / TRADING_DAYS
-            + 0.5 * daily_vol**2          # Itô 校正：令幾何年化約等於設定的 drift
+            - 0.5 * daily_vol**2          # GBM 對數收益：保證價格永遠 > 0
             + systematic
             + idio
         )
-        columns[code] = spec.start_price * np.cumprod(1.0 + daily_ret)
+        columns[code] = spec.start_price * np.exp(np.cumsum(log_ret))
 
     return pd.DataFrame(columns, index=dates)
 
@@ -674,7 +719,7 @@ def fetch_market_data(
         if not messages:
             messages.append("已使用模擬數據。")
 
-    missing = [t for t in universe if str(t).upper() not in prices.columns]
+    missing = [t for t in universe if str(t).strip().upper() not in prices.columns]
     if missing:
         messages.append(
             "以下標的無有效數據，已從本次分析中剔除：" + "、".join(missing)
@@ -705,7 +750,7 @@ def prices_to_json(prices: pd.DataFrame, source: str = "") -> str:
     frame = prices.copy()
     frame.index = pd.to_datetime(frame.index)
     # 日線用 "YYYY-MM-DD"，小時線用 "YYYY-MM-DD HH:MM"（否則會漏咗小時）。
-    fmt = "%Y-%m-%d %H:%M" if len(frame) and (frame.index.hour != 0).any() else "%Y-%m-%d"
+    fmt = "%Y-%m-%d %H:%M" if len(frame) and ((frame.index.hour != 0) | (frame.index.minute != 0)).any() else "%Y-%m-%d"
     records = [
         {"date": idx.strftime(fmt), **{str(c): float(v) for c, v in row.items()}}
         for idx, row in frame.iterrows()
@@ -729,7 +774,7 @@ def prices_from_json(text: str) -> pd.DataFrame:
     if not records:
         return pd.DataFrame()
     frame = pd.DataFrame(records)
-    frame["date"] = pd.to_datetime(frame["date"])
+    frame["date"] = pd.to_datetime(frame["date"], format="ISO8601")
     frame = frame.set_index("date").sort_index()
     frame.index.name = "Date"
     tickers = payload.get("tickers") or [c for c in frame.columns]
@@ -737,13 +782,12 @@ def prices_from_json(text: str) -> pd.DataFrame:
     return frame.astype(float)
 
 
-def save_prices_json(prices: pd.DataFrame, path, source: str = "") -> Path:
-    """把價格存成 JSON 檔，回傳路徑。"""
+def save_prices_json(prices: pd.DataFrame, path, source: str = ""):
+    """把價格存成 JSON 檔（原子寫入），回傳路徑。"""
     from pathlib import Path as _Path
 
     p = _Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(prices_to_json(prices, source=source), encoding="utf-8")
+    _write_text_atomic(p, prices_to_json(prices, source=source))
     return p
 
 
@@ -794,7 +838,7 @@ def download_prices_json(
 #    之後所有程式都係讀嗰個 JSON 檔。"
 def load_locked_prices(force_mock: bool = False, data_dir: str = "data") -> MarketData:
     """讀取訓練期 (2020-01-01 → 2024-12-31) 價格。
-    優先讀 data/train_prices_2020_2024.json；檔案唔存在先至下載並儲存。
+    優先讀 data/train_prices_2020_2024.json；檔案唔存在或損毀先至下載並儲存。
     force_mock=True 時直接用模擬數據 (離線驗收用)。
     """
     from pathlib import Path as _Path
@@ -803,15 +847,21 @@ def load_locked_prices(force_mock: bool = False, data_dir: str = "data") -> Mark
     if force_mock:
         return fetch_market_data(start=TRAIN_START, end=TRAIN_END, force_mock=True)
     if train_path.exists():
-        prices = load_prices_json(train_path)
-        return MarketData(
-            prices=prices,
-            source="json",
-            start=prices.index[0].strftime("%Y-%m-%d") if len(prices) else "",
-            end=prices.index[-1].strftime("%Y-%m-%d") if len(prices) else "",
-            messages=[f"數據來自 {train_path}，由 download_data.py 用 yfinance 下載 "
-                      f"({TRAIN_START} → {TRAIN_END})，本程式冇直接下載。"],
-        )
+        try:
+            meta_src = str(json_metadata(train_path).get("source") or "")
+            prices = load_prices_json(train_path)
+            if not prices.empty:
+                source = "mock" if "mock" in meta_src.lower() else "json"
+                return MarketData(
+                    prices=prices,
+                    source=source,
+                    start=prices.index[0].strftime("%Y-%m-%d"),
+                    end=prices.index[-1].strftime("%Y-%m-%d"),
+                    messages=[f"數據來自 {train_path}，由 download_data.py 用 yfinance 下載 "
+                              f"({TRAIN_START} → {TRAIN_END})，本程式冇直接下載。"],
+                )
+        except (ValueError, KeyError, OSError):
+            pass  # 壞檔則重新下載
     return download_prices_json(TRAIN_START, TRAIN_END, train_path, force_mock=False)
 
 
@@ -825,15 +875,21 @@ def load_test_prices(force_mock: bool = False, data_dir: str = "data") -> Market
     if force_mock:
         return fetch_market_data(start=TEST_START, end=TEST_END, force_mock=True)
     if test_path.exists():
-        prices = load_prices_json(test_path)
-        return MarketData(
-            prices=prices,
-            source="json",
-            start=prices.index[0].strftime("%Y-%m-%d") if len(prices) else "",
-            end=prices.index[-1].strftime("%Y-%m-%d") if len(prices) else "",
-            messages=[f"數據來自 {test_path}，由 download_data.py 用 yfinance 下載 "
-                      f"({TEST_START} → {TEST_END})，只用作評估，唔用嚟訓練。"],
-        )
+        try:
+            meta_src = str(json_metadata(test_path).get("source") or "")
+            prices = load_prices_json(test_path)
+            if not prices.empty:
+                source = "mock" if "mock" in meta_src.lower() else "json"
+                return MarketData(
+                    prices=prices,
+                    source=source,
+                    start=prices.index[0].strftime("%Y-%m-%d"),
+                    end=prices.index[-1].strftime("%Y-%m-%d"),
+                    messages=[f"數據來自 {test_path}，由 download_data.py 用 yfinance 下載 "
+                              f"({TEST_START} → {TEST_END})，只用作評估，唔用嚟訓練。"],
+                )
+        except (ValueError, KeyError, OSError):
+            pass  # 壞檔則重新下載
     return download_prices_json(TEST_START, TEST_END, test_path, force_mock=False)
 
 
@@ -882,20 +938,38 @@ def adjust_hourly_with_daily(hourly_raw: pd.DataFrame, daily_adj: pd.DataFrame) 
     日線調整價完全一致（派息、拆股都會計入）。
     """
     hourly = hourly_raw.copy()
+    if hourly.empty:
+        return hourly
     daily = daily_adj.copy()
+    daily.index = pd.to_datetime(daily.index)
+    if getattr(daily.index, "tz", None) is not None:
+        daily.index = daily.index.tz_convert("Asia/Hong_Kong").tz_localize(None)
+    daily.index = daily.index.normalize()
+    daily = daily[~daily.index.duplicated(keep="last")].sort_index()
+
     common_days = pd.to_datetime(hourly.index.date).intersection(pd.to_datetime(daily.index.date))
-    factors = {}
+    factors: dict = {}
     for day in common_days:
         day = pd.Timestamp(day)
         last_raw = hourly.loc[hourly.index.date == day.date()].iloc[-1]
         adj = daily.loc[day]
         for col in hourly.columns:
-            if col in daily.columns and float(last_raw[col]) > 0:
-                factors.setdefault(col, {})[day.date()] = float(adj[col]) / float(last_raw[col])
+            if col in daily.columns:
+                raw_val = float(last_raw[col])
+                adj_val = float(adj[col])
+                if np.isfinite(raw_val) and raw_val > 0 and np.isfinite(adj_val) and adj_val > 0:
+                    factors.setdefault(col, {})[day.date()] = adj_val / raw_val
     out = hourly.copy()
     for col in out.columns:
-        f = out.index.map(lambda ts: factors.get(col, {}).get(ts.date(), float("nan")))
-        out[col] = out[col] * pd.Series(f, index=out.index).ffill().bfill()
+        col_factors = factors.get(col)
+        if not col_factors:
+            continue
+        f = pd.Series(
+            [col_factors.get(ts.date(), np.nan) for ts in out.index],
+            index=out.index,
+            dtype=float,
+        ).ffill().bfill().fillna(1.0)
+        out[col] = out[col].astype(float) * f
     return out
 
 
@@ -911,8 +985,10 @@ def download_hourly_prices_json(start: str, end: str, path, tickers=None, force_
     prices = clean_prices(_download_close_hourly(universe, start, end), universe)
     if prices.empty:
         raise ValueError("小時線下載後清洗為空")
-    # 校正股息：yfinance 1h 係 raw 價，用日線調整價逐日校正（見 adjust_hourly_with_daily）。
-    daily_adj = fetch_market_data(start=start, end=end, tickers=universe, force_mock=False).prices
+    # 校正股息：yfinance 1h 係 raw 價，必須用真實日線調整價校正，失敗時直接報錯而非靜默回退模擬價。
+    daily_adj = clean_prices(_download_close(universe, start=start, end=end), universe)
+    if daily_adj.empty:
+        raise RuntimeError("無法下載真實日線調整價來校正小時線，中止寫入以避免數據污染。")
     prices = adjust_hourly_with_daily(prices, daily_adj)
     save_prices_json(prices, path, source="yfinance-1h")
     return MarketData(
@@ -924,7 +1000,7 @@ def download_hourly_prices_json(start: str, end: str, path, tickers=None, force_
 
 
 def _daily_to_hourly_mock(daily: pd.DataFrame) -> pd.DataFrame:
-    """Mock 用：將日線重複成每交易日 7 個小時 bar (09:30~15:30)，價格 = 當日收盤價。"""
+    """Mock 用：將日線重複成每交易日 7 個小時 bar (09:30~15:30 HKT)，價格 = 當日收盤價。"""
     hours = [(9, 30), (10, 30), (11, 30), (12, 30), (13, 30), (14, 30), (15, 30)]
     rows, idx = [], []
     for day, row in daily.iterrows():
@@ -944,8 +1020,9 @@ def _daily_to_hourly_mock(daily: pd.DataFrame) -> pd.DataFrame:
 HSI_TICKER = "^HSI"
 HSI_FILE = "hsi_2025.json"
 HSI_START = TEST_START
-# end 設做 2026-01-01，包埋 TEST_END (2025-12-31) 除夕半日市（恆指嗰日收 25,630.54）。
-HSI_END = "2026-01-01"
+# end 設做 TEST_END (2025-12-31)；fetch_hsi_prices 內部已加 +1 日給 yfinance exclusive end，
+# 避免 mock 模式誤把 2026-01-01 納入 2025 測試期。
+HSI_END = TEST_END
 
 
 def fetch_hsi_prices(start: str = HSI_START, end: str = HSI_END) -> pd.Series:
@@ -965,7 +1042,7 @@ def fetch_hsi_prices(start: str = HSI_START, end: str = HSI_END) -> pd.Series:
 def download_hsi_json(path, force_mock: bool = False) -> pd.Series:
     """下載恆指 2025 年日線並存成 JSON（用 prices_to_json 嘅同一格式）。"""
     if force_mock:
-        series = _simulate_close([HSI_TICKER], start=HSI_START, end=HSI_END, seed=42)[HSI_TICKER]
+        series = _simulate_close([HSI_TICKER], start=HSI_START, end=TEST_END, seed=42)[HSI_TICKER]
         series = series / float(series.iloc[0]) * 19623.32
         series.name = "HSI"
         source = "mock"
@@ -978,16 +1055,19 @@ def download_hsi_json(path, force_mock: bool = False) -> pd.Series:
 
 
 def load_hsi_prices(data_dir: str = "data") -> pd.Series:
-    """讀恆指 2025 年日線：優先讀 data/hsi_2025.json，冇檔先即時下載。"""
+    """讀恆指 2025 年日線：優先讀 data/hsi_2025.json，冇檔或損毀先即時下載。"""
     from pathlib import Path as _Path
 
     hsi_path = _Path(data_dir) / HSI_FILE
     if hsi_path.exists():
-        frame = prices_from_json(hsi_path.read_text(encoding="utf-8"))
-        if not frame.empty:
-            series = frame.iloc[:, 0].astype(float)
-            series.name = "HSI"
-            return series.sort_index()
+        try:
+            frame = prices_from_json(hsi_path.read_text(encoding="utf-8"))
+            if not frame.empty:
+                series = frame.iloc[:, 0].astype(float)
+                series.name = "HSI"
+                return series.sort_index()
+        except (ValueError, KeyError, OSError):
+            pass
     return fetch_hsi_prices()
 
 
@@ -1026,9 +1106,10 @@ def fetch_hsi_total_prices(start: str = HSI_START, end: str = HSI_END) -> pd.Ser
 def download_hsi_total_json(path, force_mock: bool = False) -> pd.Series:
     """下載恆指總回報代理並存成 JSON（同 prices_to_json 同一格式）。"""
     if force_mock:
-        # mock：用 ^HSI 模擬價再乘一個固定 +4% 股息，令 mock 行為同結構一致
-        series = _simulate_close([HSI_TOTAL_TICKER], start=HSI_START, end=HSI_END, seed=42)[HSI_TOTAL_TICKER]
-        series = series / float(series.iloc[0]) * 100.0
+        # mock：用 ^HSI 模擬價再乘固定 +4% 年化股息累進，令總回報代理與價格指數具合理差距
+        base = _simulate_close([HSI_TICKER], start=HSI_START, end=TEST_END, seed=42)[HSI_TICKER]
+        div_factor = 1.04 ** (np.arange(len(base)) / TRADING_DAYS)
+        series = (base / float(base.iloc[0]) * 100.0) * div_factor
         series.name = "HSI_TOTAL"
         source = "mock"
     else:
@@ -1040,16 +1121,19 @@ def download_hsi_total_json(path, force_mock: bool = False) -> pd.Series:
 
 
 def load_hsi_total_prices(data_dir: str = "data") -> pd.Series:
-    """讀恆指總回報代理（2800.HK）；冇檔就即時下載。"""
+    """讀恆指總回報代理（2800.HK）；冇檔或損毀就即時下載。"""
     from pathlib import Path as _Path
 
     path = _Path(data_dir) / HSI_TOTAL_FILE
     if path.exists():
-        frame = prices_from_json(path.read_text(encoding="utf-8"))
-        if not frame.empty:
-            series = frame.iloc[:, 0].astype(float)
-            series.name = "HSI_TOTAL"
-            return series.sort_index()
+        try:
+            frame = prices_from_json(path.read_text(encoding="utf-8"))
+            if not frame.empty:
+                series = frame.iloc[:, 0].astype(float)
+                series.name = "HSI_TOTAL"
+                return series.sort_index()
+        except (ValueError, KeyError, OSError):
+            pass
     return fetch_hsi_total_prices()
 
 
@@ -1110,9 +1194,11 @@ def clean_volume(volume: pd.DataFrame, tickers: Sequence[str]) -> pd.DataFrame:
     df = df.loc[:, keep]
     df = df.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan)
     df.index = pd.to_datetime(df.index)
+    if getattr(df.index, "tz", None) is not None:
+        df.index = df.index.tz_convert("Asia/Hong_Kong").tz_localize(None)
     df = df[~df.index.duplicated(keep="last")].sort_index()
     df.index.name = "Date"
-    return df.ffill().fillna(0.0).astype(float)
+    return df.clip(lower=0.0).fillna(0.0).astype(float)
 
 
 def fetch_volume(
@@ -1185,9 +1271,12 @@ def load_locked_volume(force_mock: bool = False, data_dir: str = "data") -> pd.D
 
     volume_path = _Path(data_dir) / VOLUME_FILE
     if volume_path.exists():
-        frame = load_prices_json(volume_path)
-        if not frame.empty:
-            return frame.reindex(columns=[t for t in TICKERS if t in frame.columns])
+        try:
+            frame = load_prices_json(volume_path)
+            if not frame.empty:
+                return frame.reindex(columns=[t for t in TICKERS if t in frame.columns])
+        except (ValueError, KeyError, OSError):
+            pass  # 壞檔則重新下載或回傳空矩陣
     try:
         return download_volume_json(VOLUME_START, VOLUME_END, volume_path, force_mock=False)
     except Exception:  # noqa: BLE001 - 冇成交量仍然可以行（量能過濾自動關閉）
@@ -1223,14 +1312,18 @@ def load_test_hourly_prices(force_mock: bool = False, data_dir: str = "data") ->
             print(f"[WARN] {hourly_path} 係模擬數據（source={source}），自動重新下載真實小時線…",
                   file=_sys.stderr)
             return download_hourly_prices_json(TEST_START, TEST_END, hourly_path, force_mock=False)
-        prices = load_prices_json(hourly_path)
-        return MarketData(
-            prices=prices, source="json-1h",
-            start=prices.index[0].strftime("%Y-%m-%d %H:%M") if len(prices) else "",
-            end=prices.index[-1].strftime("%Y-%m-%d %H:%M") if len(prices) else "",
-            messages=[f"小時線數據來自 {hourly_path}，由 download_data.py 用 yfinance (1h) 下載 "
-                      f"({TEST_START} → {TEST_END})，訓練繼續用日線。"],
-        )
+        try:
+            prices = load_prices_json(hourly_path)
+            if not prices.empty:
+                return MarketData(
+                    prices=prices, source="json-1h",
+                    start=prices.index[0].strftime("%Y-%m-%d %H:%M"),
+                    end=prices.index[-1].strftime("%Y-%m-%d %H:%M"),
+                    messages=[f"小時線數據來自 {hourly_path}，由 download_data.py 用 yfinance (1h) 下載 "
+                              f"({TEST_START} → {TEST_END})，訓練繼續用日線。"],
+                )
+        except (ValueError, KeyError, OSError):
+            pass  # 壞檔則重新下載
     return download_hourly_prices_json(TEST_START, TEST_END, hourly_path, force_mock=False)
 
 
@@ -1280,12 +1373,21 @@ def max_drawdown(prices: pd.Series) -> float:
 
 def summary_table(prices: pd.DataFrame, risk_free: float = RISK_FREE_RATE) -> pd.DataFrame:
     """年化收益／波動／Sharpe／累計收益／最大回撤的匯總表（每行一隻股票）。"""
+    cols = [
+        "名稱", "年化平均收益", "年化波動", f"Sharpe (rf={risk_free:.0%})",
+        "樣本內累計收益", "樣本內 CAGR", "樣本內最大回撤",
+    ]
+    if prices.empty:
+        return pd.DataFrame(columns=cols, index=pd.Index([], name="股票代碼"))
     returns = daily_returns(prices)
     ann_ret = annualized_mean_returns(returns)
     ann_vol = annualized_volatility(returns)
     total_ret = prices.iloc[-1] / prices.iloc[0] - 1.0
-    years = max(len(returns) / TRADING_DAYS, 1e-9)
-    cagr = (prices.iloc[-1] / prices.iloc[0]) ** (1.0 / years) - 1.0
+    if len(returns) > 0:
+        years = len(returns) / TRADING_DAYS
+        cagr = (prices.iloc[-1] / prices.iloc[0]) ** (1.0 / years) - 1.0
+    else:
+        cagr = pd.Series(np.nan, index=prices.columns)
     mdd = prices.apply(max_drawdown)
     sharpe = (ann_ret - risk_free) / ann_vol.replace(0.0, np.nan)
 

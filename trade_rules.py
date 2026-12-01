@@ -177,7 +177,34 @@ def _breakout_buy_mask(
     return mask
 
 
-def boll_action(close: pd.Series, volume: "pd.Series | None" = None) -> pd.Series:
+def _is_intraday_index(index: pd.Index) -> bool:
+    """Return True if a DatetimeIndex has any non-midnight timestamps."""
+    return isinstance(index, pd.DatetimeIndex) and len(index) > 0 and bool(
+        ((index.hour != 0) | (index.minute != 0)).any()
+    )
+
+
+def _to_daily_prices_and_volume(
+    prices: pd.DataFrame,
+    volume: Optional[pd.DataFrame] = None,
+) -> tuple[pd.DataFrame, Optional[pd.DataFrame]]:
+    """Resample intraday prices (and intraday volume if applicable) to daily closes without zero-filling missing dates."""
+    daily = prices.resample("D").last().dropna(how="all") if _is_intraday_index(prices.index) else prices
+    volume_daily: Optional[pd.DataFrame] = None
+    if volume is not None and not volume.empty:
+        volume_daily = volume.reindex(columns=daily.columns)
+        if _is_intraday_index(volume_daily.index):
+            volume_daily = volume_daily.resample("D").sum(min_count=1).reindex(daily.index)
+        else:
+            volume_daily = volume_daily.reindex(daily.index)
+    return daily, volume_daily
+
+
+def boll_action(
+    close: pd.Series,
+    volume: "pd.Series | None" = None,
+    ind: "pd.DataFrame | None" = None,
+) -> pd.Series:
     """BOLL 規則：每隻股票每日一個動作（BUY / SELL / ADD / HOLD）。
 
     按收市價最後落喺邊個區域 + 穿越邊條線嚟定，唔會有衝突：
@@ -186,10 +213,10 @@ def boll_action(close: pd.Series, volume: "pd.Series | None" = None) -> pd.Serie
     - 下軌 <= 收市價 < 中線（穿越中線向下）→ SELL（3.4）
     - 中線 < 收市價 <= 上軌（穿越中線向上）→ ADD（3.3）
     """
-    ind = compute_trade_indicators(close)
+    if ind is None:
+        ind = compute_trade_indicators(close)
     out = pd.Series(HOLD, index=close.index, dtype=object)
     close = close.astype(float)
-    upper = ind["BOLL_upper"]
     mid = ind["BOLL_mid"]
     lower = ind["BOLL_lower"]
     # 突破買入：穿越上軌 + MACD 低位金叉確認 + 量能確認（volume=None 時跳過量能條件）
@@ -209,11 +236,19 @@ def boll_action(close: pd.Series, volume: "pd.Series | None" = None) -> pd.Serie
     return out
 
 
-def _granville_rules(close: pd.Series, ma_period: int) -> list[tuple[pd.Series, str, str]]:
+def _granville_rules(
+    close: pd.Series,
+    ma_period: int,
+    ind: "pd.DataFrame | None" = None,
+) -> list[tuple[pd.Series, str, str]]:
     """共用葛蘭碧條件、動作及名稱，按低至高優先次序排列。"""
-    ind = compute_trade_indicators(close)
+    if ind is None:
+        ind = compute_trade_indicators(close)
     close = close.astype(float)
-    ma = ind[f"MA{ma_period}"]
+    ma_col = f"MA{ma_period}"
+    ma = ind[ma_col] if ma_col in ind.columns else close.rolling(ma_period).mean()
+    ma_safe = ma.replace(0.0, np.nan)
+    ma_prev_safe = ma_safe.shift(1)
     slope = ma.diff(MA_SLOPE_LOOKBACK)
     # --- 買入 ---
     # G3.1 + G3.2：收市價由下向上穿越 MA，而且 MA 唔係下跌緊（走平或上升）
@@ -221,7 +256,7 @@ def _granville_rules(close: pd.Series, ma_period: int) -> list[tuple[pd.Series, 
     buy_cross = cross_up_ma & (slope >= 0)
     # G3.3：收市價喺 MA 上面，貼近 MA（1% 內）守得住，之後再升 → 加碼
     # （冇日內低位數據，用收市價貼近 MA 做近似）
-    near_ma = (close - ma).abs() / ma < NEAR_MA_THRESHOLD
+    near_ma = (close - ma).abs() / ma_safe < NEAR_MA_THRESHOLD
     add_bounce = (
         (close.shift(1) > ma.shift(1))
         & near_ma.shift(1, fill_value=False)
@@ -229,7 +264,7 @@ def _granville_rules(close: pd.Series, ma_period: int) -> list[tuple[pd.Series, 
         & (close > ma)
     )
     # G3.4：收市價遠低於 MA（乖離 > 5%）→ 買入（預期彈返去）
-    deviation = (ma - close) / ma
+    deviation = (ma - close) / ma_safe
     buy_oversold = deviation > DEVIATION_THRESHOLD
     # --- 賣出 ---
     # G3.5 + G3.6：收市價由上向下穿越 MA，而且 MA 唔係上升緊（走平或下跌）
@@ -242,22 +277,27 @@ def _granville_rules(close: pd.Series, ma_period: int) -> list[tuple[pd.Series, 
         (close.shift(2) < close.shift(1))
         & (close < close.shift(1))
         & (close.shift(1) < ma.shift(1))
-        & ((ma.shift(1) - close.shift(1)) / ma.shift(1) < 0.02)
+        & ((ma.shift(1) - close.shift(1)) / ma_prev_safe < 0.02)
         & (close < ma)
     )
     # G3.8：收市價遠高於 MA（乖離 > 5%）→ 賣出（預期跌返去）
-    sell_overbought = ((close - ma) / ma) > DEVIATION_THRESHOLD
+    sell_overbought = ((close - ma) / ma_safe) > DEVIATION_THRESHOLD
+    # 優先次序（低 → 高）：G3.4 超賣 < G3.3 加碼 < G3.8 超買 < G3.7 失敗反彈 < G3.1/3.2 升穿 < G3.5/3.6 跌穿
     return [
         (buy_oversold, BUY, f"遠低於 MA{ma_period}"),
         (add_bounce, ADD, f"貼近 MA{ma_period} 回升"),
-        (buy_cross, BUY, f"上穿 MA{ma_period}"),
         (sell_overbought, SELL, f"遠高於 MA{ma_period}"),
         (failed_rally, SELL, f"升唔到 MA{ma_period}"),
+        (buy_cross, BUY, f"上穿 MA{ma_period}"),
         (sell_cross, SELL, f"跌穿 MA{ma_period}"),
     ]
 
 
-def granville_action(close: pd.Series, ma_period: int = GRANVILLE_MA) -> pd.Series:
+def granville_action(
+    close: pd.Series,
+    ma_period: int = GRANVILLE_MA,
+    ind: "pd.DataFrame | None" = None,
+) -> pd.Series:
     """葛蘭碧八大法則：每隻股票每日一個動作（BUY / SELL / ADD / HOLD）。
 
     參考線用 MA{ma_period}（預設 MA20，佢就係 BOLL 中線）。MA 斜率用 5 日變化。
@@ -268,12 +308,16 @@ def granville_action(close: pd.Series, ma_period: int = GRANVILLE_MA) -> pd.Seri
     G3.4 買入只適用於已經喺 MA 下面、再跌遠嗰啲日子（等反彈）。
     """
     out = pd.Series(HOLD, index=close.index, dtype=object)
-    for mask, action, _ in _granville_rules(close, ma_period):
+    for mask, action, _ in _granville_rules(close, ma_period, ind=ind):
         out = out.where(~mask, action)
     return out
 
 
-def granville_multi_ma_action(close: pd.Series) -> pd.Series:
+def granville_multi_ma_action(
+    close: pd.Series,
+    ind: "pd.DataFrame | None" = None,
+    per_ma: "dict[int, pd.Series] | None" = None,
+) -> pd.Series:
     """葛蘭碧八大法則（多條 MA 版）：MA5、MA10、MA20、MA60、MA120、MA250
     各自用同一套規則出一個動作，再用多數票合併。
 
@@ -285,7 +329,10 @@ def granville_multi_ma_action(close: pd.Series) -> pd.Series:
     短線 MA（MA5/MA10）反應快但易假突破，長線 MA（MA120/MA250）反應慢但穩陣，
     多數票可以互相抵消單一 MA 嘅假訊號。
     """
-    per_ma = {p: granville_action(close, ma_period=p) for p in MA_PERIODS}
+    if per_ma is None:
+        if ind is None:
+            ind = compute_trade_indicators(close)
+        per_ma = {p: granville_action(close, ma_period=p, ind=ind) for p in MA_PERIODS}
     frame = pd.DataFrame(per_ma, index=close.index)
     buy_votes = (frame == BUY).sum(axis=1) + (frame == ADD).sum(axis=1)
     sell_votes = (frame == SELL).sum(axis=1)
@@ -301,10 +348,14 @@ def granville_multi_ma_action(close: pd.Series) -> pd.Series:
     return out
 
 
-def _granville_rule_names(close: pd.Series, ma_period: int = GRANVILLE_MA) -> pd.Series:
+def _granville_rule_names(
+    close: pd.Series,
+    ma_period: int = GRANVILLE_MA,
+    ind: "pd.DataFrame | None" = None,
+) -> pd.Series:
     """以交易動作共用的條件及優先次序產生葛蘭碧原因文字。"""
     out = pd.Series("", index=close.index, dtype=object)
-    for mask, _, name in _granville_rules(close, ma_period):
+    for mask, _, name in _granville_rules(close, ma_period, ind=ind):
         out = out.where(~mask, name)
     return out
 
@@ -335,6 +386,7 @@ def stock_trade_action(
     close: pd.Series,
     volume: "pd.Series | None" = None,
     mode: "pd.Series | None" = None,
+    ind: "pd.DataFrame | None" = None,
 ) -> pd.Series:
     """一隻股票每日嘅最終買賣動作（BOLL + 葛蘭碧合併 + 市場狀態路由）。
 
@@ -345,8 +397,8 @@ def stock_trade_action(
     close : pd.Series
         收市價。
     volume : pd.Series, optional
-        成交量。提供嘅話，BOLL 突破上軌要做量能確認（當日量 > 20 日均量）；
-        唔提供就唔做量能過濾（舊行為）。
+        成交量。提供嘅話，BOLL 突破上軌要做量能確認（當日量 > 20 日均量），通過先升格 STRONG_BUY；
+        唔提供就唔做量能過濾，突破買入維持普通 BUY。
     mode : pd.Series, optional
         每日市場模式（bull / bear / range，由 `regime.panel_modes` 出）。
         提供嘅話會做 **市場狀態路由**：
@@ -357,10 +409,12 @@ def stock_trade_action(
 
     回傳值：BUY / STRONG_BUY / SELL / ADD / HOLD
     """
-    ind = compute_trade_indicators(close)
-    boll = boll_action(close, volume=volume)
-    granville = granville_multi_ma_action(close)
+    if ind is None:
+        ind = compute_trade_indicators(close)
+    boll = boll_action(close, volume=volume, ind=ind)
+    granville = granville_multi_ma_action(close, ind=ind)
     breakout_buy = _breakout_buy_mask(close, ind, volume)
+    vol_checked = _volume_confirmed(volume, close.index) is not None
 
     combined = combine_actions(boll, granville)
 
@@ -370,8 +424,8 @@ def stock_trade_action(
         is_range = (mode_series == "range").fillna(False)
         combined = combined.where(~is_range, boll)
 
-    # 強買優先：BOLL 突破上軌 + MACD 低位金叉 + 量能確認，壓過葛蘭碧賣出（包括 G3.8）。
-    combined = combined.where(~breakout_buy, STRONG_BUY)
+    # 突破買入優先，壓過葛蘭碧賣出（包括 G3.8）；有量能確認先升格為 STRONG_BUY，冇成交量維持普通 BUY。
+    combined = combined.where(~breakout_buy, STRONG_BUY if vol_checked else BUY)
     return combined
 
 
@@ -410,20 +464,7 @@ def panel_trade_actions(
     """
     if prices.empty:
         return pd.DataFrame(index=prices.index, columns=prices.columns)
-    # 小時線 → 日線收市價
-    daily = prices
-    if len(prices.index) and ((prices.index.hour != 0) | (prices.index.minute != 0)).any():
-        daily = prices.resample("D").last().dropna(how="all")
-
-    # 成交量對齊到日線日期（小時線情境下取當日總量；日線情境下直接對齊）
-    volume_daily: Optional[pd.DataFrame] = None
-    if volume is not None and not volume.empty:
-        volume_daily = volume.reindex(columns=daily.columns)
-        if len(prices.index) and ((prices.index.hour != 0) | (prices.index.minute != 0)).any():
-            volume_daily = volume_daily.resample("D").sum().reindex(daily.index).fillna(0.0)
-        else:
-            volume_daily = volume_daily.reindex(daily.index).ffill()
-
+    daily, volume_daily = _to_daily_prices_and_volume(prices, volume)
     modes = rg.panel_modes(daily) if regime_gate else None
 
     actions = pd.DataFrame(
@@ -455,8 +496,9 @@ def _stock_trade_reason(
     （幾票買入 vs 幾票賣出，邊條 MA 上穿／跌穿，例如「上穿 MA250」）。
     最終動作本身用返 stock_trade_action 計（保證原因對得上動作），
     呢度只係將觸發嗰條規則翻譯做文字。"""
-    # 最終動作（用返同一組函數，保證原因對得上動作）
-    final = stock_trade_action(close, volume=volume, mode=mode)
+    ind = compute_trade_indicators(close)
+    # 最終動作（用返同一組函數 + 共用 ind，保證原因對得上動作又唔重複計指標）
+    final = stock_trade_action(close, volume=volume, mode=mode, ind=ind)
     mode_s = pd.Series(mode).reindex(close.index).ffill() if mode is not None else None
     if regime_gate and mode_s is not None:
         final = final.where(~((mode_s == "bull") & (final == SELL)), HOLD)
@@ -467,7 +509,6 @@ def _stock_trade_reason(
     )
 
     # --- BOLL 子規則原因（優先次序同 boll_action 一致：突破 > 超賣 > 加碼 > 賣出）---
-    ind = compute_trade_indicators(close)
     close_f = close.astype(float)
     breakout = _breakout_buy_mask(close_f, ind, volume)
     oversold = _cross_down(close_f, ind["BOLL_lower"])
@@ -485,51 +526,57 @@ def _stock_trade_reason(
     )
     boll_reason = boll_reason.where(~breakout, _breakout_txt)
 
-    # --- 葛蘭碧投票原因（邊條 MA 點樣投票）---
-    per_ma_act = {p: granville_action(close, ma_period=p) for p in MA_PERIODS}
-    per_ma_name = {p: _granville_rule_names(close, ma_period=p) for p in MA_PERIODS}
-    frame = pd.DataFrame(per_ma_act, index=close.index)
-    buy_votes = (frame == BUY).sum(axis=1) + (frame == ADD).sum(axis=1)
-    sell_votes = (frame == SELL).sum(axis=1)
-    gran_act = granville_multi_ma_action(close)
-    gran_reason = pd.Series("", index=close.index, dtype=object)
-    for dt in close.index:
-        ga = gran_act.loc[dt]
-        if ga == HOLD:
-            continue
-        bv = int(buy_votes.loc[dt])
-        sv = int(sell_votes.loc[dt])
-        buy_parts = [
-            per_ma_name[p].loc[dt]
-            for p in MA_PERIODS
-            if per_ma_act[p].loc[dt] in (BUY, ADD) and per_ma_name[p].loc[dt]
-        ]
-        sell_parts = [
-            per_ma_name[p].loc[dt]
-            for p in MA_PERIODS
-            if per_ma_act[p].loc[dt] == SELL and per_ma_name[p].loc[dt]
-        ]
-        if ga in (BUY, ADD):
-            gran_reason.loc[dt] = f"葛蘭碧 {bv} 票買入 vs {sv} 票賣出（{'、'.join(buy_parts)}）"
-        elif ga == SELL:
-            gran_reason.loc[dt] = f"葛蘭碧 {sv} 票賣出 vs {bv} 票買入（{'、'.join(sell_parts)}）"
+    # --- 葛蘭碧投票原因（一次計晒每條 MA 嘅動作同規則名，用 NumPy 陣列組裝避免 .loc 迴圈）---
+    per_ma_act: dict[int, pd.Series] = {}
+    per_ma_name: dict[int, pd.Series] = {}
+    for p in MA_PERIODS:
+        act_s = pd.Series(HOLD, index=close.index, dtype=object)
+        name_s = pd.Series("", index=close.index, dtype=object)
+        for mask, action, name in _granville_rules(close, p, ind=ind):
+            act_s = act_s.where(~mask, action)
+            name_s = name_s.where(~mask, name)
+        per_ma_act[p] = act_s
+        per_ma_name[p] = name_s
 
-    # --- 組裝：STRONG_BUY 只講 BOLL 突破（佢壓過一切）；
-    # 其餘按最終動作方向，將 BOLL＋葛蘭碧非空嘅原因合併；
-    # range 模式只講 BOLL（葛蘭碧被忽略）。HOLD 唔使解釋。---
-    out = pd.Series("", index=close.index, dtype=object)
-    for dt in close.index:
-        f = final.loc[dt]
+    frame = pd.DataFrame(per_ma_act, index=close.index)
+    buy_votes_arr = ((frame == BUY).sum(axis=1) + (frame == ADD).sum(axis=1)).to_numpy()
+    sell_votes_arr = (frame == SELL).sum(axis=1).to_numpy()
+    gran_act_arr = granville_multi_ma_action(close, ind=ind, per_ma=per_ma_act).to_numpy()
+    per_ma_act_arr = {p: per_ma_act[p].to_numpy() for p in MA_PERIODS}
+    per_ma_name_arr = {p: per_ma_name[p].to_numpy() for p in MA_PERIODS}
+
+    final_arr = final.to_numpy()
+    boll_reason_arr = boll_reason.to_numpy()
+    is_range_arr = is_range.to_numpy(dtype=bool)
+    out_arr = [""] * len(close.index)
+
+    for i, f in enumerate(final_arr):
         if f == HOLD:
             continue
         if f == STRONG_BUY:
-            out.loc[dt] = boll_reason.loc[dt]
+            out_arr[i] = boll_reason_arr[i]
             continue
-        parts = [boll_reason.loc[dt]]
-        if not bool(is_range.loc[dt]):
-            parts.append(gran_reason.loc[dt])
-        out.loc[dt] = "；".join(p for p in parts if p)
-    return out
+        br = boll_reason_arr[i]
+        gr = ""
+        if not is_range_arr[i]:
+            ga = gran_act_arr[i]
+            if ga in (BUY, ADD):
+                parts = [
+                    per_ma_name_arr[p][i]
+                    for p in MA_PERIODS
+                    if per_ma_act_arr[p][i] in (BUY, ADD) and per_ma_name_arr[p][i]
+                ]
+                gr = f"葛蘭碧 {int(buy_votes_arr[i])} 票買入 vs {int(sell_votes_arr[i])} 票賣出（{'、'.join(parts)}）"
+            elif ga == SELL:
+                parts = [
+                    per_ma_name_arr[p][i]
+                    for p in MA_PERIODS
+                    if per_ma_act_arr[p][i] == SELL and per_ma_name_arr[p][i]
+                ]
+                gr = f"葛蘭碧 {int(sell_votes_arr[i])} 票賣出 vs {int(buy_votes_arr[i])} 票買入（{'、'.join(parts)}）"
+        out_arr[i] = f"{br}；{gr}" if (br and gr) else (br or gr)
+
+    return pd.Series(out_arr, index=close.index, dtype=object)
 
 
 def panel_trade_reasons(
@@ -546,18 +593,7 @@ def panel_trade_reasons(
     app.py 會將原因同 actions 一齊 shift(1)，先至對得上交易日。"""
     if prices.empty:
         return pd.DataFrame(index=prices.index, columns=prices.columns)
-    daily = prices
-    if len(prices.index) and ((prices.index.hour != 0) | (prices.index.minute != 0)).any():
-        daily = prices.resample("D").last().dropna(how="all")
-
-    volume_daily: Optional[pd.DataFrame] = None
-    if volume is not None and not volume.empty:
-        volume_daily = volume.reindex(columns=daily.columns)
-        if len(prices.index) and ((prices.index.hour != 0) | (prices.index.minute != 0)).any():
-            volume_daily = volume_daily.resample("D").sum().reindex(daily.index).fillna(0.0)
-        else:
-            volume_daily = volume_daily.reindex(daily.index).ffill()
-
+    daily, volume_daily = _to_daily_prices_and_volume(prices, volume)
     modes = rg.panel_modes(daily) if regime_gate else None
 
     reasons = pd.DataFrame(
@@ -584,6 +620,8 @@ def execution_actions(actions: pd.DataFrame, lag: int = 1) -> pd.DataFrame:
 
     回傳：同 index 的動作表，前 lag 行填 HOLD。
     """
+    if lag < 0:
+        raise ValueError(f"lag 必須 >= 0，不可使用負數造成 look-ahead bias：{lag}")
     if actions.empty:
         return actions
     return actions.shift(lag).fillna(HOLD)
@@ -596,31 +634,44 @@ def latest_trade_rules(
 ) -> pd.DataFrame:
     """儀表板用：每隻股票最新一日嘅 BOLL 動作、葛蘭碧動作（多條 MA 各自出訊號＋合併結果）、
     趨勢模式、最終動作（已套用市場狀態路由）、收市價、位置。"""
+    if prices.empty:
+        return pd.DataFrame()
+    daily, volume_daily = _to_daily_prices_and_volume(prices, volume)
     rows = []
-    modes_all = rg.panel_modes(prices) if not prices.empty else pd.DataFrame()
-    modes = modes_all.iloc[-1] if not modes_all.empty else pd.Series(dtype=object)
-    for ticker in prices.columns:
-        close = prices[ticker].dropna()
+    modes_all = rg.panel_modes(daily) if not daily.empty else pd.DataFrame()
+    for ticker in daily.columns:
+        close = daily[ticker].dropna()
         if close.empty:
             continue
         ind = compute_trade_indicators(close)
         last = ind.iloc[-1]
-        vol_series = None
-        if volume is not None and not volume.empty and ticker in volume.columns:
-            vol_series = volume[ticker].reindex(close.index).ffill()
-        mode = str(modes.get(ticker, "range")) if regime_gate else None
         last_index = close.index[-1]
-        mode_series = (
-            modes_all[ticker].reindex(close.index).ffill()
-            if (regime_gate and ticker in modes_all.columns)
+        vol_series = (
+            volume_daily[ticker].reindex(close.index)
+            if (volume_daily is not None and ticker in volume_daily.columns)
             else None
         )
-        b = boll_action(close, volume=vol_series).loc[last_index]
-        g = granville_multi_ma_action(close).loc[last_index]
-        final = stock_trade_action(close, volume=vol_series, mode=mode_series).loc[last_index]
-        if regime_gate and mode == "bull" and final == SELL:
+        mode_series = (
+            modes_all[ticker].reindex(close.index).ffill()
+            if (not modes_all.empty and ticker in modes_all.columns)
+            else None
+        )
+        mode_at_last = (
+            str(mode_series.loc[last_index])
+            if (mode_series is not None and pd.notna(mode_series.loc[last_index]))
+            else "range"
+        )
+        per_ma_series = {p: granville_action(close, ma_period=p, ind=ind) for p in MA_PERIODS}
+        b = boll_action(close, volume=vol_series, ind=ind).loc[last_index]
+        g = granville_multi_ma_action(close, ind=ind, per_ma=per_ma_series).loc[last_index]
+        final = stock_trade_action(
+            close,
+            volume=vol_series,
+            mode=mode_series if regime_gate else None,
+            ind=ind,
+        ).loc[last_index]
+        if regime_gate and mode_at_last == "bull" and final == SELL:
             final = HOLD
-        per_ma = {p: granville_action(close, ma_period=p).loc[last_index] for p in MA_PERIODS}
         row = {
             "ticker": ticker,
             "close": float(last["close"]),
@@ -633,10 +684,10 @@ def latest_trade_rules(
             "DEA": float(last["DEA"]),
             "BOLL": b,
             "Granville": g,
-            "模式": str(modes.get(ticker, "range")),
+            "模式": mode_at_last,
             "動作": final,
         }
         for p in MA_PERIODS:
-            row[f"MA{p}訊號"] = per_ma[p]
+            row[f"MA{p}訊號"] = per_ma_series[p].loc[last_index]
         rows.append(row)
     return pd.DataFrame(rows)

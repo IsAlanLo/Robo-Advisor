@@ -2,13 +2,13 @@
 # Install with: pip install -r requirements.txt
 # Recommended: python -m venv .venv && .venv\Scripts\activate (Windows)
 #               or source .venv/bin/activate (macOS / Linux)
-# 實測環境（2026-11-20）：Python 3.10.0 + streamlit 1.65.0 / pandas 2.3.3 /
-# numpy 2.2.6 / scipy 1.15.3 / scikit-learn 1.7.2 / matplotlib 3.10.9 / plotly 6.9.0。
+# 實測環境（2026-12-01）：Python 3.12 + streamlit 1.67.0 / pandas 3.1.2 /
+# numpy 2.5.5 / scipy 1.18.1 / scikit-learn 1.9.1 / matplotlib 3.11.2 / plotly 6.9.0 / openai 1.109.1。
 # 下限唔可以寫 1.32：app.py 用咗 st.navigation / st.Page(visibility=) /
 # st.container(horizontal_alignment=) / st.form_submit_button(icon=)，1.32 冇呢啲 API，
 # 照 requirements 裝完會即刻 AttributeError。
 # yfinance is used for daily and hourly market data. futu-api and OpenD are not required.
-# Python 3.11-3.12 is recommended.
+# Python 3.11–3.12 is recommended.
 
 streamlit>=1.65,<2
 yfinance>=0.2.40,<2  # Yahoo Finance data; hourly prices are adjusted with daily prices
@@ -19,3 +19,4 @@ scipy>=1.10,<2
 scikit-learn>=1.3,<2
 plotly>=5.0,<7  # Interactive candlestick charts via st.plotly_chart
 openai>=1.0,<2  # Trade-explainer chatbot (Qwen via DashScope OpenAI-compatible endpoint)
+httpx>=0.25,<1  # Proxy-bypass fallback client for Qwen API in corporate/campus networks

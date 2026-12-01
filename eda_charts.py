@@ -139,15 +139,18 @@ def correlation_heatmap(
     for i in range(len(labels)):
         for j in range(len(labels)):
             value = float(values[i, j])
-            ax.text(
-                j,
-                i,
-                f"{value:.2f}",
-                ha="center",
-                va="center",
-                fontsize=7,
-                color="white" if abs(value) > 0.62 else "black",
-            )
+            if np.isnan(value):
+                ax.text(j, i, "—", ha="center", va="center", fontsize=7, color=plt.rcParams["text.color"])
+            else:
+                ax.text(
+                    j,
+                    i,
+                    f"{value:.2f}",
+                    ha="center",
+                    va="center",
+                    fontsize=7,
+                    color="white" if abs(value) > 0.62 else "black",
+                )
 
     ax.set_title("Correlation of daily returns" + _simulated_suffix(simulated), fontsize=11)
     cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.03)
@@ -162,12 +165,19 @@ def return_distribution_chart(
     figsize: tuple[float, float] = (11.5, 3.6),
 ) -> plt.Figure:
     """附加：所有股票的日收益率分佈（檢查厚尾／極端值）。"""
+    import inspect
+
     fig, ax = plt.subplots(figsize=figsize, dpi=120)
+    orient_kw = (
+        {"orientation": "horizontal"}
+        if "orientation" in inspect.signature(ax.boxplot).parameters
+        else {"vert": False}
+    )
     ax.boxplot(
         [returns[col].dropna().values * 100.0 for col in returns.columns],
-        vert=False,
         showfliers=True,
         flierprops=dict(marker="o", markersize=2.5, alpha=0.5),
+        **orient_kw,
     )
     ax.set_yticklabels(list(returns.columns), fontsize=8)
     ax.set_xlabel("Daily simple return (%)")
@@ -181,59 +191,43 @@ def return_distribution_chart(
 # K 線圖（plotly，互動式，似富途牛牛）
 # ---------------------------------------------------------------------------
 _MA_COLORS = {
-    "MA5": "#f9d423", "MA10": "#ff6b9d", "MA20": "#26a69a", "MA30": "#ab47bc",
+    "MA5": "#d99b00", "MA10": "#ff6b9d", "MA20": "#26a69a", "MA30": "#ab47bc",
     "MA60": "#42a5f5", "MA120": "#ef5350", "MA250": "#8d6e63",
 }
 _MA_PERIODS = {"MA5": 5, "MA10": 10, "MA20": 20, "MA30": 30, "MA60": 60, "MA120": 120, "MA250": 250}
 
 
+def _naive_or_tz_to_hkt(ts: pd.Timestamp) -> pd.Timestamp:
+    """把交易時間戳統一轉成 naive HKT：
+    - 帶時區：tz_convert('Asia/Hong_Kong').tz_localize(None)
+    - naive 且落喺 01:00–08:30（yfinance 1h 嘅 UTC 港股時段）：加 8 小時
+    - naive 且已經係 09:00–16:30（mock／本地 HKT 小時線）：唔重複加 8 小時。"""
+    if getattr(ts, "tz", None) is not None:
+        return ts.tz_convert("Asia/Hong_Kong").tz_localize(None)
+    if (ts.hour != 0 or ts.minute != 0) and ts.hour < 9:
+        return ts + pd.Timedelta(hours=8)
+    return ts
+
+
 def _trade_label_date(trade_date, is_hourly: bool) -> str:
-    """K 線 tooltip 入面交易嗰行嘅日期文字。
-    日K（或更粗）：只顯示日期（2026-11-12 用家要求，每日再平衡唔需要鐘數）。
-    小時K：顯示日期＋鐘數，而且要轉返 HKT——交易記錄嘅時間戳係 UTC（yfinance
-    小時線 index：01:30 UTC = 09:30 HKT），但 K 線蠟燭係 HKT（data_utils 轉咗），
-    唔轉嘅話 09:30 買入會顯示做 01:30，令人誤會係凌晨。"""
+    """K 線 tooltip 入面交易嗰行嘅日期文字（日K 只顯示日期，小時K 顯示 HKT）。"""
     import pandas as pd
 
     ts = pd.to_datetime(trade_date)
     if not is_hourly:
         return ts.strftime("%Y-%m-%d")
-    if getattr(ts, "tz", None) is not None:
-        ts = ts.tz_convert("Asia/Hong_Kong").tz_localize(None)
-    else:
-        ts = ts + pd.Timedelta(hours=8)  # UTC -> HKT
-    return ts.strftime("%Y-%m-%d %H:%M")
+    return _naive_or_tz_to_hkt(ts).strftime("%Y-%m-%d %H:%M")
 
 
 def _period_candle_index(resampled_index, trade_date):
-    """搵出 trade_date 屬於邊支週期蠟燭（日K = 當日，月K = 當月最後一支，年K = 當年最後一支）。
-
-    Bug 修正 (2026-11-11)：trade 嘅時間戳帶住鐘數（例如 2025-04-07 15:30），
-    而蠟燭 index 係午夜 00:00。直接用帶鐘數嘅時間去 searchsorted，會排喺當日
-    00:00 之後，結果成支 marker 移後一日（4 月 7 號買入畫咗喺 4 月 8 號支蠟燭）。
-    所以先將 trade 時間 normalize 返做當日 00:00，再搵第一支 >= 嗰日嘅蠟燭：
-    日K 係返當日，月K／季K／年K 係嗰段期嘅最後一支，周K 係嗰個星期嘅星期五。
-
-    小時K (2026-11-11 新增，2026-11-12 改)：搵返真正成交嗰支蠟燭，唔係一律嗰日最後一枝。
-    交易記錄嘅時間戳係 UTC（yfinance 小時線 index：01:30 UTC = 09:30 HKT），
-    而蠟燭 index 係 HKT（data_utils 轉咗），所以先將 trade 時間轉返 HKT 再對。
-    每日再平衡嗰陣交易係喺收市嗰支（15:30），每小時再平衡嗰陣係喺嗰日第一枝（09:30）——
-    之前一律放喺收市嗰支，marker 位置同 tooltip 嘅時間對唔上。搵唔到嗰支
-    （例如 OHLC 缺咗）就退返去嗰日最後一枝。
-    """
+    """搵出 trade_date 屬於邊支週期蠟燭（日K = 當日，月K = 當月最後一支，年K = 當年最後一支）。"""
     import pandas as pd
 
     ts = pd.to_datetime(trade_date)
-    # 交易記錄嘅時間戳係 UTC（naive）；帶時區嘅話先轉做 HKT。
-    if getattr(ts, "tz", None) is not None:
-        ts = ts.tz_convert("Asia/Hong_Kong").tz_localize(None)
-        ts_is_hkt = True
-    else:
-        ts_is_hkt = False
     idx = pd.to_datetime(resampled_index)
-    # 小時K：index 帶鐘數，搵返真正成交嗰支蠟燭
+    # 小時K：index 帶鐘數，搵返真正成交嗰支蠟燭（統一用 HKT 對齊，唔會雙重加 8 小時）
     if len(idx) and ((idx.hour != 0) | (idx.minute != 0)).any():
-        ts_bar = ts if ts_is_hkt else ts + pd.Timedelta(hours=8)  # UTC -> HKT
+        ts_bar = _naive_or_tz_to_hkt(ts)
         if ts_bar in idx:
             return ts_bar
         same_day = idx[idx.date == ts_bar.date()]
@@ -321,7 +315,8 @@ def kline_animated(
 
     import plotly.graph_objects as go
 
-    df_full = ohlc.dropna(subset=["Close"]).copy()
+    ohlc_cols = [c for c in ("Open", "High", "Low", "Close") if c in ohlc.columns]
+    df_full = ohlc.dropna(subset=ohlc_cols or ["Close"]).copy()
     df = df_full
     if display_from is not None:
         df = df[df.index >= pd.to_datetime(display_from)]
@@ -338,7 +333,9 @@ def kline_animated(
         initial_index = n_frames - 1
     initial_index = max(0, min(int(initial_index), n_frames - 1))
 
-    price_range = float(df["High"].max() - df["Low"].min()) or 1.0
+    price_range = float(df["High"].max() - df["Low"].min())
+    if not np.isfinite(price_range) or price_range <= 0:
+        price_range = 1.0
     y_lo = float(df["Low"].min()) - 0.06 * price_range
     y_hi = float(df["High"].max()) + 0.06 * price_range
     x_fmt = "%Y-%m-%d %H:%M" if is_hourly else "%Y-%m-%d"
@@ -615,7 +612,8 @@ def kline_figure(
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
-    df_full = ohlc.dropna(subset=["Close"]).copy()
+    ohlc_cols = [c for c in ("Open", "High", "Low", "Close") if c in ohlc.columns]
+    df_full = ohlc.dropna(subset=ohlc_cols or ["Close"]).copy()
     # display_from / display_to：只顯示呢段日期嘅蠟燭（例如 2025 年回測 tab 只睇
     # 2025-01-01 → 2025-12-31），但均線／BOLL／MACD 用成段歷史計，
     # 例如 2025 年 1 月嘅 MA250 要用 2024 年收市價先計得出，唔係得 246 日就永遠出唔到。
@@ -626,6 +624,8 @@ def kline_figure(
         # 用「< 下一日 00:00」唔係「<= 當日 00:00」，否則小時K 嘅 2025-12-31
         # 嗰幾枝（10:30／11:30／12:00）會全部俾人濾走。日K 唔受影響（日K index 係午夜）。
         df = df[df.index < pd.to_datetime(display_to) + pd.Timedelta(days=1)]
+    if df.empty:
+        raise ValueError(i18n.T("沒有 K 線數據", "No candlestick data"))
     # 小時K：index 帶鐘數，hover 要顯示埋時間，X 軸要隱藏非交易時段。
     is_hourly = bool(len(df) and ((df.index.hour != 0) | (df.index.minute != 0)).any())
     x_fmt = "%Y-%m-%d %H:%M" if is_hourly else "%Y-%m-%d"

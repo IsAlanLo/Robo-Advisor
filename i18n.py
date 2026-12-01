@@ -22,7 +22,7 @@ _local = threading.local()
 
 
 def set_lang(code: str) -> None:
-    _local.lang = code if code in ("zh", "en") else "zh"
+    _local.lang = code if code in ("zh", "en") else "en"
 
 
 def lang() -> str:
@@ -92,7 +92,7 @@ EN: dict[str, str] = {
     # --- risk_profile：三檔風險等級 ---
     '保守型（Conservative）': 'Conservative',
     '優先控制波動與回撤': 'Prioritise controlling volatility and drawdown',
-    '目標函數 **min_variance**：在可行範圍內最小化組合年化變異數，令淨值曲線盡量平順。\n\n單一資產權重上限 **15%**（最少要分散到 7 檔），避免任何一隻股票主導整個組合；預期會偏向香港電訊、中電控股、中國移動等低波動防守型標的。\n\n適合投資期限較短、對本金損失容忍度低的投資者。代價是長期預期收益通常低於進取型組合。': "Objective **min_variance**: minimise the portfolio's annualised variance within the feasible set, keeping the NAV curve as smooth as possible.\n\nPer-asset weight cap **15%** (at least 7 holdings), so no single stock dominates the portfolio; expect a tilt toward low-volatility defensive names such as HKT, CLP Holdings and China Mobile.\n\nSuitable for investors with a shorter horizon and low tolerance for loss of principal. The trade-off is a long-run expected return that is usually lower than an aggressive portfolio's.",
+    '目標函數 **min_variance**：在可行範圍內最小化組合年化變異數，令淨值曲線盡量平順。\n\n單一資產權重上限 **15%**（最少要分散到 7 檔），避免任何一隻股票主導整個組合；預期會偏向港燈-SS、中國移動、領展房產基金等低波動防守型標的。\n\n適合投資期限較短、對本金損失容忍度低的投資者。代價是長期預期收益通常低於進取型組合。': "Objective **min_variance**: minimise the portfolio's annualised variance within the feasible set, keeping the NAV curve as smooth as possible.\n\nPer-asset weight cap **15%** (at least 7 holdings), so no single stock dominates the portfolio; expect a tilt toward low-volatility defensive names such as HK Electric, China Mobile and Link REIT.\n\nSuitable for investors with a shorter horizon and low tolerance for loss of principal. The trade-off is a long-run expected return that is usually lower than an aggressive portfolio's.",
     '保守不等於保本：最小方差組合仍可能在市場急跌時出現明顯回撤。': 'Conservative does not mean capital-guaranteed: a minimum-variance portfolio can still suffer a notable drawdown in a sharp market sell-off.',
     '平穩型（Balanced）': 'Balanced',
     '在收益與風險之間取得平衡': 'Balance return and risk',
@@ -246,7 +246,7 @@ EN: dict[str, str] = {
     ":material/dark_mode: 黑色": ":material/dark_mode: Dark",
 }
 # trade_rules.latest_trade_rules 嘅「MA{p}訊號」欄
-EN.update({f"MA{p}訊號": f"MA{p} signal" for p in (5, 10, 20, 30, 60, 120, 250)})
+EN.update({f"MA{p}訊號": f"MA{p} signal" for p in (5, 10, 20, 60, 120, 250)})
 
 # 句子片語 → 英文（例如交易原因「葛蘭碧 4 票買入 vs 1 票賣出（MA5…）」），按次序 str.replace。
 # 長片語放前面，避免短片語先食咗佢；最後先換全形標點。
@@ -262,10 +262,12 @@ FRAGMENTS: list[tuple[str, str]] = [
     ("葛蘭碧 ", "Granville "),
     (" 票買入 vs ", " buy vs "),
     (" 票賣出 vs ", " sell vs "),
+    (" 1 票買入（", " 1 buy vote ("),
+    (" 1 票賣出（", " 1 sell vote ("),
     (" 票買入（", " buy votes ("),
     (" 票賣出（", " sell votes ("),
     # --- trade_rules：各條 MA 嘅葛蘭碧規則（MA{p} 喺片語後面）---
-    *[(f"貼近 MA{p} 回升", f"rebound near MA{p}") for p in (5, 10, 20, 30, 60, 120, 250)],
+    *[(f"貼近 MA{p} 回升", f"rebound near MA{p}") for p in (5, 10, 20, 60, 120, 250)],
     ("遠低於 MA", "far below MA"),
     ("遠高於 MA", "far above MA"),
     ("升唔到 MA", "failed to reclaim MA"),
@@ -294,6 +296,8 @@ FRAGMENTS: list[tuple[str, str]] = [
     ("單資產上限 ", "Per-asset cap "),
     (" 隻 = ", " assets = "),
     (" < 1，約束不可行；已自動放寬上限到 ", " < 1, infeasible; cap relaxed automatically to "),
+    ("所有資產預期超額收益均 ≤ 0（無風險利率 ", "All assets have expected excess return <= 0 (risk-free rate "),
+    ("），最大夏普改回退到最小方差組合。", "); max-Sharpe fell back to minimum-variance portfolio."),
     ("SLSQP 未完全收斂（", "SLSQP did not fully converge ("),
     ("），已對結果做可行性投影。", "); result projected onto the feasible set."),
     ("優化求解失敗（", "Optimisation failed ("),
@@ -309,6 +313,7 @@ FRAGMENTS: list[tuple[str, str]] = [
     (" 筆（< ", " usable samples (< "),
     ("訓練/測試樣本不足（", "insufficient train/test samples ("),
     ("訓練失敗（", "training failed ("),
+    ("預測失敗（", "prediction failed ("),
     ("最新特徵不足，無法預測", "insufficient latest features to predict"),
     ("ML 預測完成：全部 ", "ML forecast done: all "),
     ("ML 預測完成：", "ML forecast done: "),
@@ -353,12 +358,16 @@ def tdf(df: pd.DataFrame) -> pd.DataFrame:
     out = df.rename(columns=tc, index=lambda v: tc(v))
     out.columns.name = tc(out.columns.name)
     out.index.name = tc(out.index.name)
-    for col in out.columns:
+    for idx in range(out.shape[1]):
+        series = out.iloc[:, idx]
         # 2026-11-18 修正：pandas 3.x 字串欄 dtype 係 str 唔係 object，
         # 舊寫法 `dtype == object` 會跳過晒所有文字欄（股票名、觸發訊號原因），
-        # 英文模式下表頭譯咗、格仔內容留返中文。改用 is_string_dtype 涵蓋 object / str / StringDtype。
-        if pd.api.types.is_string_dtype(out[col].dtype):
-            out[col] = out[col].map(tc)
+        # 英文模式下表頭譯咗、格仔內容留返中文。改用 is_string_dtype 涵蓋 object / str / StringDtype；
+        # 用 iloc 按位置處理避免同名欄回傳 DataFrame，亦支援 CategoricalDtype。
+        if isinstance(series.dtype, pd.CategoricalDtype):
+            out.iloc[:, idx] = series.cat.rename_categories(tc)
+        elif pd.api.types.is_string_dtype(series.dtype):
+            out.iloc[:, idx] = series.map(tc)
     return out
 
 

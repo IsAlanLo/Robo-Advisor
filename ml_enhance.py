@@ -101,21 +101,25 @@ def build_feature_frame(prices: pd.Series, horizon: int = HORIZON) -> pd.DataFra
     所有特徵只使用 `t` 當日及之前的價格（`shift(正數)` / `rolling(...)`），
     target 才是向前看 `horizon` 日，因此不存在未來函數。
     """
+    if horizon < 1:
+        raise ValueError(f"horizon 必須 >= 1，收到 {horizon}")
     series = pd.Series(prices).astype(float).sort_index()
-    returns = series.pct_change()
+    series = series.where(series > 0)
+    returns = series.pct_change(fill_method=None)
     frame = pd.DataFrame(index=series.index)
 
     for lag in LAG_WINDOWS:
         frame[f"ret_lag_{lag}"] = returns.shift(lag)
 
     ma_short = series.rolling(MA_SHORT).mean()
-    ma_long = series.rolling(MA_LONG).mean()
+    ma_long = series.rolling(MA_LONG).mean().replace(0.0, np.nan)
     frame["ma5_ma20_ratio"] = ma_short / ma_long
 
     frame["vol_20"] = returns.rolling(VOL_WINDOW).std(ddof=1)
     frame["rsi_14"] = compute_rsi(series, RSI_WINDOW)
 
     frame["target"] = series.shift(-horizon) / series - 1.0
+    frame = frame.replace([np.inf, -np.inf], np.nan)
     return frame
 
 
@@ -140,11 +144,15 @@ class MLPredictions:
 
     @property
     def mean_rmse(self) -> float:
+        if self.detail.empty or "測試集 RMSE (5 日)" not in self.detail.columns:
+            return float("nan")
         values = self.detail["測試集 RMSE (5 日)"].dropna()
         return float(values.mean()) if len(values) else float("nan")
 
     @property
     def mean_r2(self) -> float:
+        if self.detail.empty or "測試集 R²" not in self.detail.columns:
+            return float("nan")
         values = self.detail["測試集 R²"].dropna()
         return float(values.mean()) if len(values) else float("nan")
 
@@ -162,11 +170,29 @@ def predict_annual_returns(
 ) -> MLPredictions:
     """對資產池每隻股票訓練一個 RandomForest，回傳年化預測收益。
 
-    任何樣本不足或訓練異常都會回退到歷史年化平均收益（該股票），
-    並在 `detail["狀態"]` 與 `fallback` 中標明。
+    時間切分設有 `horizon` 日 purge/embargo 隔離帶，防止訓練集末尾樣本的前瞻目標
+    （`shift(-horizon)`）與測試集重疊。任何樣本不足或訓練異常都會回退到歷史年化平均收益。
     """
+    if horizon < 1:
+        raise ValueError(f"horizon 必須 >= 1，收到 {horizon}")
+    detail_cols = [
+        "名稱", "ML 5 日預測", "ML 5 日預測（原始）", "ML 年化預測",
+        "測試集 RMSE (5 日)", "測試集 R²", "訓練樣本", "測試樣本", "狀態",
+    ]
+    if prices is None or prices.empty or len(prices.columns) == 0:
+        return MLPredictions(
+            annual_returns=pd.Series(dtype=float, name="ML 年化預測"),
+            detail=pd.DataFrame(columns=detail_cols, index=pd.Index([], name="股票代碼")),
+            horizon=horizon,
+            message="價格數據為空，無法進行 ML 預測。",
+        )
+
     if history_returns is None:
         history_returns = du.annualized_mean_returns(du.daily_returns(prices))
+
+    annualise_factor = du.TRADING_DAYS / float(horizon)
+    clip_low = ML_ANNUAL_CLIP_LOW / annualise_factor
+    clip_high = ML_ANNUAL_CLIP_HIGH / annualise_factor
 
     rows: List[Dict[str, object]] = []
     annual: Dict[str, float] = {}
@@ -203,7 +229,8 @@ def predict_annual_returns(
             continue
 
         split = int(len(usable) * train_ratio)
-        train = usable.iloc[:split]
+        # Purge gap = horizon：避免訓練集最後 horizon 行的前瞻 target 與測試集重疊
+        train = usable.iloc[: max(0, split - horizon)]
         test = usable.iloc[split:]
 
         if len(train) < min_rows * 0.5 or len(test) < min_test_rows:
@@ -217,25 +244,28 @@ def predict_annual_returns(
         )
         try:
             model.fit(train[FEATURE_COLUMNS].to_numpy(dtype=float), train["target"].to_numpy(dtype=float))
+            test_pred = model.predict(test[FEATURE_COLUMNS].to_numpy(dtype=float))
+            rmse = float(np.sqrt(mean_squared_error(test["target"].to_numpy(dtype=float), test_pred)))
+            try:
+                r2 = float(r2_score(test["target"].to_numpy(dtype=float), test_pred))
+            except Exception:                             # noqa: BLE001
+                r2 = float("nan")
+
+            latest_features = frame[FEATURE_COLUMNS].dropna()
+            if latest_features.empty:
+                _fallback("最新特徵不足，無法預測", rmse=rmse, r2=r2)
+                continue
+
+            pred_raw = float(model.predict(latest_features.iloc[[-1]].to_numpy(dtype=float))[0])
+            if not np.isfinite(pred_raw):
+                _fallback("預測值非有限數", rmse=rmse, r2=r2)
+                continue
         except Exception as exc:                      # noqa: BLE001 - 單隻失敗不影響整體
-            _fallback(f"訓練失敗（{type(exc).__name__}）")
+            _fallback(f"訓練／預測失敗（{type(exc).__name__}）")
             continue
 
-        test_pred = model.predict(test[FEATURE_COLUMNS].to_numpy(dtype=float))
-        rmse = float(np.sqrt(mean_squared_error(test["target"].to_numpy(dtype=float), test_pred)))
-        try:
-            r2 = float(r2_score(test["target"].to_numpy(dtype=float), test_pred))
-        except Exception:                             # noqa: BLE001
-            r2 = float("nan")
-
-        latest_features = frame[FEATURE_COLUMNS].dropna()
-        if latest_features.empty:
-            _fallback("最新特徵不足，無法預測", rmse=rmse, r2=r2)
-            continue
-
-        pred_5d_raw = float(model.predict(latest_features.iloc[[-1]].to_numpy(dtype=float))[0])
-        pred_5d = clip_pred_5d(pred_5d_raw)
-        pred_annual = pred_5d * ANNUALISE_FACTOR
+        pred_h = float(min(max(pred_raw, clip_low), clip_high))
+        pred_annual = pred_h * annualise_factor
         annual[ticker] = pred_annual
         used_ml.append(ticker)
         importances.append(
@@ -245,8 +275,8 @@ def predict_annual_returns(
             {
                 "股票代碼": ticker,
                 "名稱": du.ASSET_UNIVERSE.get(ticker, ""),
-                "ML 5 日預測": pred_5d,
-                "ML 5 日預測（原始）": pred_5d_raw,
+                "ML 5 日預測": pred_h,
+                "ML 5 日預測（原始）": pred_raw,
                 "ML 年化預測": pred_annual,
                 "測試集 RMSE (5 日)": rmse,
                 "測試集 R²": r2,
@@ -256,7 +286,11 @@ def predict_annual_returns(
             }
         )
 
-    detail = pd.DataFrame(rows).set_index("股票代碼")
+    detail = (
+        pd.DataFrame(rows).set_index("股票代碼")
+        if rows
+        else pd.DataFrame(columns=detail_cols, index=pd.Index([], name="股票代碼"))
+    )
     annual_series = pd.Series(annual, dtype=float).reindex(prices.columns).rename("ML 年化預測")
 
     importance_table = None

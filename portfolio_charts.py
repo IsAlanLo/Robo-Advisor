@@ -46,8 +46,12 @@ def weight_pie_chart(
         wedgeprops={"linewidth": 0.8, "edgecolor": plt.rcParams["axes.facecolor"]},
         textprops={"fontsize": 9, "color": "white", "weight": "bold"},
     )
-    for text in autotexts:
-        text.set_color("white")
+    from matplotlib.colors import to_rgb
+
+    for wedge, text in zip(wedges, autotexts):
+        r, g, b = to_rgb(wedge.get_facecolor())
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
+        text.set_color("#0F172A" if lum > 0.62 else "white")
 
     legend_labels = [f"{ticker}  {weight:.1%}" for ticker, weight in series.items()]
     ax.legend(
@@ -188,8 +192,15 @@ def drawdown_chart(
     figsize: tuple[float, float] = (11.0, 3.2),
 ) -> plt.Figure:
     """回撤曲線（附加圖，方便對照最大回撤數值）。"""
-    series = pd.Series(nav).dropna()
-    drawdown = series / series.cummax() - 1.0
+    series = pd.Series(nav, dtype=float).replace([np.inf, -np.inf], np.nan).dropna()
+    if series.empty:
+        raise ValueError("nav series is empty")
+    running_max = series.cummax()
+    drawdown = pd.Series(
+        np.where(running_max > 0, series / running_max - 1.0, 0.0),
+        index=series.index,
+        dtype=float,
+    )
 
     fig, ax = plt.subplots(figsize=figsize, dpi=120)
     ax.fill_between(drawdown.index, drawdown.to_numpy(dtype=float), 0.0, color="#F87171", alpha=0.35)
@@ -241,13 +252,15 @@ def portfolio_value_chart(
     figsize: tuple[float, float] = (11.5, 4.8),
 ) -> plt.Figure:
     """每日組合市值：持倉市值 + 現金堆疊，另畫總市值線。"""
-    fig, ax = plt.subplots(figsize=figsize, dpi=120)
+    if daily_portfolio is None or daily_portfolio.empty:
+        raise ValueError("daily_portfolio is empty")
 
     dates = daily_portfolio.index
     holdings_value = daily_portfolio["holdings_value"].to_numpy(dtype=float)
     cash = daily_portfolio["cash"].to_numpy(dtype=float)
     total_value = daily_portfolio["total_value"].to_numpy(dtype=float)
 
+    fig, ax = plt.subplots(figsize=figsize, dpi=120)
     ax.stackplot(
         dates,
         holdings_value,
@@ -268,6 +281,38 @@ def portfolio_value_chart(
     return fig
 
 
+def _prepare_portfolio_vs_hsi(
+    daily_portfolio: pd.DataFrame,
+    hsi_prices: pd.Series,
+) -> tuple[pd.DatetimeIndex, np.ndarray, np.ndarray]:
+    """Validate and align daily portfolio close values against HSI benchmark."""
+    if daily_portfolio is None or daily_portfolio.empty:
+        raise ValueError("daily_portfolio is empty")
+    dp = daily_portfolio.copy()
+    dp.index = pd.to_datetime(dp.index)
+    if len(dp) and ((dp.index.hour != 0) | (dp.index.minute != 0)).any():
+        dp = dp.groupby(dp.index.date).last()
+        dp.index = pd.to_datetime(dp.index)
+    dp = dp.sort_index()
+    total_value = dp["total_value"].to_numpy(dtype=float)
+    if len(total_value) == 0 or not np.isfinite(total_value[0]) or total_value[0] <= 0:
+        raise ValueError("daily_portfolio initial total_value must be finite and positive")
+
+    hsi = pd.Series(hsi_prices, dtype=float).replace([np.inf, -np.inf], np.nan).dropna().sort_index()
+    if hsi.empty:
+        raise ValueError("hsi_prices is empty")
+    hsi.index = pd.to_datetime(hsi.index)
+
+    dates = pd.to_datetime(dp.index)
+    port_ret = total_value / total_value[0] - 1.0
+    hsi_aligned = hsi.reindex(dates, method="ffill").fillna(hsi.iloc[0])
+    hsi_start = float(hsi_aligned.iloc[0])
+    if not np.isfinite(hsi_start) or hsi_start <= 0:
+        raise ValueError("hsi_prices initial value must be finite and positive")
+    hsi_ret = hsi_aligned.to_numpy(dtype=float) / hsi_start - 1.0
+    return dates, port_ret, hsi_ret
+
+
 def portfolio_vs_hsi_chart(
     daily_portfolio: pd.DataFrame,
     hsi_prices: pd.Series,
@@ -284,14 +329,7 @@ def portfolio_vs_hsi_chart(
     （組合約 -9%、恆指約 -4%），鎖死 0% 會將嗰段跌幅裁走，所以下限
     係 min(0%, 兩條線最低點) 再留少少位，成段走勢先睇得晒。
     """
-    total_value = daily_portfolio["total_value"].to_numpy(dtype=float)
-    dates = pd.to_datetime(daily_portfolio.index)
-    port_ret = total_value / total_value[0] - 1.0
-
-    hsi = pd.Series(hsi_prices, dtype=float).sort_index()
-    hsi_aligned = hsi.reindex(dates, method="ffill")
-    hsi_aligned = hsi_aligned.fillna(hsi.iloc[0])
-    hsi_ret = (hsi_aligned.to_numpy(dtype=float) / float(hsi_aligned.iloc[0]) - 1.0)
+    dates, port_ret, hsi_ret = _prepare_portfolio_vs_hsi(daily_portfolio, hsi_prices)
 
     port_final, hsi_final = float(port_ret[-1]), float(hsi_ret[-1])
     diff = port_final - hsi_final
@@ -309,8 +347,8 @@ def portfolio_vs_hsi_chart(
     ax.set_title(f"{title} — Portfolio {port_final:+.1%} vs HSI {hsi_final:+.1%}, {verdict}", fontsize=11)
     ax.set_ylabel("Cumulative return")
     ax.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
-    lo = min(0.0, float(port_ret.min()), float(hsi_ret.min())) - 0.02
-    hi = max(float(port_ret.max()), float(hsi_ret.max())) + 0.02
+    lo = min(0.0, float(np.nanmin(port_ret)), float(np.nanmin(hsi_ret))) - 0.02
+    hi = max(float(np.nanmax(port_ret)), float(np.nanmax(hsi_ret))) + 0.02
     ax.set_ylim(lo, hi)
     ax.grid(alpha=0.28, linewidth=0.6)
     ax.legend(fontsize=9, frameon=False, loc="upper left")
@@ -355,23 +393,11 @@ def portfolio_vs_hsi_animated(
     date_lbl, sep = i18n.T("日期", "Date"), i18n.T("：", ": ")
 
     # --- 每日收市組合（小時線 → 每日最後一枝）同每日恆指，對齊到同一日 ---
-    dp = daily_portfolio.copy()
-    dp.index = pd.to_datetime(dp.index)
-    if len(dp) and ((dp.index.hour != 0) | (dp.index.minute != 0)).any():
-        dp = dp.groupby(dp.index.date).last()
-        dp.index = pd.to_datetime(dp.index)
-    total_value = dp["total_value"].to_numpy(dtype=float)
-    dates = pd.to_datetime(dp.index)
-    port_ret = total_value / total_value[0] - 1.0
-
-    hsi = pd.Series(hsi_prices, dtype=float).sort_index()
-    hsi_aligned = hsi.reindex(dates, method="ffill")
-    hsi_aligned = hsi_aligned.fillna(hsi.iloc[0])
-    hsi_ret = hsi_aligned.to_numpy(dtype=float) / float(hsi_aligned.iloc[0]) - 1.0
+    dates, port_ret, hsi_ret = _prepare_portfolio_vs_hsi(daily_portfolio, hsi_prices)
 
     # --- Y 軸固定（同靜態版一樣：下限 min(0%, 最低點) - 2pp，上限最高點 + 2pp）---
-    lo = min(0.0, float(port_ret.min()), float(hsi_ret.min())) - 0.02
-    hi = max(float(port_ret.max()), float(hsi_ret.max())) + 0.02
+    lo = min(0.0, float(np.nanmin(port_ret)), float(np.nanmin(hsi_ret))) - 0.02
+    hi = max(float(np.nanmax(port_ret)), float(np.nanmax(hsi_ret))) + 0.02
 
     if initial_index is None:
         initial_index = len(dates) - 1

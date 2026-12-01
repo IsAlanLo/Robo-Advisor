@@ -10,7 +10,7 @@ textColor = "#E7ECF3"
 borderColor = "#252E3D"
 showWidgetBorder = true
 baseRadius = "10px"
-font = "'IBM Plex Sans', 'Noto Sans TC', sans-serif"
+font = "'IBM Plex Sans', 'PingFang TC', 'Noto Sans CJK TC', 'Microsoft JhengHei', sans-serif"
 codeFont = "'IBM Plex Mono', monospace"
 chartCategoricalColors = ["#4C8DFF", "#F2B84B", "#2DD4BF", "#F472B6", "#A78BFA", "#FB923C", "#60A5FA", "#A3E635", "#F87171", "#94A3B8"]
 
@@ -24,12 +24,12 @@ borderColor = "#1A2130"
 [client]
 toolbarMode = "minimal"
 showSidebarNavigation = false
-showErrorDetails = true
+showErrorDetails = "type"
 
 # 不在終端收集使用統計
 [browser]
 gatherUsageStats = false
 
-# 主題設定變更後不需要自動重啟
+# 儲存程式碼變更時自動重跑頁面（開發時方便即時預覽）
 [server]
 runOnSave = true

@@ -504,6 +504,7 @@ def use_theme(mode: str) -> bool:
 
 def inject_css(mode: str = "dark") -> None:
     """注入全域 CSS + 圖表主題（每個 rerun 都會執行，Streamlit 會做去重）。"""
+    st.session_state["_ui_note_seq"] = 0
     st.markdown(CSS_TEMPLATE % THEMES[mode], unsafe_allow_html=True)
     apply_chart_theme(mode)
 
@@ -542,8 +543,11 @@ def apply_chart_theme(mode: str = "dark") -> None:
         "legend.labelcolor": t["muted"],
         "legend.frameon": False,
         "font.family": "sans-serif",
-        # 本機冇裝 IBM Plex 就用微軟正黑體（有中文）；圖表係 PNG，字體喺伺服器端解析
-        "font.sans-serif": ["IBM Plex Sans", "Microsoft JhengHei", "Noto Sans TC", "DejaVu Sans"],
+        # 跨平台中英字體後備鏈（Windows / macOS / Linux）
+        "font.sans-serif": [
+            "IBM Plex Sans", "Microsoft JhengHei", "PingFang TC",
+            "Noto Sans CJK TC", "Noto Sans CJK HK", "Noto Sans TC", "DejaVu Sans",
+        ],
         "font.size": 9,
         "axes.unicode_minus": False,  # 中文字型冇 U+2212 減號，唔關會顯示成方格
     })
@@ -571,13 +575,17 @@ def apply_chart_theme(mode: str = "dark") -> None:
 # ---------------------------------------------------------------------------
 # 組件
 # ---------------------------------------------------------------------------
+_ALLOWED_PILL_KINDS = frozenset({"ok", "warn", "info"})
+
+
 def page_head(title: str, subtitle_html: str, pills: Sequence[tuple[str, str, str]]) -> None:
     """頁頭：h1 標題 + 說明 + 狀態 chips。pills = (狀態 ok/warn/info, 標籤, 數值)。
 
     subtitle_html 由呼叫方寫死（非使用者輸入）。冇眉標：標題自己夠份量。
     """
     pill_html = "".join(
-        f'<span class="ui-pill {escape(kind)}"><span class="ui-dot"></span>{escape(label)} <b>{escape(value)}</b></span>'
+        f'<span class="ui-pill {kind if kind in _ALLOWED_PILL_KINDS else "info"}">'
+        f'<span class="ui-dot"></span>{escape(label)} <b>{escape(value)}</b></span>'
         for kind, label, value in pills
     )
     st.markdown(
@@ -617,13 +625,14 @@ def note(text: str, kind: str = "info") -> None:
     text 係 Markdown（呼叫方寫死，唔係使用者輸入）。用 keyed container，CSS 靠 st-key-note_* class 上樣式；
     圖示用 Material Symbols，唔用 emoji。
     """
-    icon = ":material/warning:" if kind == "caution" else ":material/info:"
-    # 2026-11-16 修：舊版 key 只由 text 的 hash 決定，同一 run 內畫兩次同一段提示
-    # （例如推薦組合頁同時畫「ML off」同「HAR vol」兩版）就會撞
-    # StreamlitDuplicateElementKey 而整個頁面爆掉。加 run 內遞增序號保證唯一。
+    import hashlib
+
+    safe_kind = "caution" if kind == "caution" else "info"
+    icon = ":material/warning:" if safe_kind == "caution" else ":material/info:"
     counter = st.session_state.get("_ui_note_seq", 0) + 1
     st.session_state["_ui_note_seq"] = counter
-    with st.container(key=f"note_{kind}_{abs(hash(text)) % 10**10}_{counter}"):
+    digest = hashlib.blake2b(text.encode("utf-8"), digest_size=4).hexdigest()
+    with st.container(key=f"note_{safe_kind}_{digest}_{counter}"):
         st.markdown(f"{icon} {text}")
 
 

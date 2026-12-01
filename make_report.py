@@ -9,17 +9,20 @@
 """
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 import sys
 from pathlib import Path
 
-sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 import numpy as np
 import pandas as pd
 
+import backtest_2025 as b25
 import backtest_utils as bt
 import data_utils as du
 import portfolio_optimizer as po
@@ -28,11 +31,20 @@ import trade_rules as tr
 import volatility as vb
 
 
+def _make_stdout_forgiving() -> None:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def git_hash() -> str:
     try:
-        return subprocess.run(["git", "rev-parse", "--short", "HEAD"],
-                              capture_output=True, text=True, timeout=10).stdout.strip() or "nogit"
-    except Exception:
+        return subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(ROOT), capture_output=True, text=True, timeout=10,
+        ).stdout.strip() or "nogit"
+    except Exception:  # noqa: BLE001
         return "nogit"
 
 
@@ -43,6 +55,8 @@ def pct(x) -> str:
 def bar_weights(res, cap):
     dp = res.daily_portfolio
     cols = [c for c in dp.columns if c.endswith("_weight")]
+    if dp.empty or not cols:
+        return 0.0, 0, 0, 0.0, 0, 0
     w = dp[cols]
     mx_bar = float(w.max().max())
     over_bar = int((w > cap + 1e-9).any(axis=1).sum())
@@ -53,13 +67,19 @@ def bar_weights(res, cap):
 
 
 def main() -> int:
+    _make_stdout_forgiving()
+    parser = argparse.ArgumentParser(description="重新生成 README 內所有 2025 回測數字")
+    parser.add_argument("--data-dir", default=str(ROOT / "data"), help="本地 JSON 數據目錄")
+    parser.add_argument("--out", default=str(ROOT / "reports_2025" / "readme_numbers.md"), help="輸出 markdown 路徑")
+    args = parser.parse_args()
+
     out: list[str] = []
     say = out.append
 
-    train = du.load_locked_prices().prices
-    test_d = du.load_test_prices().prices
-    test_h = du.load_test_hourly_prices().prices
-    volume = du.load_locked_volume()
+    train = du.load_locked_prices(data_dir=args.data_dir).prices
+    test_d = du.load_test_prices(data_dir=args.data_dir).prices
+    test_h = du.load_test_hourly_prices(data_dir=args.data_dir).prices
+    volume = du.load_locked_volume(data_dir=args.data_dir)
     actions = tr.execution_actions(
         tr.panel_trade_actions(pd.concat([train, test_d]), volume=volume), lag=1
     ).loc[test_d.index]
@@ -76,10 +96,10 @@ def main() -> int:
     say("\n### 基準（2025 全年）\n")
     say("| 基準 | 回報 | 說明 |")
     say("| --- | --- | --- |")
-    hsi = du.load_hsi_prices()
+    hsi = du.load_hsi_prices(data_dir=args.data_dir)
     hsi_ret = float(hsi.iloc[-1] / hsi.iloc[0] - 1.0)
     say(f"| ^HSI 恆生指數 | **{pct(hsi_ret * 100)}** | 價格指數，**唔計股息** |")
-    hsi_tr = du.load_hsi_total_prices()
+    hsi_tr = du.load_hsi_total_prices(data_dir=args.data_dir)
     tr_ret = float(hsi_tr.iloc[-1] / hsi_tr.iloc[0] - 1.0)
     say(f"| 2800.HK 盈富基金（調整價） | **{pct(tr_ret * 100)}** | 總回報代理，**含股息再投資** |")
     n = len(test_h.columns)
@@ -88,7 +108,7 @@ def main() -> int:
                                                   max_weight=None)
     m1 = r_1n.metrics
     say(f"| 等權重 1/N（固定權重再平衡） | **{pct(m1['total_return'] * 100)}** "
-        f"| 唔用訊號，每隻 10%，MDD {m1['max_drawdown'] * 100:.2f}% |")
+        f"| 唔用訊號，每隻 {100.0 / n:.1f}%，MDD {m1['max_drawdown'] * 100:.2f}% |")
     say(f"\n> 兩個恆指基準差 **{(tr_ret - hsi_ret) * 100:.1f}pp**，正好就係恆指成分股股息率。")
 
     # ---------- 三個風險等級 ----------
@@ -134,24 +154,18 @@ def main() -> int:
             f"| {rows[key]['ob']} / {rows[key]['nb']} | {trim_new} "
             f"| {pct(rows[key]['sig'].metrics['total_return'] * 100)} |")
 
-    # ---------- ML 樣本外 ----------
+    # ---------- ML 樣本外（即時由現行 code 計算，唔依賴外部 CSV）----------
     say("\n### ML 樣本外（2025）\n")
-    try:
-        summary = Path("reports_2025/ml_oos_2025.csv")
-        if summary.exists():
-            d = pd.read_csv(summary, encoding="utf-8-sig")
-            rmse_col = [c for c in d.columns if "RMSE" in c][0]
-            r2_col = [c for c in d.columns if "R²" in c][0]
-            say(f"- 平均 RMSE（5 日）：**{d[rmse_col].mean():.4f}**")
-            say(f"- 平均 R²（2025）：**{d[r2_col].mean():+.4f}**")
-            say(f"- 訓練樣本 {int(d['訓練樣本'].iloc[0])} 日、測試樣本 {int(d['測試樣本 (2025)'].iloc[0])} 日"
-                f"（逐隻 {len(d)} 隻）")
-            say(f"- R² 為正只有 "
-                f"{int((d[r2_col] > 0).sum())} / {len(d)} 隻")
-        else:
-            say("- reports_2025/ml_oos_2025.csv 唔存在，請先跑 `python backtest_2025.py`")
-    except Exception as exc:
-        say(f"- 讀 ml_oos_2025.csv 失敗：{exc}")
+    ml_oos = b25.ml_out_of_sample(train, test_d)
+    if not ml_oos.empty:
+        say(f"- 平均 RMSE（5 日）：**{ml_oos['測試集 RMSE (5 日)'].mean():.4f}**")
+        say(f"- 平均 R²（2025）：**{ml_oos['測試集 R²'].mean():+.4f}**")
+        tr_min, tr_max = int(ml_oos["訓練樣本"].min()), int(ml_oos["訓練樣本"].max())
+        te_min, te_max = int(ml_oos["測試樣本 (2025)"].min()), int(ml_oos["測試樣本 (2025)"].max())
+        tr_txt = f"{tr_min}" if tr_min == tr_max else f"{tr_min}–{tr_max}"
+        te_txt = f"{te_min}" if te_min == te_max else f"{te_min}–{te_max}"
+        say(f"- 訓練樣本 {tr_txt} 日、測試樣本 {te_txt} 日（逐隻 {len(ml_oos)} 隻）")
+        say(f"- R² 為正只有 {int((ml_oos['測試集 R²'] > 0).sum())} / {len(ml_oos)} 隻")
 
     # ---------- 波動率模型 ----------
     say("\n### 波動率模型（walk-forward）\n")
@@ -167,47 +181,48 @@ def main() -> int:
         f"| {fc.oos_mean_qlike_naive:+.3f} | — |")
 
     # ---------- HAR Σ 接回組合 ----------
-    # 口徑：固定權重（唔用訊號），同「三個風險等級」表的固定權重欄可比。
-    # μ 完全唔動，所以權重變化只可以歸因於風險估計變了。
     say("\n### 把 HAR 波動接回組合（2025 實測，固定權重）\n")
     cov_fc = vb.covariance_from_vol(cov, fc.forecast)
-    say("| 等級 | 歷史 Σ | HAR Σ | 預測組合波動（歷史 → HAR） |")
+    say("| 等級 | 歷史 Σ（實測波動） | HAR Σ（實測波動） | 預測組合波動（歷史 → HAR） |")
     say("| --- | --- | --- | --- |")
     for key in ("conservative", "balanced", "aggressive"):
         p = rp.profile_from_key(key)
-        wb = po.optimize_portfolio(mu, cov, objective=p.objective,
-                                   max_weight=p.max_weight, risk_free=du.RISK_FREE_RATE)
+        wb_w = rows[key]["w"]
+        rb = rows[key]["fixed"]
         wa = po.optimize_portfolio(mu, cov_fc, objective=p.objective,
                                    max_weight=p.max_weight, risk_free=du.RISK_FREE_RATE)
-        rb = bt.run_fixed_weight_rebalance_backtest(
-            test_h, wb.weights, 1_000_000.0, 0.0, "D", max_weight=p.max_weight)
         ra = bt.run_fixed_weight_rebalance_backtest(
             test_h, wa.weights, 1_000_000.0, 0.0, "D", max_weight=p.max_weight)
         say(f"| {p.name.split('（')[0]} "
-            f"| {pct(rb.metrics['total_return'] * 100)}（MDD {rb.metrics['max_drawdown'] * 100:.2f}%） "
-            f"| {pct(ra.metrics['total_return'] * 100)}（MDD {ra.metrics['max_drawdown'] * 100:.2f}%） "
-            f"| {vb.portfolio_forecast_vol(wb.weights, cov):.2%} → "
+            f"| {pct(rb.metrics['total_return'] * 100)}（MDD {rb.metrics['max_drawdown'] * 100:.2f}%，波動 {rb.metrics['annualized_volatility']:.2%}） "
+            f"| {pct(ra.metrics['total_return'] * 100)}（MDD {ra.metrics['max_drawdown'] * 100:.2f}%，波動 {ra.metrics['annualized_volatility']:.2%}） "
+            f"| {vb.portfolio_forecast_vol(wb_w, cov):.2%} → "
             f"{vb.portfolio_forecast_vol(wa.weights, cov_fc):.2%} |")
 
     # ---------- 風險預算 inverse-vol ----------
-    # 口徑同上：固定權重，同 1/N 基準可比（1/N 亦係固定權重、唔用訊號）。
     say("\n### 風險預算（inverse-vol，固定權重）對照\n")
     say("| 上限 | 回報 | MDD |")
     say("| --- | --- | --- |")
-    for cap in (0.15, 0.20, 0.25):
+    iv_results = []
+    for p in rp.RISK_PROFILES.values():
+        cap = p.max_weight
         iv = vb.inverse_vol_weights(fc.forecast, cap)
         r = bt.run_fixed_weight_rebalance_backtest(test_h, iv, 1_000_000.0, 0.0, "D",
                                                     max_weight=cap)
+        iv_results.append((cap, r.metrics["total_return"], r.metrics["max_drawdown"]))
         say(f"| {cap:.0%} | {pct(r.metrics['total_return'] * 100)} "
             f"| {r.metrics['max_drawdown'] * 100:.2f}% |")
-    say(f"\n> 1/N 係 {pct(m1['total_return'] * 100)}（MDD {m1['max_drawdown'] * 100:.2f}%），"
-        f"三個風險預算版本全部低過等權重，但回撤細。這是取捨，不是「更好」。")
+    lower_ret = sum(1 for _, ret_v, _ in iv_results if ret_v < m1["total_return"])
+    smaller_mdd = sum(1 for _, _, mdd_v in iv_results if mdd_v > m1["max_drawdown"])
+    say(f"\n> 1/N 係 {pct(m1['total_return'] * 100)}（MDD {m1['max_drawdown'] * 100:.2f}%）；"
+        f"風險預算版本中有 {lower_ret}/{len(iv_results)} 個回報低於 1/N、{smaller_mdd}/{len(iv_results)} 個回撤較細。這是取捨，不是「更好」。")
 
     text = "\n".join(out)
     print(text)
-    Path("reports_2025").mkdir(exist_ok=True)
-    Path("reports_2025/readme_numbers.md").write_text(text, encoding="utf-8")
-    print(f"\n[OK] 寫入 reports_2025/readme_numbers.md")
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(text, encoding="utf-8")
+    print(f"\n[OK] 寫入 {out_path}")
     return 0
 
 

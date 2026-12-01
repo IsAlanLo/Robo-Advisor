@@ -1,7 +1,7 @@
 """階段 3 驗收腳本：不開 Streamlit，直接驗證 ML 特徵工程、時間切分與預測流程。
 
 用法（PowerShell / cmd 皆可）：
-    python check_ml.py            # 用富途真實數據
+    python check_ml.py            # 用本地鎖定 JSON 真實數據
     python check_ml.py --mock     # 強制模擬數據（離線可用）
     python check_ml.py --out reports
 
@@ -129,18 +129,21 @@ def main() -> int:
     checks.append(_check("刪掉未來 5 日價格後，歷史特徵完全不受影響（無未來函數）", bool(same_features)))
 
     # ------------------------------------------------------------------
-    # 2) 時間切分 + 模型參數
+    # 2) 時間切分（含 horizon 隔離帶）+ 模型參數
     # ------------------------------------------------------------------
     print("\n--- 訓練/測試切分與模型參數 ---")
     usable = frame.dropna(subset=ml.FEATURE_COLUMNS + ["target"])
     split = int(len(usable) * ml.TRAIN_RATIO)
-    train, test = usable.iloc[:split], usable.iloc[split:]
-    checks.append(_check("訓練集 / 測試集 = 80% / 20%", abs(split / len(usable) - 0.8) < 0.01,
-                         f"{len(train)} / {len(test)}"))
+    train = usable.iloc[:max(0, split - ml.HORIZON)]
+    test = usable.iloc[split:]
+    checks.append(_check("切分點位於 80% / 20% 且訓練集扣走 horizon 隔離帶",
+                         abs(split / len(usable) - 0.8) < 0.01 and len(train) == split - ml.HORIZON,
+                         f"{len(train)} / {len(test)} (purge={ml.HORIZON})"))
     checks.append(
         _check(
-            "按時間順序切分（訓練集全部早於測試集）",
-            bool(train.index.max() < test.index.min()),
+            "按時間順序切分且無 5 日 target 重疊（purge gap >= horizon）",
+            bool(train.index.max() < test.index.min())
+            and (usable.index.get_loc(test.index.min()) - usable.index.get_loc(train.index.max())) > ml.HORIZON,
             f"{train.index.max().date()} < {test.index.min().date()}",
         )
     )

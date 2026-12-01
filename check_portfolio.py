@@ -1,7 +1,7 @@
 """階段 2 驗收腳本：不開 Streamlit，直接驗證問卷分檔與 Markowitz 優化器。
 
 用法（PowerShell / cmd 皆可）：
-    python check_portfolio.py            # 用富途真實數據
+    python check_portfolio.py            # 用本地鎖定 JSON 真實數據
     python check_portfolio.py --mock     # 強制模擬數據（離線可用）
     python check_portfolio.py --out reports
 

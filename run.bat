@@ -32,7 +32,16 @@ if errorlevel 1 goto failed
 :dependencies
 echo Checking requirements.txt and installing only missing or incompatible packages...
 "%UV_EXE%" pip install --python "%APP_PYTHON%" -r requirements.txt
-if errorlevel 1 goto failed
+if errorlevel 1 (
+    echo Package sync failed ^(possibly offline^). Checking if required packages are already installed...
+    "%APP_PYTHON%" -c "import streamlit, pandas, numpy, scipy, sklearn, matplotlib, plotly, yfinance, openai, httpx" >nul 2>&1
+    if errorlevel 1 goto failed
+    echo Existing packages are available; continuing offline.
+)
+
+if not exist "%~dp0data\train_prices_2020_2024.json" (
+    echo [Note] Locked dataset data\train_prices_2020_2024.json not found. Run "%APP_PYTHON%" download_data.py if needed.
+)
 
 echo Opening the dashboard. Keep this window open. Press Ctrl+C to stop.
 "%APP_PYTHON%" -m streamlit run app.py --server.address 127.0.0.1 %*

@@ -50,7 +50,8 @@ def compute_indicators(close: pd.Series) -> pd.DataFrame:
     out["BOLL_mid"] = mid
     out["BOLL_upper"] = mid + BOLL_SIGMA * std
     out["BOLL_lower"] = mid - BOLL_SIGMA * std
-    out["pct_b"] = (close - out["BOLL_lower"]) / (out["BOLL_upper"] - out["BOLL_lower"])
+    band_width = (out["BOLL_upper"] - out["BOLL_lower"]).replace(0.0, np.nan)
+    out["pct_b"] = (close - out["BOLL_lower"]) / band_width
     ema_fast = close.ewm(span=MACD_FAST, adjust=False).mean()
     ema_slow = close.ewm(span=MACD_SLOW, adjust=False).mean()
     out["DIF"] = ema_fast - ema_slow
@@ -96,24 +97,47 @@ def score_signals(close: pd.Series) -> pd.DataFrame:
     return out
 
 
+def _to_daily(prices: pd.DataFrame) -> pd.DataFrame:
+    if (
+        isinstance(prices.index, pd.DatetimeIndex)
+        and len(prices.index) > 0
+        and bool(((prices.index.hour != 0) | (prices.index.minute != 0)).any())
+    ):
+        return prices.resample("D").last().dropna(how="all")
+    return prices
+
+
 def panel_scores(prices: pd.DataFrame) -> pd.DataFrame:
     """成個資產池每日總分（index = 日期，columns = 股票代碼），畀回測過濾用。"""
+    if prices.empty:
+        return pd.DataFrame(index=prices.index, columns=prices.columns)
+    daily = _to_daily(prices)
     return pd.DataFrame(
-        {ticker: score_signals(prices[ticker])["total"] for ticker in prices.columns},
-        index=prices.index,
+        {ticker: score_signals(daily[ticker])["total"] for ticker in daily.columns},
+        index=daily.index,
     )
 
 
 def panel_signals(prices: pd.DataFrame) -> dict:
     """成個資產池每隻股票嘅詳細訊號表（畀儀表板用）。"""
-    return {ticker: score_signals(prices[ticker]) for ticker in prices.columns}
+    if prices.empty:
+        return {}
+    daily = _to_daily(prices)
+    return {ticker: score_signals(daily[ticker]) for ticker in daily.columns}
 
 
 def latest_signals(prices: pd.DataFrame) -> pd.DataFrame:
     """每隻股票最新一日嘅訊號摘要（儀表板表格用）。"""
+    cols = ["收市價", "MA 評分", "MACD 評分", "BOLL 評分", "%B", "總分", "訊號"]
+    if prices.empty:
+        return pd.DataFrame(columns=cols, index=pd.Index([], name="股票代碼"))
+    daily = _to_daily(prices)
     rows = []
-    for ticker in prices.columns:
-        s = score_signals(prices[ticker]).iloc[-1]
+    for ticker in daily.columns:
+        close = daily[ticker].dropna()
+        if close.empty:
+            continue
+        s = score_signals(close).iloc[-1]
         rows.append(
             {
                 "股票代碼": ticker,
@@ -126,6 +150,8 @@ def latest_signals(prices: pd.DataFrame) -> pd.DataFrame:
                 "訊號": str(s["label"]),
             }
         )
+    if not rows:
+        return pd.DataFrame(columns=cols, index=pd.Index([], name="股票代碼"))
     return pd.DataFrame(rows).set_index("股票代碼")
 
 
@@ -133,15 +159,30 @@ def filtered_weights(weights: pd.Series, scores: pd.DataFrame, date) -> pd.Serie
     """趨勢過濾：總分 < FILTER_MIN_SCORE 嘅股票權重歸零，剩低按比例重新分配。
 
     scores 係每日總分表（panel_scores 回傳嗰種）。date 係再平衡日（可能帶鐘數，
-    例如小時線 15:30）；會用返嗰日（或之前最近一日）嘅分數。
+    例如小時線 09:30）：若 date 帶有日內時間，僅使用嚴格早於當日（< day）嘅日線收市分數，
+    避免同日日內 look-ahead；日線收市再平衡則沿用 <= day。
     回傳 None 代表冇一隻股票合格（嗰日唔再平衡，維持原有持倉）。
     未有分數嘅日子（指標未計得出）當全部合格，唔會無端端唔買。
     """
-    day = pd.Timestamp(date).normalize()
-    past = scores.index[scores.index <= day]
-    if len(past) == 0:
+    if scores is None or scores.empty:
         return weights
-    row = scores.loc[past[-1]].reindex(weights.index).fillna(0)
+    ts = pd.Timestamp(date)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert("Asia/Hong_Kong").tz_localize(None)
+    is_intraday = (ts.hour != 0) or (ts.minute != 0) or (ts.second != 0)
+    day = ts.normalize()
+
+    idx = pd.DatetimeIndex(scores.index)
+    if idx.tz is not None:
+        idx = idx.tz_convert("Asia/Hong_Kong").tz_localize(None)
+    idx_norm = idx.normalize()
+    order = np.argsort(idx_norm.to_numpy())
+    sorted_idx = idx_norm[order]
+    mask = (sorted_idx < day) if is_intraday else (sorted_idx <= day)
+    positions = order[mask]
+    if len(positions) == 0:
+        return weights
+    row = scores.iloc[int(positions[-1])].reindex(weights.index).fillna(0)
     # 合格 = 訊號唔差（總分 >= 0）而且目標權重本身 > 0；
     # 如果合格嗰啲目標權重加埋係 0（例如進取型只揸 3 隻，但嗰日 3 隻全部唔合格），
     # 重新分配會除以零，要當成冇一隻合格處理。

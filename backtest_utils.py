@@ -72,7 +72,9 @@ class BacktestConfig:
 
     @property
     def fee_description(self) -> str:
-        return "手續費 $0（唔計交易成本）"
+        if float(self.fee_rate) == 0.0:
+            return "手續費 $0（唔計交易成本）"
+        return f"單一費率 {self.fee_rate:.2%}"
 
 
 @dataclass
@@ -444,6 +446,7 @@ def _trade_on_signal(
     fee_fn,
     action_row: pd.Series,
     max_weight: float | None = None,
+    blocked_tickers: set[str] | None = None,
 ) -> tuple[List[Dict[str, object]], float, Dict[str, int]]:
     """訊號交易：按 trade_rules 嘅 STRONG_BUY / BUY / ADD / SELL / HOLD 落單。
 
@@ -455,34 +458,74 @@ def _trade_on_signal(
       減碼股數向下取整到整手，若不足一手則賣出一手（持有 >= 1 手時）。
     - **HOLD**：唔郁。
     - 唔用半手門檻——訊號本身就係觸發條件；整手同檔位價照舊（市場規則）。
-    - 次序同 _rebalance_to_target 一樣：先賣出騰出現金，再買入。
+    - 次序同 _rebalance_to_target 一樣：先執行訊號賣出，再檢查上限漂移修剪，最後買入。
     """
     trades: List[Dict[str, object]] = []
     shares = dict(shares)
     if portfolio_value <= 0:
         return trades, cash, shares
+    blocked = set(blocked_tickers) if blocked_tickers else set()
     target_value = {
         ticker: float(target_weights.get(ticker, 0.0)) * portfolio_value for ticker in tickers
     }
-    trimmed_today: set[str] = set()
-    # (0) 上限漂移修剪（2026-11-16 新增）：價升會令持倉自然超過單一資產上限，
-    # 就算買入時已經封頂都擋唔住（實測保守型 15% 上限，2025 年曾漂到 18.3%）。
-    # 真實 robo-advisor 嘅做法係「硬性風險限額」：超過上限就在下一個檢查點減回上限。
-    # 只在超出 cap + 0.5pp 時修剪，避免每格都為咗零點幾個百分點而交易。
+    acted_today: set[str] = set()
+
+    # (1) 先執行 SELL 訊號：減碼 SELL_SCALE_OUT（預設 50%），避免被上限微幅修剪搶先蓋過
+    for position, ticker in enumerate(tickers):
+        if ticker in blocked:
+            continue
+        price = float(price_row[position])
+        if price <= 0 or shares[ticker] <= 0:
+            continue
+        price = du.round_to_tick(price)
+        action = str(action_row.get(ticker, "HOLD")).upper()
+        if action != "SELL":
+            continue
+        lot = du.lot_size(ticker, date)
+        held = shares[ticker]
+        sellable = int(math.floor(held * SELL_SCALE_OUT / lot)) * lot
+        if sellable <= 0 and held >= lot:
+            sellable = lot
+        sellable = min(sellable, held)
+        if sellable <= 0:
+            continue
+        amount = sellable * price
+        fee = fee_fn(amount)
+        shares[ticker] = held - sellable
+        cash += amount - fee
+        acted_today.add(ticker)
+        trades.append(
+            {
+                "date": date,
+                "ticker": ticker,
+                "name": du.ASSET_UNIVERSE.get(ticker, ""),
+                "side": "SELL",
+                "price": price,
+                "shares": sellable,
+                "amount": amount,
+                "fee": fee,
+                "reason": "SIGNAL_SELL_PARTIAL",
+            }
+        )
+
+    # (2) 上限漂移修剪：超出 cap + 0.5pp 時減回 cap 之內（已執行 SELL 或當日已交易則跳過）
     if max_weight is not None and portfolio_value > 0:
+        cap_value = float(max_weight) * portfolio_value
+        trim_trigger = (float(max_weight) + 0.005) * portfolio_value
         for position, ticker in enumerate(tickers):
+            if ticker in blocked or ticker in acted_today:
+                continue
             price = float(price_row[position])
             if price <= 0 or shares[ticker] <= 0:
                 continue
             price = du.round_to_tick(price)
             lot = du.lot_size(ticker, date)
-            cap_value = float(max_weight) * portfolio_value
             held_value = shares[ticker] * price
-            if held_value <= cap_value * 1.005:
+            if held_value <= trim_trigger:
                 continue
             lot_value = price * lot
             excess = held_value - cap_value
-            sell_lots = int(math.floor(excess / lot_value)) + 1   # 多賣一手確保落返上限之內
+            sell_lots = int(math.ceil(excess / lot_value)) if lot_value > 0 else 0
             sellable = min(shares[ticker], sell_lots * lot)
             if sellable <= 0:
                 continue
@@ -495,7 +538,7 @@ def _trade_on_signal(
             fee = fee_fn(amount)
             shares[ticker] -= sellable
             cash += amount - fee
-            trimmed_today.add(ticker)
+            acted_today.add(ticker)
             trades.append(
                 {
                     "date": date,
@@ -510,60 +553,19 @@ def _trade_on_signal(
                 }
             )
 
-    # (1) 先賣出：SELL 減碼 SELL_SCALE_OUT（預設 50%），唔再清倉
+    # (3) 再買入：STRONG_BUY 超配到 1.15 倍目標權重（仍受 max_weight 封頂）；BUY / ADD 買到目標權重
     for position, ticker in enumerate(tickers):
-        price = float(price_row[position])
-        if price <= 0 or shares[ticker] <= 0:
+        if ticker in blocked or ticker in acted_today:
             continue
-        price = du.round_to_tick(price)
-        if ticker in trimmed_today:      # 同一交易日同一隻股票只執行一次動作
-            continue
-        action = str(action_row.get(ticker, "HOLD")).upper()
-        if action != "SELL":
-            continue
-        lot = du.lot_size(ticker, date)
-        held = shares[ticker]
-        # 減碼 50%，向下取整到整手；若算出 0 手（例如只持 1 手或 3 手），
-        # 就賣出最少一手，確保 SELL 訊號一定減到風險，唔會因整手限制而完全冇動作。
-        sellable = int(math.floor(held * SELL_SCALE_OUT / lot)) * lot
-        if sellable <= 0 and held >= lot:
-            sellable = lot
-        sellable = min(sellable, held)
-        if sellable <= 0:
-            continue
-        amount = sellable * price
-        fee = fee_fn(amount)
-        shares[ticker] = held - sellable
-        cash += amount - fee
-        trades.append(
-            {
-                "date": date,
-                "ticker": ticker,
-                "name": du.ASSET_UNIVERSE.get(ticker, ""),
-                "side": "SELL",
-                "price": price,
-                "shares": sellable,
-                "amount": amount,
-                "fee": fee,
-                "reason": "SIGNAL_SELL_PARTIAL",
-            }
-        )
-    # (2) 再買入：STRONG_BUY 超配到 1.15 倍目標權重；BUY / ADD 買到目標權重
-    for position, ticker in enumerate(tickers):
         price = float(price_row[position])
         if price <= 0:
             continue
         price = du.round_to_tick(price)
-        if ticker in trimmed_today:      # 啱啱修剪完，唔好即刻買返
-            continue
         action = str(action_row.get(ticker, "HOLD")).upper()
         if action not in ("STRONG_BUY", "BUY", "ADD"):
             continue
         multiplier = STRONG_BUY_WEIGHT_MULT if action == "STRONG_BUY" else 1.0
         desired_value = target_value[ticker] * multiplier
-        # 2026-11-16：超配唔可以撞穿風險等級嘅單一資產上限。原本 1.15 倍冇封頂，
-        # 實測保守型（cap 15%）實際持倉去到 17.3%、平穩型 25.4%、進取型 33.7%——
-        # UI 寫「上限 15%」但實際超標，係 MILO(a)/(c) 都會被抓嘅一致性問題。
         if max_weight is not None:
             desired_value = min(desired_value, float(max_weight) * portfolio_value)
         gap = desired_value - shares[ticker] * price
@@ -574,12 +576,14 @@ def _trade_on_signal(
         lot_cost = lot_value + fee_fn(lot_value)
         affordable_lots = int(math.floor(cash / lot_cost)) if lot_cost > 0 else 0
         buyable = min(int(math.floor(gap / lot_value)), affordable_lots) * lot
+        while buyable > 0 and (buyable * price + fee_fn(buyable * price)) > cash + 1e-9:
+            buyable -= lot
         if buyable <= 0:
             continue
         amount = buyable * price
         fee = fee_fn(amount)
         shares[ticker] += buyable
-        cash -= amount + fee
+        cash = max(cash - (amount + fee), 0.0)
         trades.append(
             {
                 "date": date,
@@ -604,7 +608,7 @@ def run_fixed_weight_rebalance_backtest(
     prices: pd.DataFrame,
     target_weights: "pd.Series",
     initial_capital: float = 1_000_000.0,
-    fee_rate: float = 0.001,
+    fee_rate: float = 0.0,
     rebalance_freq: str = "D",
     scores: pd.DataFrame | None = None,
     actions: pd.DataFrame | None = None,
@@ -626,9 +630,9 @@ def run_fixed_weight_rebalance_backtest(
     兩個同時傳入嗰陣只會用 actions。
 
     trade_actions（2026-11-11 新增，optional）：trade_rules.panel_trade_actions
-    回傳嘅每日買賣動作表（BUY / SELL / ADD / HOLD）。傳入之後，每個再平衡日改用
-    訊號交易，取代半手規則：BUY / ADD → 買到目標權重；SELL → 清倉；
-    HOLD → 唔郁。半手門檻唔再用（訊號本身就係觸發條件），但整手同檔位價照舊。
+    回傳嘅每日買賣動作表（STRONG_BUY / BUY / SELL / ADD / HOLD）。傳入之後，每個再平衡日改用
+    訊號交易，取代半手規則：BUY / ADD → 買到目標權重；STRONG_BUY → 超配 1.15 倍（仍受 max_weight 封頂）；
+    SELL → 減碼 50%；HOLD → 唔郁。半手門檻唔再用（訊號本身就係觸發條件），但整手同檔位價照舊。
     trade_actions 優先於 actions 同 scores，三個同時傳入嗰陣只會用 trade_actions。
     註：trade_actions 係日線日期 index；價錢係小時線嗰陣，用日期對返嗰日嘅動作。
 
@@ -637,18 +641,13 @@ def run_fixed_weight_rebalance_backtest(
     - 目標權重由訓練期 (2020-2024) 計出，成個 2025 年都唔會變，
       2025 年價格**唔會**用嚟重新計權重 —— 唔會有 look-ahead，
       亦唔違反「2025 年數據唔用嚟訓練」。
-    - 2025 年價格只係用嚟 (a) 成交、(b) 計組合市值、(c) 決定每個月要買賣幾多股
-      先至可以拉返去目標權重。
-    - 第一個交易日建倉，之後每個週期最後一個交易日再平衡
-      （每月 = 每月最後一個交易日；每季 = 每季最後一個交易日）。
+    - 2025 年價格只係用嚟 (a) 成交、(b) 計組合市值、(c) 決定每個再平衡日要買賣幾多股。
     - 回傳同 run_rebalance_backtest 一樣嘅 BacktestResult。
 
-    max_weight（2026-11-16 新增）：單一資產硬上限。STRONG_BUY 嘅 1.15 倍超配以前可以
-    突破風險等級上限（實測保守型 15% 上限曾去到 17.3%），呢個參數令超配封頂喺 cap 之內。
-    None = 唔封頂（舊行為）。
+    max_weight（2026-11-16 新增）：單一資產硬上限。STRONG_BUY 嘅 1.15 倍超配封頂在 cap 之內，
+    持倉漂移超過 cap + 0.5pp 亦會修剪。None = 唔封頂。
 
-    手續費：**固定 $0**（2026-11-16 使用者決定移除）。`fee_rate` 仍然存在但鎖定 0，
-    交易記錄的 `fee` 欄全為 0，現金守恒仍然成立。
+    手續費：**預設固定 $0**。交易記錄的 `fee` 欄與現金守恒會依實際 `fee_rate` 計算。
     """
     if prices is None or prices.empty:
         raise ValueError("價格數據為空，無法執行回測")
@@ -661,6 +660,7 @@ def run_fixed_weight_rebalance_backtest(
 
     config = BacktestConfig(initial_capital=float(initial_capital), fee_rate=float(fee_rate),
                             rebalance_freq=rebalance_freq)
+    config.validate()
     fee_fn = config.compute_fee
     cash = float(initial_capital)
     shares: Dict[str, int] = {ticker: 0 for ticker in tickers}
@@ -669,57 +669,53 @@ def run_fixed_weight_rebalance_backtest(
     holding_rows: List[Dict[str, object]] = []
     rebalance_rows: List[Dict[str, object]] = []
 
-    # 再平衡日程："D" = 建倉日 + 每個交易日最後一個 bar（小時線 = 嗰日 15:30 收市價）；
-    # "H" = 每個 bar 都檢查一次（小時線 = 每小時）。
-    # 訊號交易嗰陣，半手門檻唔再用——訊號本身就係觸發條件。
     schedule = _fixed_weight_schedule(index, rebalance_freq)
     schedule_set = set(schedule)
-    # 同一交易日同一隻股票只執行一次動作：
-    # 小時線一個交易日有 7 個 bar，而訊號係日線級，如果每個 bar 都照做，
-    # 一個 SELL（減碼 50%）會被連續減 7 次——實測 2638.HK 一日由 13,000 股減到 500 股。
+    # 同一交易日同一隻股票只執行一次動作：防止小時線一日內重複減碼／修剪。
     executed_day: Dict[str, pd.Timestamp] = {}
-    # trade_actions 係日線日期 index；價錢係小時線嗰陣，用日期（normalize 到午夜）對返嗰日嘅動作。
     trade_actions_by_date = None
     if trade_actions is not None and not trade_actions.empty:
         trade_actions_by_date = trade_actions.copy()
         trade_actions_by_date.index = pd.DatetimeIndex(trade_actions_by_date.index).normalize()
+        trade_actions_by_date = trade_actions_by_date[~trade_actions_by_date.index.duplicated(keep="last")]
 
     for position, date in enumerate(index):
         price_row = prices_array[position]
         if date in schedule_set:
-            # 再平衡日：有 trade_actions 就用訊號交易（BOLL + 葛蘭碧），
-            # 冇就用原本嘅固定權重再平衡（半手規則），再加 actions / scores 過濾。
             holdings_value_before = sum(shares[tk] * price_row[j] for j, tk in enumerate(tickers))
             portfolio_value = cash + holdings_value_before
             if trade_actions_by_date is not None:
-                # 訊號交易（BOLL + 葛蘭碧）：BUY / ADD 買到目標權重，SELL 清倉，HOLD 唔郁。
-                # 唔用半手門檻，亦唔用 actions / scores（trade_actions 優先）。
                 day = pd.Timestamp(date).normalize()
                 if day in trade_actions_by_date.index:
                     action_row = trade_actions_by_date.loc[day].copy()
                 else:
                     action_row = pd.Series("HOLD", index=tickers)
-                # 同一交易日同一隻股票只做一次：小時線一日有 7 個 bar，
-                # 唔過濾嘅話同一個 SELL 會被連續減碼 7 次（實測一日由 13,000 股變 500 股）。
-                for tk in tickers:
-                    if executed_day.get(tk) == day and str(action_row.get(tk, "HOLD")).upper() != "HOLD":
-                        action_row[tk] = "HOLD"
+                blocked_today = {tk for tk in tickers if executed_day.get(tk) == day}
+                for tk in blocked_today:
+                    action_row[tk] = "HOLD"
                 shares_before = dict(shares)
-                trial_trades, _tc, _ts = _trade_on_signal(
-                    date, price_row, tickers, weights, portfolio_value, cash, shares_before,
-                    fee_fn, action_row, max_weight,
-                )
-                estimated_fees = float(sum(tr["fee"] for tr in trial_trades))
-                trades, cash, shares = _trade_on_signal(
-                    date, price_row, tickers, weights, max(portfolio_value - estimated_fees, 0.0),
-                    cash, shares_before, fee_fn, action_row, max_weight,
-                )
+                if config.fee_rate == 0.0:
+                    trades, cash, shares = _trade_on_signal(
+                        date, price_row, tickers, weights, portfolio_value, cash, shares_before,
+                        fee_fn, action_row, max_weight, blocked_tickers=blocked_today,
+                    )
+                else:
+                    trial_trades, _tc, _ts = _trade_on_signal(
+                        date, price_row, tickers, weights, portfolio_value, cash, shares_before,
+                        fee_fn, action_row, max_weight, blocked_tickers=blocked_today,
+                    )
+                    estimated_fees = float(sum(tr["fee"] for tr in trial_trades))
+                    trades, cash, shares = _trade_on_signal(
+                        date, price_row, tickers, weights, max(portfolio_value - estimated_fees, 0.0),
+                        cash, shares_before, fee_fn, action_row, max_weight, blocked_tickers=blocked_today,
+                    )
                 trade_rows.extend(trades)
                 for trade_row in trades:
                     executed_day[trade_row["ticker"]] = day
+                logged_cap = float(max_weight) if max_weight is not None else (float(weights.max()) if len(weights) else 0.0)
                 rebalance_rows.append(
                     {
-                        "date": date, "objective": "signal_trade", "max_weight": float(weights.max()) if len(weights) else 0.0,
+                        "date": date, "objective": "signal_trade", "max_weight": logged_cap,
                         "portfolio_value_before": portfolio_value,
                         "traded_amount": float(sum(tr["amount"] for tr in trades)),
                         "fee": float(sum(tr["fee"] for tr in trades)),
@@ -730,28 +726,30 @@ def run_fixed_weight_rebalance_backtest(
                     }
                 )
             else:
-                # 三層跟蹤框架（actions）或趨勢過濾（scores）有傳入先至生效：
-                # 唔合格嘅股票權重歸零再重新分配；冇一隻合格就跳過呢次再平衡，維持原有持倉。
                 eff_weights = weights
                 if actions is not None:
                     current_w = pd.Series(
                         {tk: shares[tk] * price_row[j] / portfolio_value if portfolio_value > 0 else 0.0
                          for j, tk in enumerate(tickers)}
                     )
-                    eff_weights = rg.effective_weights(weights, actions, date, current_w)
+                    eff_weights = rg.effective_weights(weights, actions, date, current_w, max_weight=max_weight)
                 elif scores is not None:
                     eff_weights = sg.filtered_weights(weights, scores, date)
                 if eff_weights is not None:
                     shares_before = dict(shares)
-                    # 兩階段下單：先試算手續費，再以「總值 − 預估手續費」為基數真正下單
-                    trial_trades, _tc, _ts = _rebalance_to_target(
-                        date, price_row, tickers, eff_weights, portfolio_value, cash, shares_before, fee_fn
-                    )
-                    estimated_fees = float(sum(tr["fee"] for tr in trial_trades))
-                    trades, cash, shares = _rebalance_to_target(
-                        date, price_row, tickers, eff_weights, max(portfolio_value - estimated_fees, 0.0),
-                        cash, shares_before, fee_fn,
-                    )
+                    if config.fee_rate == 0.0:
+                        trades, cash, shares = _rebalance_to_target(
+                            date, price_row, tickers, eff_weights, portfolio_value, cash, shares_before, fee_fn
+                        )
+                    else:
+                        trial_trades, _tc, _ts = _rebalance_to_target(
+                            date, price_row, tickers, eff_weights, portfolio_value, cash, shares_before, fee_fn
+                        )
+                        estimated_fees = float(sum(tr["fee"] for tr in trial_trades))
+                        trades, cash, shares = _rebalance_to_target(
+                            date, price_row, tickers, eff_weights, max(portfolio_value - estimated_fees, 0.0),
+                            cash, shares_before, fee_fn,
+                        )
                     trade_rows.extend(trades)
                     rebalance_rows.append(
                         {
@@ -820,11 +818,13 @@ def build_latest_holdings(
 ) -> pd.DataFrame:
     """最後一個交易日的持倉表（含價格、市值、權重）。"""
     columns = ["ticker", "name", "shares", "price", "market_value", "weight"]
-    if daily_holdings.empty:
+    if daily_holdings.empty or daily_portfolio.empty:
         return pd.DataFrame(columns=columns)
 
-    last_date = daily_holdings["date"].max()
+    last_date = daily_portfolio.index[-1]
     latest = daily_holdings[daily_holdings["date"] == last_date].copy()
+    if latest.empty:
+        return pd.DataFrame(columns=columns)
     latest = latest.sort_values("market_value", ascending=False).reset_index(drop=True)
     return latest[columns]
 
@@ -845,8 +845,6 @@ def compute_backtest_metrics(
     n_days = len(total_value)
     years = max(n_days / du.TRADING_DAYS, 1e-9)
 
-    # IMPROVED: 風險調整後指標。原版回測摘要只有收益 / 回撤 / 換手，
-    # 冇 Sharpe / 波動，評分時無法判斷回報係咪用過高風險換返嚟。
     daily_ret = total_value.pct_change().dropna()
     _vol = float(daily_ret.std(ddof=1) * np.sqrt(du.TRADING_DAYS)) if len(daily_ret) > 1 else float("nan")
     _sharpe = float((daily_ret.mean() * du.TRADING_DAYS - config.risk_free) / _vol) if _vol and _vol > 0 else float("nan")
@@ -857,13 +855,19 @@ def compute_backtest_metrics(
     sell_total = float(trade_records.loc[trade_records["side"] == "SELL", "amount"].sum()) if not trade_records.empty else 0.0
     avg_value = float(total_value.mean())
 
+    ann_ret = (
+        (final_value / initial) ** (1.0 / years) - 1.0
+        if initial > 0 and final_value > 0
+        else (-1.0 if initial > 0 and final_value == 0 else float("nan"))
+    )
+
     return {
         "initial_capital": initial,
         "final_value": final_value,
         "final_cash": float(daily_portfolio["cash"].iloc[-1]),
         "final_holdings_value": float(daily_portfolio["holdings_value"].iloc[-1]),
         "total_return": final_value / initial - 1.0 if initial > 0 else float("nan"),
-        "annualized_return": (final_value / initial) ** (1.0 / years) - 1.0 if initial > 0 else float("nan"),
+        "annualized_return": ann_ret,
         "annualized_volatility": _vol,
         "sharpe": _sharpe,
         "max_drawdown": po.max_drawdown(total_value),
@@ -897,16 +901,22 @@ def filter_trades(
     tickers: Optional[List[str]] = None,
     sides: Optional[List[str]] = None,
 ) -> pd.DataFrame:
-    """按日期、資產、買賣方向篩選交易記錄。"""
+    """按日期、資產、買賣方向篩選交易記錄（日期區間含首尾整日，支援小時時間戳）。"""
     if trade_records.empty:
         return trade_records
 
     filtered = trade_records.copy()
     filtered["date"] = pd.to_datetime(filtered["date"])
     if start:
-        filtered = filtered[filtered["date"] >= pd.to_datetime(start)]
+        start_ts = pd.to_datetime(start)
+        filtered = filtered[filtered["date"] >= start_ts]
     if end:
-        filtered = filtered[filtered["date"] <= pd.to_datetime(end)]
+        end_ts = pd.to_datetime(end)
+        # 若 end 為純日期（00:00:00），包含該日所有日內小時成交（< 隔日 00:00:00）
+        if end_ts.hour == 0 and end_ts.minute == 0 and end_ts.second == 0 and end_ts.microsecond == 0:
+            filtered = filtered[filtered["date"] < end_ts + pd.Timedelta(days=1)]
+        else:
+            filtered = filtered[filtered["date"] <= end_ts]
     if tickers:
         filtered = filtered[filtered["ticker"].isin(tickers)]
     if sides:

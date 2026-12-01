@@ -88,23 +88,31 @@ def build_vol_frame(close: pd.Series, horizon: int = HORIZON) -> pd.DataFrame:
     所有特徵只用 t 及之前嘅價格（rolling / shift(正數)）；
     `target` 係 **t+1 至 t+horizon** 嘅日對數收益標準差（年化），即嚴格向前看。
     """
+    if horizon < 1:
+        raise ValueError(f"horizon 必須 >= 1，收到 {horizon}")
     s = pd.Series(close).astype(float).sort_index()
+    s = s.where(s > 0)
     log_ret = np.log(s).diff()
     frame = pd.DataFrame(index=s.index)
     frame["har_d"] = log_ret.abs() * np.sqrt(TRADING_DAYS)
     frame["har_w"] = log_ret.rolling(5).std() * np.sqrt(TRADING_DAYS)
     frame["har_m"] = log_ret.rolling(22).std() * np.sqrt(TRADING_DAYS)
     frame["vol_of_vol"] = frame["har_m"].rolling(22).std()
-    frame["ma_gap"] = s.rolling(5).mean() / s.rolling(20).mean() - 1.0
+    ma20 = s.rolling(20).mean().replace(0.0, np.nan)
+    frame["ma_gap"] = s.rolling(5).mean() / ma20 - 1.0
     frame["abs_ret_5"] = log_ret.abs().rolling(5).mean() * np.sqrt(TRADING_DAYS)
     # target：未來 horizon 日嘅已實現波動。shift(-h) 確保同特徵零重疊。
-    frame["target"] = log_ret.rolling(horizon).std().shift(-horizon) * np.sqrt(TRADING_DAYS)
-    return frame
+    if horizon == 1:
+        frame["target"] = log_ret.abs().shift(-1) * np.sqrt(TRADING_DAYS)
+    else:
+        frame["target"] = log_ret.rolling(horizon).std().shift(-horizon) * np.sqrt(TRADING_DAYS)
+    return frame.replace([np.inf, -np.inf], np.nan)
 
 
 def realised_vol(close: pd.Series, window: int = 22) -> pd.Series:
     """已實現波動（年化），做 naive 基準同圖表對照。"""
-    log_ret = np.log(pd.Series(close).astype(float).sort_index()).diff()
+    s = pd.Series(close).astype(float).sort_index()
+    log_ret = np.log(s.where(s > 0)).diff()
     return log_ret.rolling(window).std() * np.sqrt(TRADING_DAYS)
 
 
@@ -163,24 +171,28 @@ def _walk_forward_scores(
     horizon: int = HORIZON,
     block: int = WF_BLOCK,
     embargo: int = EMBARGO,
+    common_subset: Optional[Sequence[str]] = None,
 ) -> Optional[Dict[str, object]]:
-    """Purged walk-forward：訓練集永遠同測試集隔開 `embargo` 行。
+    """Purged walk-forward：訓練集永遠同測試集隔開 `max(embargo, horizon)` 行。
 
-    回傳 dict（predictions, actual, naive, n_train_last）或 None（樣本不足）。
+    若傳入 `common_subset`（例如 `RF_FEATURES`），HAR 與 RF 會在完全相同的日期樣本上評估，
+    令 R² 與 QLIKE 對比嚴格同口徑。
     """
-    usable = frame.dropna(subset=list(features) + ["target"])
+    eff_embargo = max(int(embargo), int(horizon))
+    drop_cols = list(common_subset) + ["target"] if common_subset is not None else list(features) + ["target"]
+    usable = frame.dropna(subset=drop_cols)
     n = len(usable)
-    if n < MIN_TRAIN_ROWS + block:
+    start = MIN_TRAIN_ROWS + eff_embargo
+    if n <= start:
         return None
 
     preds: List[float] = []
     actual: List[float] = []
     naive: List[float] = []
-    start = MIN_TRAIN_ROWS
     while start < n:
         end = min(start + block, n)
-        # 訓練集只到 start - embargo（因為 target 向前看 horizon，唔隔開就會同測試期重疊）
-        train_end = max(0, start - embargo)
+        # 訓練集只到 start - eff_embargo（target 向前看 horizon，隔開避免任何重疊）
+        train_end = max(0, start - eff_embargo)
         train = usable.iloc[:train_end]
         test = usable.iloc[start:end]
         if len(train) < MIN_TRAIN_ROWS or len(test) == 0:
@@ -188,7 +200,12 @@ def _walk_forward_scores(
             continue
         model = model_factory()
         model.fit(train[list(features)].to_numpy(dtype=float), train["target"].to_numpy(dtype=float))
-        preds.extend(np.asarray(model.predict(test[list(features)].to_numpy(dtype=float))).ravel().tolist())
+        pred_batch = np.clip(
+            np.asarray(model.predict(test[list(features)].to_numpy(dtype=float)), dtype=float).ravel(),
+            1e-6,
+            None,
+        )
+        preds.extend(pred_batch.tolist())
         actual.extend(test["target"].to_numpy(dtype=float).tolist())
         naive.extend(test["har_m"].to_numpy(dtype=float).tolist())
         start = end
@@ -217,7 +234,7 @@ def predict_volatility(
     """對資產池每隻股票預測未來 horizon 日年化波動，並做 walk-forward 評估。
 
     正式預測用 HAR（實測最好）；`include_rf=True` 會同時跑 RandomForest 做對照，
-    並在 detail 表列出兩者嘅 OOS 指標——報告可以直接用「RF 輸 HAR」呢個結果。
+    並在相同測試樣本上列出兩者嘅 OOS 指標——報告可以直接用「RF 輸 HAR」呢個結果。
     """
     rows: List[Dict[str, object]] = []
     forecast: Dict[str, float] = {}
@@ -231,17 +248,24 @@ def predict_volatility(
         n_estimators=RF_ESTIMATORS, max_depth=RF_MAX_DEPTH,
         random_state=RF_RANDOM_STATE, n_jobs=-1,
     )
+    common_cols = RF_FEATURES if include_rf else HAR_FEATURES
 
     for ticker in prices.columns:
         close = prices[ticker].dropna()
         frame = build_vol_frame(close, horizon=horizon)
 
-        har_scores = _walk_forward_scores(frame, HAR_FEATURES, har_factory, horizon=horizon)
-        rf_scores = _walk_forward_scores(frame, RF_FEATURES, rf_factory, horizon=horizon) if include_rf else None
+        har_scores = _walk_forward_scores(
+            frame, HAR_FEATURES, har_factory, horizon=horizon, common_subset=common_cols
+        )
+        rf_scores = (
+            _walk_forward_scores(frame, RF_FEATURES, rf_factory, horizon=horizon, common_subset=common_cols)
+            if include_rf
+            else None
+        )
 
         har_value = _fit_and_forecast_latest(frame, HAR_FEATURES, har_factory)
-        if not np.isfinite(har_value):
-            # 樣本不足 → naive：22 日已實現波動
+        if not np.isfinite(har_value) or har_value <= 0:
+            # 樣本不足或線性外推為非正值 → naive：22 日已實現波動
             rv = realised_vol(close, 22).dropna()
             har_value = float(rv.iloc[-1]) if len(rv) else float("nan")
 
@@ -282,20 +306,28 @@ def predict_volatility(
         })
 
     detail = pd.DataFrame(rows).set_index("股票代碼") if rows else pd.DataFrame()
-    mean = lambda xs: float(np.nanmean(xs)) if xs and np.isfinite(np.nanmean(xs)) else float("nan")
+
+    def _safe_mean(xs: Sequence[float]) -> float:
+        valid = [float(x) for x in xs if np.isfinite(x)]
+        return float(np.mean(valid)) if valid else float("nan")
+
+    mean_r2 = _safe_mean(r2_list)
+    mean_ql = _safe_mean(ql_list)
+    mean_r2_nv = _safe_mean(r2_naive_list)
+    mean_ql_nv = _safe_mean(ql_naive_list)
     message = (
         f"波動率預測（HAR-RV，horizon={horizon} 日）：{len(forecast)} 隻股票。"
-        f"walk-forward 平均 R² {mean(r2_list):+.3f}（naive {mean(r2_naive_list):+.3f}），"
-        f"平均 QLIKE {mean(ql_list):+.3f}（naive {mean(ql_naive_list):+.3f}）。"
+        f"walk-forward 平均 R² {mean_r2:+.3f}（naive {mean_r2_nv:+.3f}），"
+        f"平均 QLIKE {mean_ql:+.3f}（naive {mean_ql_nv:+.3f}）。"
     ) if r2_list else "波動率預測：樣本不足，全部回退到 22 日已實現波動。"
 
     return VolForecastResult(
         forecast=pd.Series(forecast, dtype=float).reindex(prices.columns),
         detail=detail,
-        oos_mean_r2=mean(r2_list),
-        oos_mean_qlike=mean(ql_list),
-        oos_mean_r2_naive=mean(r2_naive_list),
-        oos_mean_qlike_naive=mean(ql_naive_list),
+        oos_mean_r2=mean_r2,
+        oos_mean_qlike=mean_ql,
+        oos_mean_r2_naive=mean_r2_nv,
+        oos_mean_qlike_naive=mean_ql_nv,
         horizon=horizon,
         message=message,
     )
@@ -322,10 +354,14 @@ def covariance_from_vol(cov_matrix: pd.DataFrame, vol_forecast: pd.Series) -> pd
     """
     corr = correlation_from_cov(cov_matrix)
     sigma = vol_forecast.reindex(corr.index).astype(float)
-    fallback = np.sqrt(np.clip(np.diag(cov_matrix.to_numpy(dtype=float)), 1e-16, None))
-    sigma = sigma.fillna(pd.Series(fallback, index=corr.index))
+    fallback = pd.Series(
+        np.sqrt(np.clip(np.diag(cov_matrix.to_numpy(dtype=float)), 1e-16, None)),
+        index=corr.index,
+    )
+    sigma = sigma.where(np.isfinite(sigma) & (sigma > 0), fallback).clip(lower=1e-6)
     d = np.diag(sigma.to_numpy(dtype=float))
     cov = d @ corr.to_numpy(dtype=float) @ d
+    cov = 0.5 * (cov + cov.T)
     return pd.DataFrame(cov, index=corr.index, columns=corr.columns)
 
 
@@ -342,18 +378,26 @@ def inverse_vol_weights(vol_forecast: pd.Series, max_weight: float) -> pd.Series
     用途係「風險」對照組，唔係建議策略：實測 2025 年 inverse-vol 回報 +41.9%、
     MDD −12.1%，低過 1/N 嘅 +50.7%，但回撤細 2.6pp——報告要老實寫呢個取捨。
     """
-    inv = 1.0 / vol_forecast.clip(lower=1e-6)
-    weights = inv / inv.sum()
+    if vol_forecast is None or len(vol_forecast) == 0:
+        return pd.Series(dtype=float)
+    s = pd.Series(vol_forecast, dtype=float)
+    valid = s[np.isfinite(s) & (s > 0)]
+    if valid.empty:
+        return pd.Series(1.0 / len(s), index=s.index, dtype=float)
+    s_clean = s.where(np.isfinite(s) & (s > 0), float(valid.median())).clip(lower=1e-6)
+    inv = 1.0 / s_clean
+    weights = inv / float(inv.sum())
     cap = max(float(max_weight), 1.0 / len(weights))
-    for _ in range(50):
+    for _ in range(100):
         over = weights > cap + 1e-12
         if not over.any():
             break
         excess = float((weights[over] - cap).sum())
         weights[over] = cap
-        free = ~over
+        free = weights < cap - 1e-12
         if not free.any():
             break
-        weights[free] += excess * weights[free] / weights[free].sum()
+        weights[free] += excess * weights[free] / float(weights[free].sum())
+    weights = weights.clip(lower=0.0, upper=cap)
     total = float(weights.sum())
-    return weights / total if total > 0 else weights
+    return weights / total if total > 0 else pd.Series(1.0 / len(weights), index=weights.index, dtype=float)

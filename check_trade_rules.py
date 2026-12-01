@@ -125,12 +125,8 @@ def _cost_and_cap_checks(prices: pd.DataFrame, res, label: str = "") -> None:
               len(_pit_bad) == 1 and len(_latest_bad) == 0,
               f"point-in-time 捉到 {len(_pit_bad)} 筆 / 最新手數捉到 {len(_latest_bad)} 筆")
 
-        # 現行 code 嘅真實成交：必須全部合手數（呢個係原本就有的檢查，保留）
-        _bad_live = [(_d, _t, int(_s), du.lot_size(_t, _d))
-                     for _d, _t, _s in zip(res.trade_records["date"], res.trade_records["ticker"],
-                                           res.trade_records["shares"])
-                     if int(_s) % du.lot_size(_t, _d) != 0] if not res.trade_records.empty else []
-        print(f"  [info] 手數：現行 {len(res.trade_records)} 筆成交、{len(_bad_live)} 筆違規；"
+        # 現行 code 嘅真實成交：必須全部合手數（沿用上方 _bad 檢查結果）
+        print(f"  [info] 手數：現行 {len(res.trade_records)} 筆成交、{len(_bad)} 筆違規；"
               f"構造測試 point-in-time 捉 {len(_pit_bad)} / 最新手數捉 {len(_latest_bad)}")
 
     # ------------------------------------------------------------------
@@ -153,10 +149,25 @@ def _cost_and_cap_checks(prices: pd.DataFrame, res, label: str = "") -> None:
             trade_actions=_acts, max_weight=None)
         _mx2 = float(_nocap.daily_portfolio[_wcols].max().max())
         check("（對照）唔封頂時超配會出現（證明 cap 有作用）", _mx2 >= _mx, f"{_mx2:.2%} vs {_mx:.2%}")
-        _trim = int((_cap.trade_records["reason"] == "RISK_CAP_TRIM").sum()) if not _cap.trade_records.empty else 0
-        check("上限漂移修剪有觸發記錄（RISK_CAP_TRIM）", _trim >= 0, f"{_trim} 筆")
     else:
-        check("STRONG_BUY 封頂檢查", True, "mock 樣本無 STRONG_BUY，跳過")
+        check("STRONG_BUY 封頂檢查", True, f"{label or 'sample'} 無 STRONG_BUY，跳過")
+
+    # 決定性構造測試：某股票價格急升令權重漂移超過上限（15%），必須觸發 RISK_CAP_TRIM
+    _d = pd.bdate_range("2025-01-02", periods=6)
+    _syn_px = pd.DataFrame({
+        "0941.HK": [10.0, 10.0, 30.0, 30.0, 30.0, 30.0],
+        "0005.HK": [10.0, 10.0, 10.0, 10.0, 10.0, 10.0],
+    }, index=_d)
+    _syn_w = pd.Series({"0941.HK": 0.14, "0005.HK": 0.86})
+    _syn_acts = pd.DataFrame({
+        "0941.HK": ["BUY", "HOLD", "HOLD", "HOLD", "HOLD", "HOLD"],
+        "0005.HK": ["BUY", "HOLD", "HOLD", "HOLD", "HOLD", "HOLD"],
+    }, index=_d)
+    _syn_cap = bt.run_fixed_weight_rebalance_backtest(
+        _syn_px, _syn_w, initial_capital=1_000_000, fee_rate=0.0, rebalance_freq="D",
+        trade_actions=_syn_acts, max_weight=0.15)
+    _syn_trim = int((_syn_cap.trade_records["reason"] == "RISK_CAP_TRIM").sum()) if not _syn_cap.trade_records.empty else 0
+    check("（構造測試）持倉漂移超過單一資產上限時觸發 RISK_CAP_TRIM", _syn_trim > 0, f"{_syn_trim} 筆")
 
 
 def main() -> int:
@@ -387,6 +398,8 @@ def main() -> int:
           bool((r_trunc.loc[common_r] == r_full.loc[common_r]).all().all()))
 
     print("== 訊號回測 ==")
+    valid_reasons = {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL_PARTIAL", "SIGNAL_STRONG_BUY",
+                     "RISK_CAP_TRIM"}
     if args.mock:
         # 模擬數據：用合成價做兩隻股票
         dates = pd.bdate_range("2025-01-02", periods=120)
@@ -395,91 +408,82 @@ def main() -> int:
         p2 = 50.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.008, 120)))
         prices = pd.DataFrame({"0941.HK": p1, "0005.HK": p2}, index=dates)
         w = pd.Series({"0941.HK": 0.5, "0005.HK": 0.5})
-    else:
-        train = du.fetch_market_data(start=du.TRAIN_START, end=du.TRAIN_END, force_mock=False)
-        test = du.fetch_market_data(start=du.TEST_START, end=du.TEST_END, force_mock=False)
-        full_prices = pd.concat([train.prices, test.prices])
-        prices = test.prices
-        mu = du.annualized_mean_returns(train.prices.pct_change().dropna())
-        cov = du.annualized_covariance(train.prices.pct_change().dropna())
-        w = po.optimize_portfolio(mu, cov, objective="min_variance", max_weight=0.20).weights
-        # 2026-11-12：傳入成交量做量能確認（突破上軌要「當日量 > 20 日均量」）；
-        # 並且滯後一日執行，同 app.py 的 2025 tab 完全一致。
-        volume = du.load_locked_volume()
-        acts_full = tr.execution_actions(tr.panel_trade_actions(full_prices, volume=volume), lag=1)
-        acts = acts_full.loc[prices.index]
+        acts = tr.panel_trade_actions(prices)
         res = bt.run_fixed_weight_rebalance_backtest(
             prices, w, initial_capital=1_000_000, fee_rate=0.0, rebalance_freq="D", trade_actions=acts
         )
+        check("訊號回測跑得完（mock）", not res.is_empty)
+        check("訊號交易原因係 SIGNAL_*（mock）",
+              set(res.trade_records["reason"].unique()) <= valid_reasons if not res.trade_records.empty else True)
+
+        def _lot_ok() -> bool:
+            if res.trade_records.empty:
+                return True
+            for _d, _t, _s in zip(res.trade_records["date"], res.trade_records["ticker"],
+                                  res.trade_records["shares"]):
+                if int(_s) % du.lot_size(_t, _d) != 0:
+                    return False
+            return True
+        check("整手：所有交易股數都係「成交當日」手數倍數", _lot_ok())
+        # 買賣原因（mock）：每單交易都要有原因（mock 冇滯後，原因直接對返交易日）。
+        _reasons_m = tr.panel_trade_reasons(prices)
+        if not res.trade_records.empty:
+            _days_m = pd.to_datetime(res.trade_records["date"]).dt.normalize()
+            _has_m = [bool(_reasons_m.loc[d, t]) if d in _reasons_m.index and t in _reasons_m.columns else False
+                      for d, t in zip(_days_m, res.trade_records["ticker"])]
+            check("每單 mock 交易都有買賣原因", all(_has_m), f"n={len(_has_m)}, missing={_has_m.count(False)}")
+        else:
+            check("每單 mock 交易都有買賣原因", True, "無交易")
+    else:
+        train = du.load_locked_prices(force_mock=False)
+        test = du.load_test_prices(force_mock=False)
+        full_prices = pd.concat([train.prices, test.prices])
+        prices = test.prices
+        mu = du.annualized_mean_returns(du.daily_returns(train.prices))
+        cov = du.annualized_covariance(du.daily_returns(train.prices))
+        prof_cons = rp.RISK_PROFILES["conservative"]
+        w = po.optimize_portfolio(mu, cov, objective=prof_cons.objective, max_weight=prof_cons.max_weight).weights
+        # 2026-11-12：傳入成交量做量能確認（突破上軌要「當日量 > 20 日均量」）；
+        # 並且滯後一日執行，同 app.py 的 2025 tab 完全一致。
+        volume = du.load_locked_volume(force_mock=False)
+        acts_full = tr.execution_actions(tr.panel_trade_actions(full_prices, volume=volume), lag=1)
+        acts = acts_full.loc[prices.index]
+        res = bt.run_fixed_weight_rebalance_backtest(
+            prices, w, initial_capital=1_000_000, fee_rate=0.0, rebalance_freq="D",
+            trade_actions=acts, max_weight=prof_cons.max_weight,
+        )
         check("訊號回測跑得完", not res.is_empty)
-        check("訊號交易原因係 SIGNAL_*",
-              set(res.trade_records["reason"].unique())
-              <= {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL_PARTIAL", "SIGNAL_STRONG_BUY"}
+        check("訊號交易原因係 SIGNAL_* 或 RISK_CAP_TRIM",
+              set(res.trade_records["reason"].unique()) <= valid_reasons
               if not res.trade_records.empty else True)
-        # 買賣原因（2026-11-12 新增）：每單真實交易都要有原因，
+        # 買賣原因（2026-11-12 新增）：每單訊號交易都要有原因（RISK_CAP_TRIM 屬風控修剪），
         # 原因要同 app.py 一樣滯後一日（t 日訊號嘅原因，t+1 日執行嗰陣先用得）。
         reasons_full = tr.panel_trade_reasons(full_prices, volume=volume)
         reasons_lagged = reasons_full.shift(1).fillna("").loc[prices.index]
-        if not res.trade_records.empty:
-            _days = pd.to_datetime(res.trade_records["date"]).dt.normalize()
+        sig_trades = res.trade_records[res.trade_records["reason"] != "RISK_CAP_TRIM"] if not res.trade_records.empty else res.trade_records
+        if not sig_trades.empty:
+            _days = pd.to_datetime(sig_trades["date"]).dt.normalize()
             _has = [bool(reasons_lagged.loc[d, t]) if d in reasons_lagged.index and t in reasons_lagged.columns else False
-                    for d, t in zip(_days, res.trade_records["ticker"])]
-            check("每單真實交易都有買賣原因", all(_has), f"n={len(_has)}, missing={_has.count(False)}")
+                    for d, t in zip(_days, sig_trades["ticker"])]
+            check("每單真實訊號交易都有買賣原因", all(_has), f"n={len(_has)}, missing={_has.count(False)}")
         else:
-            check("每單真實交易都有買賣原因", True, "無交易")
+            check("每單真實訊號交易都有買賣原因", True, "無交易")
         check("訊號回測有交易", len(res.trade_records) > 0, f"n={len(res.trade_records)}")
         # 預設關閉等價：唔傳 trade_actions 就係原本嘅固定權重回測
         res_old = bt.run_fixed_weight_rebalance_backtest(
             prices, w, initial_capital=1_000_000, fee_rate=0.0, rebalance_freq="D"
         )
-        check("唔傳 trade_actions 仍係舊回測（原因 REBALANCE）", set(res_old.trade_records["reason"].unique()) <= {"REBALANCE"} if not res_old.trade_records.empty else True)
+        check("唔傳 trade_actions 仍係舊回測（原因 REBALANCE）",
+              set(res_old.trade_records["reason"].unique()) <= {"REBALANCE"} if not res_old.trade_records.empty else True)
         # 第一日唔係無條件建倉：訊號交易嗰陣，2025-01-02 只會跟訊號，唔會自動買滿。
-        # （2025-01-02 嗰日加權重嘅股票訊號係 HOLD／SELL，BUY 訊號嗰啲權重係 0%，所以 0 單。）
         jan2 = res.trade_records[res.trade_records["date"] == "2025-01-02"]
-        # 原本寫死「第一日 0 單」是舊資產池的巧合結果；換池後 2025-01-02 有 1 隻出 BUY 訊號。
-        # 保留原本嘅真正意圖：第一日只跟訊號，唔會無條件把組合買滿（現金仍佔大部分）。
         jan2_cash = float(res.daily_portfolio.loc["2025-01-02", "cash"])
         check("第一日（2025-01-02）唔係無條件建倉（現金仍 >= 50%）",
               jan2_cash >= 1_000_000.0 * 0.5, f"n={len(jan2)}, cash={jan2_cash:,.0f}")
         print(f"  [info] 訊號回測 2025 保守型：${res.metrics['final_value']:,.0f}（{res.metrics['total_return']:+.2%}，{len(res.trade_records)} 單）vs 舊回測 ${res_old.metrics['final_value']:,.0f}（{res_old.metrics['total_return']:+.2%}，{len(res_old.trade_records)} 單）")
-        _cost_and_cap_checks(prices, res, "mock")
-        print(f"\n通過 {PASSED} / {PASSED + FAILED} 項")
-        return 0 if FAILED == 0 else 1
-
-    acts = tr.panel_trade_actions(prices)
-    res = bt.run_fixed_weight_rebalance_backtest(
-        prices, w, initial_capital=1_000_000, fee_rate=0.0, rebalance_freq="D", trade_actions=acts
-    )
-    check("訊號回測跑得完（mock）", not res.is_empty)
-    # 2026-11-12：SELL 由「清倉」改為「減碼 50%」，所以唔再檢查「持股 = 0」，
-    # 改為檢查減碼單嘅股數唔超過當時持倉（唔可以賣凸），同埋整手。
-    # 2026-11-16：新增 "RISK_CAP_TRIM"（持倉因價格上漲漂移到單一資產上限以上時強制修剪）。
-    valid_reasons = {"SIGNAL_BUY", "SIGNAL_ADD", "SIGNAL_SELL_PARTIAL", "SIGNAL_STRONG_BUY",
-                     "RISK_CAP_TRIM"}
-    check("訊號交易原因係 SIGNAL_*（mock）", set(res.trade_records["reason"].unique()) <= valid_reasons if not res.trade_records.empty else True)
-    # 手數要按「成交當日」計（point-in-time）：1211.HK 喺 2025-09-19 由 500 改為 100，
-    # 用最新值回溯會令之前嘅交易看似合規、實際係 look-ahead。
-    def _lot_ok() -> bool:
-        if res.trade_records.empty:
-            return True
-        for _d, _t, _s in zip(res.trade_records["date"], res.trade_records["ticker"],
-                              res.trade_records["shares"]):
-            if int(_s) % du.lot_size(_t, _d) != 0:
-                return False
-        return True
-    check("整手：所有交易股數都係「成交當日」手數倍數", _lot_ok())
-    # 買賣原因（mock）：每單交易都要有原因（mock 冇滯後，原因直接對返交易日）。
-    _reasons_m = tr.panel_trade_reasons(prices)
-    if not res.trade_records.empty:
-        _days_m = pd.to_datetime(res.trade_records["date"]).dt.normalize()
-        _has_m = [bool(_reasons_m.loc[d, t]) if d in _reasons_m.index and t in _reasons_m.columns else False
-                  for d, t in zip(_days_m, res.trade_records["ticker"])]
-        check("每單 mock 交易都有買賣原因", all(_has_m), f"n={len(_has_m)}, missing={_has_m.count(False)}")
-    else:
-        check("每單 mock 交易都有買賣原因", True, "無交易")
 
     # ------------------------------------------------------------------
-    # 執行層衞生檢查（2026-11-12 新增）
+    # 執行層衞生檢查（2026-11-12 新增，真數據同 mock 都跑）
     # ------------------------------------------------------------------
     print("\n== 執行層衞生檢查 ==")
 
@@ -500,26 +504,26 @@ def main() -> int:
     else:
         check("同一交易日同一股票最多一筆交易", True, "無交易")
 
-    # 3) 小時線快取唔可以係 mock（曾被 mock-hourly 覆寫，令 2025 回測用假價，實測差 40–93%）
-    meta = du.json_metadata(f"data/{du.HOURLY_TEST_FILE}")
-    check("小時線 JSON 來源唔係 mock", "mock" not in str(meta.get("source", "")).lower(),
-          f"source={meta.get('source')}")
+    if not args.mock:
+        # 3) 小時線快取唔可以係 mock（曾被 mock-hourly 覆寫，令 2025 回測用假價，實測差 40–93%）
+        meta = du.json_metadata(f"data/{du.HOURLY_TEST_FILE}")
+        check("小時線 JSON 來源唔係 mock", "mock" not in str(meta.get("source", "")).lower(),
+              f"source={meta.get('source')}")
 
-    # 4) 小時線每日最後一支 bar 要同平日線收盤（否則調整股息校正壞咗）
-    try:
-        hourly = du.load_test_hourly_prices().prices
-        daily = du.load_test_prices().prices
-        last_bar = hourly.groupby(hourly.index.date).last()
-        last_bar.index = pd.to_datetime(last_bar.index)
-        common = daily.index.intersection(last_bar.index)
-        rel = ((last_bar.loc[common] - daily.loc[common]).abs() / daily.loc[common]).to_numpy()
-        check("小時線最後 bar ≈ 日線收盤（最大差 < 1%）", bool(np.nanmax(rel) < 0.01),
-              f"max={np.nanmax(rel):.4%}")
-    except Exception as exc:  # noqa: BLE001
-        check("小時線最後 bar ≈ 日線收盤（最大差 < 1%）", False, str(exc))
+        # 4) 小時線每日最後一支 bar 要同平日線收盤（否則調整股息校正壞咗）
+        try:
+            hourly = du.load_test_hourly_prices().prices
+            daily = du.load_test_prices().prices
+            last_bar = hourly.groupby(hourly.index.date).last()
+            last_bar.index = pd.to_datetime(last_bar.index)
+            common = daily.index.intersection(last_bar.index)
+            rel = ((last_bar.loc[common] - daily.loc[common]).abs() / daily.loc[common]).to_numpy()
+            check("小時線最後 bar ≈ 日線收盤（最大差 < 1%）", bool(np.nanmax(rel) < 0.01),
+                  f"max={np.nanmax(rel):.4%}")
+        except Exception as exc:  # noqa: BLE001
+            check("小時線最後 bar ≈ 日線收盤（最大差 < 1%）", False, str(exc))
 
-
-    _cost_and_cap_checks(prices, res, "real")
+    _cost_and_cap_checks(prices, res, "mock" if args.mock else "real")
     print(f"\n通過 {PASSED} / {PASSED + FAILED} 項")
 
     return 0 if FAILED == 0 else 1
