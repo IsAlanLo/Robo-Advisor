@@ -286,7 +286,19 @@ def _check_apptest_pages(force_mock: bool) -> list[bool]:
     chat_btns_unack = [b for b in at_gate.button if b.key == "trade_chat_open_btn"]
     checks.append(_check("僅完成問卷但未確認合規時，機械人按鈕仍隱藏", not at_gate.exception and len(chat_btns_unack) == 0))
 
-    # 3) Unlocked session: verify all 8 pages render cleanly without exceptions
+    # 2b) Direct loader signature check for HSI benchmarks (real + mock)
+    for fm in ([True] if force_mock else [False, True]):
+        hsi_s = du.load_hsi_prices(force_mock=fm)
+        hsit_s = du.load_hsi_total_prices(force_mock=fm)
+        checks.append(
+            _check(
+                f"HSI 與總回報代理載入正常（force_mock={fm}）",
+                len(hsi_s) > 100 and (hsi_s > 0).all() and len(hsit_s) > 100 and (hsit_s > 0).all(),
+                f"hsi={len(hsi_s)}, hsi_tr={len(hsit_s)}",
+            )
+        )
+
+    # 3) Unlocked session: verify all 8 pages render cleanly without exceptions, errors, or unexpected warnings
     page_keys = [
         ("assess", "風險評估"),
         ("regulatory", "監管與合規"),
@@ -322,9 +334,32 @@ def _check_apptest_pages(force_mock: bool) -> list[bool]:
             ap.checkbox[0].set_value(True).run()
         elapsed = time.perf_counter() - t_page
         has_chat = any(b.key == "trade_chat_open_btn" for b in ap.button)
-        ok = (not ap.exception) and has_chat
-        detail = f"{elapsed:.2f}s" + (f" exc={ap.exception[0].message}" if ap.exception else "")
-        checks.append(_check(f"頁面 [{label}] ({page_key}) 載入正常且機械人已解鎖", ok, detail))
+        unexpected_warns = [
+            w.value for w in ap.warning
+            if not (force_mock and "simulated (mock) data" in w.value)
+        ]
+        ok = (not ap.exception) and (not ap.error) and (not unexpected_warns) and has_chat
+        parts = [f"{elapsed:.2f}s"]
+        if ap.exception:
+            parts.append(f"exc={ap.exception[0].message}")
+        if ap.error:
+            parts.append(f"err={ap.error[0].value}")
+        if unexpected_warns:
+            parts.append(f"warn={unexpected_warns[0]}")
+        checks.append(_check(f"頁面 [{label}] ({page_key}) 零錯誤零異常警告且機械人已解鎖", ok, ", ".join(parts)))
+
+        if page_key == "oos":
+            metric_map = {m.label: m.value for m in ap.metric}
+            hsi_p_val = metric_map.get("vs HSI (price)", "")
+            hsi_t_val = metric_map.get("vs HSI (total return)", "")
+            hsi_ok = ("pp" in hsi_p_val) and ("pp" in hsi_t_val) and ("N/A" not in hsi_p_val) and ("N/A" not in hsi_t_val)
+            checks.append(
+                _check(
+                    "2025 實戰回測恆指對照指標（價格與總回報）正常顯示非 N/A",
+                    hsi_ok,
+                    f"price={hsi_p_val!r}, total={hsi_t_val!r}",
+                )
+            )
 
     return checks
 

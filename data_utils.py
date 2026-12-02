@@ -1039,12 +1039,18 @@ def fetch_hsi_prices(start: str = HSI_START, end: str = HSI_END) -> pd.Series:
     return series.sort_index()
 
 
+def _simulate_hsi_prices() -> pd.Series:
+    """生成 2025 年模擬恆生指數日線序列（供 force_mock 模式與離線測試用）。"""
+    series = _simulate_close([HSI_TICKER], start=HSI_START, end=TEST_END, seed=42)[HSI_TICKER]
+    series = series / float(series.iloc[0]) * 19623.32
+    series.name = "HSI"
+    return series.sort_index()
+
+
 def download_hsi_json(path, force_mock: bool = False) -> pd.Series:
     """下載恆指 2025 年日線並存成 JSON（用 prices_to_json 嘅同一格式）。"""
     if force_mock:
-        series = _simulate_close([HSI_TICKER], start=HSI_START, end=TEST_END, seed=42)[HSI_TICKER]
-        series = series / float(series.iloc[0]) * 19623.32
-        series.name = "HSI"
+        series = _simulate_hsi_prices()
         source = "mock"
     else:
         series = fetch_hsi_prices()
@@ -1054,9 +1060,12 @@ def download_hsi_json(path, force_mock: bool = False) -> pd.Series:
     return series
 
 
-def load_hsi_prices(data_dir: str = "data") -> pd.Series:
-    """讀恆指 2025 年日線：優先讀 data/hsi_2025.json，冇檔或損毀先即時下載。"""
+def load_hsi_prices(data_dir: str = "data", force_mock: bool = False) -> pd.Series:
+    """讀恆指 2025 年日線：force_mock 時回傳模擬恆指；否則優先讀 data/hsi_2025.json，冇檔或損毀先即時下載。"""
     from pathlib import Path as _Path
+
+    if force_mock:
+        return _simulate_hsi_prices()
 
     hsi_path = _Path(data_dir) / HSI_FILE
     if hsi_path.exists():
@@ -1103,14 +1112,19 @@ def fetch_hsi_total_prices(start: str = HSI_START, end: str = HSI_END) -> pd.Ser
     return series.sort_index()
 
 
+def _simulate_hsi_total_prices() -> pd.Series:
+    """生成 2025 年模擬恆指總回報代理（於模擬恆指上累進 +4% 年化股息）。"""
+    base = _simulate_close([HSI_TICKER], start=HSI_START, end=TEST_END, seed=42)[HSI_TICKER]
+    div_factor = 1.04 ** (np.arange(len(base)) / TRADING_DAYS)
+    series = (base / float(base.iloc[0]) * 100.0) * div_factor
+    series.name = "HSI_TOTAL"
+    return series.sort_index()
+
+
 def download_hsi_total_json(path, force_mock: bool = False) -> pd.Series:
     """下載恆指總回報代理並存成 JSON（同 prices_to_json 同一格式）。"""
     if force_mock:
-        # mock：用 ^HSI 模擬價再乘固定 +4% 年化股息累進，令總回報代理與價格指數具合理差距
-        base = _simulate_close([HSI_TICKER], start=HSI_START, end=TEST_END, seed=42)[HSI_TICKER]
-        div_factor = 1.04 ** (np.arange(len(base)) / TRADING_DAYS)
-        series = (base / float(base.iloc[0]) * 100.0) * div_factor
-        series.name = "HSI_TOTAL"
+        series = _simulate_hsi_total_prices()
         source = "mock"
     else:
         series = fetch_hsi_total_prices()
@@ -1120,9 +1134,12 @@ def download_hsi_total_json(path, force_mock: bool = False) -> pd.Series:
     return series
 
 
-def load_hsi_total_prices(data_dir: str = "data") -> pd.Series:
-    """讀恆指總回報代理（2800.HK）；冇檔或損毀就即時下載。"""
+def load_hsi_total_prices(data_dir: str = "data", force_mock: bool = False) -> pd.Series:
+    """讀恆指總回報代理（2800.HK）：force_mock 時回傳模擬序列；否則優先讀本地 JSON，冇檔或損毀就即時下載。"""
     from pathlib import Path as _Path
+
+    if force_mock:
+        return _simulate_hsi_total_prices()
 
     path = _Path(data_dir) / HSI_TOTAL_FILE
     if path.exists():
