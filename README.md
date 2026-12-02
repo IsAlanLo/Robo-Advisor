@@ -1,736 +1,429 @@
-# 港股 Robo-Advisor & Portfolio Optimisation Dashboard（課程原型）
+# Hong Kong Stock Robo-Advisor & Portfolio Optimisation Dashboard
 
-AI & Machine Learning in FinTech 課程專案原型。固定資產池為 10 隻港股，流程為
-「風險問卷 → 風險等級 → Markowitz 推薦組合（可選 ML 增強）→ 模擬持倉與交易明細 →
-2025 年樣本外回測」。
+**COM3115 Financial Technology — Track 2: AI & Machine Learning in FinTech**
 
-> 課程原型，**不構成投資建議**。
+A rule-based, end-to-end Hong Kong equity Robo-Advisor prototype built with Python and Streamlit. Starting from an 8-question investor suitability questionnaire, the system maps each investor to a risk profile, constructs a constrained Markowitz portfolio across a fixed 10-stock HKEX universe, supports dual-track machine learning enhancements (return forecasting and volatility forecasting), simulates HKEX-compliant board-lot and tick-rounded trading, evaluates strictly out-of-sample 2025 performance against multiple benchmarks, and includes a compliance-gated AI trade explainer grounded exclusively in the actual trade log and trading rules.
 
-## 規則（Rules）
+> **Disclaimer**: This application is an academic course prototype for technical demonstration and educational discussion only. It does **not** constitute investment advice, an offer, or a solicitation to buy or sell any security. Historical data, backtests, and model outputs do not indicate future performance.
 
-以下係呢個 app 全部鎖死咗嘅規則同假設。改任何一條都要組員一齊決定，唔好自己偷偷改。
+---
 
-### 1. 鎖定設定（側邊欄唔可以再改）
+## Table of Contents
 
-| 項目 | 設定 |
-| --- | --- |
-| 訓練期 | **2020-01-01 → 2024-12-31**（鎖死） |
-| 測試期 | **2025 年**（只用嚟評估，見規則 3） |
-| 初始資金 | **HK$1,000,000**（鎖死） |
-| 再平衡頻率 | **每日**（每個交易日收市，鎖死） |
-| 手續費 | **$0**（唔計交易成本 —— 2026-11-16 組別決定） |
+1. [System Architecture](#1-system-architecture)
+2. [Quick Start](#2-quick-start)
+3. [Application Overview (8 Pages + AI Explainer)](#3-application-overview-8-pages--ai-explainer)
+4. [Data Pipeline & HKEX Market Microstructure](#4-data-pipeline--hkex-market-microstructure)
+5. [Risk Profiling & Portfolio Optimisation Engine](#5-risk-profiling--portfolio-optimisation-engine)
+6. [Rule-Based Trading Engine & Signal Analytics](#6-rule-based-trading-engine--signal-analytics)
+7. [Machine Learning: Dual-Track Evaluation](#7-machine-learning-dual-track-evaluation)
+8. [2025 Out-of-Sample Backtest Results](#8-2025-out-of-sample-backtest-results)
+9. [Regulatory & Algorithmic Governance Analysis (Hong Kong)](#9-regulatory--algorithmic-governance-analysis-hong-kong)
+10. [Automated Verification Suite](#10-automated-verification-suite)
+11. [Project Structure](#11-project-structure)
+12. [Limitations & Roadmap](#12-limitations--roadmap)
+13. [References](#13-references)
 
-### 2. 資金假設：全部錢買股票
+---
 
-- **唔主動揸現金。**優化器強制股票權重加埋 = 100%，bot 唔會自己決定留現金。
-- 整手交易買唔到一手而剩低嘅零頭現金，**唔計利息**（純粹係買唔到，唔係一個投資決定）。
-- （2026-11-11 曾經試過加現金選項：現金做第 11 隻資產、年息 3%，保守型會揸 20%、平衡型 30%，
-  但 2025 年係升市年，保守／平衡跑輸恆指 6–8 個百分點；使用者決定拎走，返去全倉股票。）
+## 1. System Architecture
 
-### 3. 數據規則：2025 年絕對唔用嚟訓練
+Data flows strictly in one direction from locked local JSON snapshots to quantitative modules and the Streamlit frontend. No module outside `download_data.py` makes unsolicited network calls during backtesting, guaranteeing deterministic, reproducible results across every run.
 
-- **`download_data.py` 係唯一會 call yfinance 嘅腳本。**佢下載數據存成 JSON，
-  之後 `app.py`、`check_*.py`、`backtest_2025.py` 全部只讀 JSON，冇一個會自己上網。
-  2026-11-11 返用 yfinance（之前短暫轉過富途，但富途 K_60M 小時線令 MA5 變階梯狀，
-  真實 yfinance 小時線 MA5 平滑）。
-- **K 線 OHLC 有本地快取**（`data/ohlc_<ticker>.json` 日K、`data/ohlc_hourly_<ticker>.json` 小時K）：
-  第一次開某隻股票下載一次，之後直接讀檔。快取會驗證來源（一定要係 yfinance）同埋小時線日內有變化——
-  如果快取係 mock／壞數據（每日得 1 個收市價，令 MA5 變階梯狀），會自動重新由 yfinance 下載，唔會靜靜哋用錯數據。
-- 訓練用日線：2020-01-01 → 2024-12-31，實際對齊後面板係 1,230 行（2020-01-02 → 2024-12-31）。
-  現時資產池 10 隻全部在 2020 年前已上市，所以 `dropna` 後由第一個交易日開始，唔會再被晚上市嘅股票拖後。
-- 2025 年測試用**小時線**（約 1,707 個 bar，2025-01-02 09:30 → 2025-12-31，yfinance 1h 每日 7 支）。
-  yfinance 1h 返嚟嘅係未調整股息嘅 raw 價，要用 `adjust_hourly_with_daily` 用日線調整價逐日校正
-  （唔校正 2025 年回報會低估；實測高息股例如 0883.HK、0941.HK、2638.HK 差距最明顯，派息少嘅 0981.HK、1211.HK 接近 0%）。
-  分鐘線唔用：yfinance 1 分鐘數據只保留最近約 7 日，2025 年攞唔到。
-- 2025 年數據**只用嚟評估**：權重同 ML 模型全部由 2020–2024 計出，2025 年唔會用嚟重新計權重，
-  亦唔會用嚟訓練。訓練期同測試期完全唔重疊。
-- 恆指對照數據存成 `data/hsi_2025.json`（yfinance ^HSI，2025-01-02 收 19,623.32 → 2025-12-31 收 25,630.54，
-  全年 +30.61%）。下載時 end 設做 2026-01-01，先包埋 12 月 31 號除夕半日市。
-
-### 4. 交易規則：按港交所規矩交易
-
-| 規則 | 內容 |
-| --- | --- |
-| 整手交易 | **唔可以買碎股**，買賣一定係手數倍數。手數（港交所核實）：0981 中芯國際 500、0005 匯豐 400、1299 友邦 200、0883 中海油 1,000、0823 領展 100、1177 中生製藥 1,000、6055 中煙香港 1,000、2638 港燈 500、0941 中移動 500、1211 比亞迪 100。 |
-| 買賣訊號（2026-11-12 版，半手規則已刪除） | 買賣由 **BOLL 布林線 + 葛蘭碧八大法則 + 量能確認 + 市場狀態路由** 觸發（`trade_rules.py`）。<br>**BOLL**：穿越上軌 + MACD 低位金叉 + **當日量 > 20 日均量** = **STRONG_BUY**（突破買入，回測超配 1.15 倍）；穿越下軌 = BUY（超賣）；由下向上穿越中線 = ADD；由上向下穿越中線 = SELL。<br>**葛蘭碧**（MA5/10/20/60/120/250 各出一票，≥3 票多數）：穿越 MA 向上（MA 唔跌）= BUY；貼近 MA 守得住再升 = ADD；遠低於 MA（> 5%）= BUY；穿越 MA 向下（MA 唔升）= SELL；喺 MA 下面反彈失敗 = SELL；遠高於 MA（> 5%）= SELL。<br>**合併**：兩邊衝突就 HOLD；STRONG_BUY 優先壓過葛蘭碧賣出。<br>**市場狀態路由**：bull（單邊升市）SELL → HOLD；range（震盪市）**忽略葛蘭碧 MA 穿越，只跟 BOLL**；bear 正常合併。<br>**執行**：STRONG_BUY 買到目標權重 × 1.15、BUY／ADD 買到目標權重、**SELL 減碼 50%（唔再清倉）**、HOLD 唔郁。<br>**兩條執行鐵律（2026-11-12）**：① **訊號滯後一日執行**——t 日收市先計出訊號，t+1 日先落單，避免用當日收市價喺日內偷跑（look-ahead）；② **同一隻股票同一交易日只執行一次動作**——小時線一日 7 個 bar，唔去重嘅話一個 SELL 會被連續減碼 7 次（實測 2638.HK 一日由 13,000 股減到 500 股）。 |
-| 檔位價 | 成交價必須係港交所檔位價（`round_to_tick`，例如 $20–$100 檔位 $0.05：80.2753 → 80.30、68.27 → 68.25）。價 × 股數 = 金額永遠準確到仙。 |
-| 先賣後買 | 每個再平衡日先賣出超額持倉騰出現金，再買入唔夠嘅股票。 |
-| 目標市值 | 目標市值 = 目標權重 × 當日收市組合總值。 |
-| 不做空 | 權重 ≥ 0；權重和 = 1；單隻股票 ≤ 上限（見規則 6）。 |
-| 無未來函數 | 再平衡日嘅權重只可以用嗰日及之前嘅數據估計 μ 同 Σ。暖機期前 60 個交易日唔建倉。 |
-| 成交價 | 當日收市價（樂觀假設：無滑價、無買賣差價，報告要寫清楚）。 |
-
-### 5. 問卷規則：分數唔俾用家睇
-
-- 問卷 8 題，每題 1–4 分，總分 8–32 分，但**唔顯示分數**，亦唔顯示分數區間 → 風險等級嘅對照。
-- 用家只會見到：風險等級、目標函數、單資產上限。分數只係內部計分。
-
-### 6. 優化規則
-
-| 等級 | 總分（內部） | 目標函數 | 單資產上限 |
-| --- | --- | --- | --- |
-| 保守型 Conservative | 8 – 16 | `min_variance` | 15% |
-| 平穩型 Balanced | 17 – 24 | `max_sharpe` | 20% |
-| 進取型 Aggressive | 25 – 32 | `max_return` | 25% |
-
-問卷 8 題（2026-11-11 由 5 題擴充），次序跟銀行問卷常見做法
-（目標 → 年期 → 財務狀況 → 經驗 → 風險意願）：投資目標、投資期限、
-最長投資年期、收入分配百分比、緊急備用資金（預留幾多個月支出）、投資經驗、
-可接受最大回撤、短期下跌 15% 的反應。Q2（最大回撤）同銀行問卷嘅 Q9（一年價格波動）實質係同一條問題，
-保留 Q2、刪 Q9，唔好重複計同一個維度。
-
-- 約束一律為 `sum(w) = 1`、`w >= 0`（不做空）、`w <= 上限`；無風險利率 3%；
-  求解器 `scipy.optimize.minimize(method="SLSQP")`，求解後再做一次可行性投影（`cap_and_normalise`）。
-- 訓練期歷史 μ 最高三隻係 1211.HK +53.7%、0981.HK +34.7%、0883.HK +24.4%，
-  所以進取型權重集中喺 μ 最高嘅四隻（0981／0883／6055／1211 各 25%，上限 25%）。
-- 高 Beta 池 0% 權重唔係 bug：訓練期高 Beta 股 μ 多為負，optimizer 主動避開，Beta ≠ 回報。
-
-### 7. ML 規則
-
-| 項目 | 設定 |
-| --- | --- |
-| 特徵 | lag returns 1/2/3/5/10/20、MA5/MA20 比率、20 日滾動波動、RSI14 |
-| target | 未來 5 日收益 `shift(-5)` |
-| 模型 | `RandomForestRegressor(n_estimators=120, max_depth=3, random_state=42)` |
-| 切分 | 按時間 80% / 20%，**不 shuffle**，測試集嚴格在訓練集之後 |
-| 年化 | `pred_5d × 250/5 = ×50` |
-| 截尾 | 5 日預測截尾到 ±1.2%（年化 ±60%），原始值保留在診斷表 |
-| fallback | 樣本不足（可用樣本 < 150）或訓練失敗 → 回退到歷史年化平均收益並標註 |
-
-**誠實報告：** 收益 ML 喺 2025 年樣本外平均 R² **−0.10**（差過猜平均值），
-歷史收益版回測好過 ML 版。ML 唔係萬能，報告要寫出嚟，唔好只報好嘅數字。
-ML 只替換 μ，唔替換 Σ，否則無法歸因差異來源。
-
-### 7b. 波動率模型（2026-11-16 新增，`volatility.py`）
-
-**換方向的理由：** 收益測唔到，但波動率測得到。日線技術特徵對 5 日收益幾乎冇解釋力
-（R² −0.10），但波動率有聚集性（volatility clustering），今日高波動會延續到明日。
-把 ML 放在它真正擅長的維度，是更誠實也更有效的用法。
-
-| 項目 | 設定 |
-| --- | --- |
-| 模型 | **HAR-RV**（Corsi 2009）：日／週／月三個分量 + Ridge(alpha=1.0) |
-| 對照 | RandomForest(200 棵, depth=4) 同 naive（22 日已實現波動） |
-| target | 未來 5 日已實現波動（`rolling(5).std().shift(-5)`，**嚴格向前看**） |
-| 評估 | purged walk-forward：每 50 行滾動、**embargo = 5 行**（因為 target 向前看 5 日） |
-| 損失 | QLIKE（`mean(log σ̂² + σ²/σ̂²)`，對低估波動懲罰較重，適合風險管理） |
-
-**實測（2020–2024，10 隻港股；`python check_volatility.py` 每次重算並斷言，HAR 與 RF 在相同測試日期評估）：**
-
-| 模型 | 平均 R² | 平均 QLIKE | QLIKE 勝 naive |
-| --- | --- | --- | --- |
-| **HAR-RV** | **+0.022** | **−1.464** | **8 / 10** |
-| RandomForest | −0.086 | −1.402（輸 HAR） | — |
-| naive（22 日已實現波動） | −0.095 | −1.396 | — |
-
-**結論：HAR 贏，RF 輸。** 樣本只有 1,230 日 × 10 隻，RF 明顯過擬合；
-參數少的線性模型在低訊噪比小樣本上通常勝過彈性大的樹模型。
-這是 Session 9「先問資料有沒有訊號、再揀模型」的實證，也是報告的賣點之一。
-
-> **開發過程中踩過的坑（要寫進報告，因為它示範了什麼叫 look-ahead）：**
-> 第一版用「同期已實現波動」做 target，得到漂亮但虛假的 R² **+0.64**。
-> 特徵與 target 在同一時間窗口重疊，等於用未來預測過去。改成嚴格 `shift(-h)` 並加 5 日
-> embargo 之後，真實數字跌回 **+0.02**。任何「R² 很高」的波動率結果，第一件事要檢查
-> target 是否真的在特徵日之後。
-
-**把預測接回組合（Σ = D R D）：** R 用歷史相關性（ML 預測不到），D 用 HAR 預測的波動。
-μ 不動，所以權重變化完全可歸因於「風險估計變了」。實測 2025 年：
-
-| 等級 | 歷史 Σ（實測波動） | HAR Σ（實測波動） | 預測波動（歷史 → HAR） |
-| --- | --- | --- | --- |
-| 保守型 | +43.60%（MDD −11.16%，波動 16.04%） | +37.96%（MDD −11.53%，波動 15.88%） | 17.78% → 11.73% |
-| 平穩型 | +48.80%（MDD −17.80%，波動 23.03%） | +35.85%（MDD −13.96%，波動 17.95%） | 25.51% → 13.19% |
-| 進取型 | +56.14%（MDD −23.13%，波動 31.66%） | +56.14%（MDD −23.13%，波動 31.66%） | 32.83% → 24.31% |
-
-（口徑：固定權重，唔用訊號，同上面「三個風險等級」表的固定權重欄可比。）
-
-**負面結果要老實寫：** HAR 預測把組合波動估低，2025 年（升市）回報跟住跌，
-只有回撤輕微改善。原因係波動預測 horizon（5 日）同「每日再平衡」的策略唔太匹配，
-而且 2025 年低波動股跑輸。所以波動率模型**預設只重組「推薦組合」頁嘅協方差與風險預算**，
-2025 實戰回測維持固定基礎權重——同三層框架一樣的處理。
-
-**風險預算（inverse-vol）對照：** cap 15% → +42.46%（MDD −12.12%）；
-cap 20% → +41.51%（MDD −11.51%）；cap 25% → +41.29%（MDD −10.82%）。
-全部低過 1/N 的 +50.79%（MDD −14.71%），但回撤細 2–4pp。這是風險／回報取捨，不是「更好」。
-
-### 8. 圖表規則
-
-- **K 線圖**：配色跟隨介面主題（深色／白色由側邊欄切換），價格／成交量／MACD 軸放右邊，MA 圖例顯示最新數值，
-  標題顯示最新價同升跌，最新價虛線＋右邊價錢牌。週期：小時K（2025 頁）／日K／周K／月K／季K／年K；蠟燭固定「綠升紅跌」。
-  X 軸只顯示交易日（跳過星期六／日＋2025 年港股假期）；成交量有數據先畫，冇數據就唔出嗰格。
-  指標（MA5／MA10／MA20／MA30／MA60／MA120／MA250、MACD 12,26,9、BOLL 20,2σ）用 2020 年起成段歷史計，
-  再顯示返 2025 年範圍——月K MA120／MA250、年K BOLL 計唔到係正常（要 10–20 年數據），唔係 bug。
-  2025 回測頁嘅 K 線圖只顯示 2025-01-01 → 2025-12-31。週期 K 線（周K／月K／季K／年K）嘅蠟燭日期
-  係期內最後一個交易日，唔係曆法期尾——期尾可能係週末／假期，X 軸嘅 rangebreaks 會隱藏嗰啲日子
-  （修正後唔會再漏畫蠟燭）。
-  B/S 買賣點嘅交易文字綁喺嗰支蠟燭本身：hover 邊支蠟燭先出嗰支嘅交易，hover 其他日子唔會見到
-  唔相關嘅買賣（之前因為 hovermode="x unified" 會將最近嗰個標記拉入任何 tooltip，日期對唔上）。
-
-  2025 年回測固定為**每日收市再平衡**（2026-11-17 移除「每小時」選項）：因為訊號為日線級加上
-  `executed_day` 去重，每隻股票每個交易日最多執行一次，成交點為當日收市小時 bar（15:30 HKT）。
-  **大前提係買賣一定要符合規則**——有 BOLL／葛蘭碧買賣訊號先落單，冇訊號嗰陣就算價郁咗都唔會落單，
-  唔係每個檢查點都一定有交易。
-- **B／S 買賣標記**：買入畫喺蠟燭下面綠色 B、賣出畫喺蠟燭上面紅色 S，標記一定要對返自己嘅交易日
-  （日K 先 normalize 返當日 00:00 再搵蠟燭；小時K 對齊真正成交嘅小時蠟燭）。
-- **K 線圖動畫**：2025 頁靜態 K 線圖旁可切去動畫版，圖一開只係 2025 年 1 月 2 日（起點），
-  撳右上角 ▶ 播放就會由頭播到尾，蠟燭逐格畫出，B／S 標記喺交易嗰格出現。三粒掣：▶ 播放會由而家停嗰格繼續播
-  （暫停之後撳佢會由暫停嗰日繼續），↺ 由頭播會由 2025 年 1 月 2 日由頭播，⏸ 暫停。播完之後撳 ▶
-  唔會郁（已經喺尾格），要撳 ↺ 由頭播先會重播。拖上面條日期 slider 可以跳去任何一日。
-  日K 每支蠟燭一格（246 格），小時K 每週一格（檔案太大，每日一格會去到 ~14 MB）。
-  動畫圖只畫蠟燭 + B／S，均線／BOLL／MACD／成交量請睇靜態圖。組合 vs 恆指動畫同一套掣，
-  一樣係預設第一日。
-- **組合 vs 恆指圖**：兩條線都係累計回報 %，由 2025-01-02 0% 起計；Y 軸下限唔係死板鎖死 0%，
-  因為 2025 年 4 月組合同恆指都跌穿過 0%（組合約 -9%、恆指約 -4%）。
-  圖內文字用英文（matplotlib 預設字體冇中文），中文結論放 Streamlit caption，按每次運行即時計。
-- **新聞**：暫時唔加。免費來源冇 2020–2024 歷史新聞，入唔到訓練／2025 回測；
-  只可以做即時情緒傾斜，唔係訓練特徵。
-
-### 9. 技術訊號規則（2026-11-11 新增）
-
-「技術訊號」頁用 BOLL／MACD／MA5-250 追蹤每隻股票每日狀態。
-指標數式同 K 線圖完全一致（`signals.py`），圖同訊號唔會打架。
-
-| 指標 | 計法 |
-| --- | --- |
-| MA | 收市價 rolling mean，週期 5／10／20／30／60／120／250 |
-| BOLL | 中軌 = MA20，上下軌 = 中軌 ± 2σ（20 日標準差），%B = (收市價 − 下軌) ÷ (上軌 − 下軌) |
-| MACD | DIF = EMA12 − EMA26，DEA = EMA(DIF, 9)，柱 = DIF − DEA（ewm adjust=False） |
-
-評分規則（教科書標準值，冇為任何一年調過參數）：
-- **MA +1**：MA5 > MA10 > MA20 > MA30 > MA60 順排，而且收市價 > MA120、收市價 > MA250
-  （MA250 未有數據嗰陣當通過）；**MA -1**：反向順排而且收市價 < MA120、< MA250；其餘 0。
-- **MACD +1**：DIF > DEA；**-1**：DIF < DEA。
-- **BOLL +1**：%B > 0.8（貼近上軌，順勢讀法 = 強）；**-1**：%B < 0.2；其餘 0。
-- 總分 -3 至 +3；>= +2 強勢、<= -2 弱勢，其餘中性。
-
-趨勢過濾（實驗性，**預設關閉**）：`run_fixed_weight_rebalance_backtest(..., scores=...)`
-傳入每日總分表之後，每個再平衡日總分 < 0 嘅股票唔買，目標權重歸零，剩低嘅權重按比例
-重新分配（總和維持 1，唔揸現金）；如果冇一隻股票合格，嗰日就唔再平衡，維持原有持倉。
-唔傳 `scores` 就等於原本嘅固定權重回測。
-
-**雙 regime 驗證（2025 升市＋2022 跌市）：唔再由文件手抄，改為 App 內即時計算**
-（`app._score_filter_validation()`，「📶 技術訊號」tab →「趨勢過濾驗證數據」expander）。
-
-**決定：訊號只做追蹤顯示，唔用嚟交易。** 現行程式重算的結論：過濾只幫到極少數組合，
-其餘變差、交易單數多幾倍。原因：訊號滯後（確認趨勢嗰陣升幅／跌幅已經行咗一半）、
-每日開關造成 whipsaw、重新分配令組合更加集中。回測繼續用固定權重規則。
-驗收：`check_signals.py` 14/14。
-
-### 10. 三層跟蹤框架規則（2026-11-11 新增）
-
-使用者提供嘅三層框架（`regime.py`）：均線定方向 → BOLL 定位置 → MACD 定動能。
-
-**第一層：均線定方向**（每日一個模式，三者互斥）
-- 多頭跟蹤：MA5 > MA10 > MA20 > MA60，收市價 > MA120、> MA250，MA120／MA250 斜率 >= 0
-  （走平或向上；斜率 = 今日 MA − 5 個交易日前 MA）。
-- 空頭跟蹤：MA5 < MA10 < MA20 < MA60，收市價 < MA120、< MA250，MA120／MA250 斜率 <= 0。
-- 震盪／觀望：其餘所有情況（均線橫向粘合、互相纏繞）。
-- 多週期共振：週線（星期五收市價）同樣方法計模式；週線空頭 + 日線多頭 → 日線當震盪
-  （小週期服從大週期）。月線唔用：回測係每日再平衡，月線方向變化太慢，月線 MA250 冇意義。
-
-**第二層：BOLL 定位置**
-- 多頭：回踩中軌附近止跌 = 低吸位置；中軌被有效跌破（連續 2 日收於中軌下方）且唔收回
-  = 多頭暫停（持有唔加倉）。
-- 空頭：反彈至中軌附近受阻 = 弱勢延續；連續 2 日收於中軌上方先進入「弱勢可能修復」
-  觀察（持有唔賣，仍然唔買）。
-
-**第三層：MACD 定動能**
-- 零軸上方金叉／紅柱擴張 = 多頭動能健康；零軸上方死叉 = 動能衰竭，收緊（多頭暫停）。
-- 零軸下方金叉 = 預設只係超跌修復，唔構成做多依據（空頭模式下唔會因此買入）。
-
-**風控與出場**（分層退出，優先級最高）
-- 連續 2 日收於 MA20 下方 → 離場；收於 MA60 下方 → 離場；收於 MA120／MA250 下方
-  而且斜率向下 → 離場。
-- MA5／MA10 短線規則唔用：框架入面嗰兩條係針對獨立短線倉位，呢個組合唔分
-  短線／波段／中長期倉位；套落成個倉位會令正常回踩嗰兩日跌穿 MA10 就成倉離場，
-  變相每日 whipsaw。
-
-**配合呢個 app 嘅兩個必要改動**（使用者決定）
-- **唔做空**：空頭模式只係「不抄底」——唔買、唔加倉，唔會開空倉。
-- **唔揸現金**：空頭／震盪模式唔可以轉做現金；被剔走嘅權重會重新分配去合資格嘅股票
-  （總和維持 1）；如果冇一隻股票合格，嗰日就唔再平衡，維持原有持倉。
-
-**動作 → 權重**（`regime.effective_weights`）：buy → 目標權重；hold → 現有權重（唔郁）；
-exit → 0（賣出，唔係做空）。釋放出嚟嘅資金分配去 buy 嗰啲（按目標權重比例）；
-如果嗰日冇 buy，就分配去 hold 嗰啲；如果全部都係 exit，嗰日唔再平衡。
-
-**雙 regime 驗證唔再手抄**：App 內 `app._regime_validation()` 即時重算 2025 與 2022
-兩張表（「📶 技術訊號」tab →「框架驗證數據」expander）。舊版本在這裡寫「6 個組合全部改善，
-進取型 2022 年 -44.72% → +0.60%」，用現行程式重算 **對唔上**。
-
-**決定：框架預設關閉、只做追蹤顯示。**原因：(1) 升市改善對交易成本敏感；
-(2) 只驗證咗兩年，而且 2022 年權重訓練數據薄（約 120–490 日）；
-(3) 框架最大價值係跌市保護，唔係升市增值。
-`run_fixed_weight_rebalance_backtest(..., actions=regime.panel_actions(prices))`
-可以隨時開返做實驗。驗收：`check_regime.py` 16/16。
-
-### 11. 驗證規則
-
-每次改 code 之後，交付之前一定要跑晒以下驗收（全部應 exit 0）：
-
-```powershell
-python check_data.py --mock            # 11 / 11
-python check_portfolio.py --mock       # 45 / 45
-python check_ml.py --mock              # 42 / 42
-python check_backtest.py --mock        # 52 / 52
-python check_signals.py --mock         # 14 / 14
-python check_regime.py --mock          # 16 / 16
-python check_trade_rules.py --mock     # 65 / 65
-python check_volatility.py --mock      # 32 / 32
-python backtest_2025.py --mock         # 9 / 9
-python check_app.py                    # 27 / 27（含全部 8 頁 AppTest、合規硬閘、機械人與 i18n）
+```mermaid
+flowchart LR
+    YF["Yahoo Finance<br/>(download_data.py)"] --> JSON["Locked JSON Snapshots<br/>data/*.json (2020–2025)"]
+    JSON --> DU["Data & Microstructure<br/>data_utils.py"]
+    DU --> RP["Risk Assessment<br/>risk_profile.py"]
+    DU --> PO["Markowitz Engine<br/>portfolio_optimizer.py"]
+    DU --> ML["ML Return & HAR-RV Vol<br/>ml_enhance.py / volatility.py"]
+    DU --> TR["Trading Rules & Signals<br/>trade_rules.py / signals.py / regime.py"]
+    RP --> PO
+    ML --> PO
+    PO --> BT["HKEX Backtest Engine<br/>backtest_utils.py"]
+    TR --> BT
+    BT --> UI["8-Page Streamlit Dashboard<br/>app.py / ui_theme.py / i18n.py"]
+    BT --> BOT["Grounded AI Trade Explainer<br/>Qwen via DashScope API"]
+    UI --> BOT
 ```
 
-真數據版（唔加 `--mock`）同樣要跑：`check_trade_rules.py` 69 / 69、`check_volatility.py` 32 / 32、`backtest_2025.py` 9 / 9、`check_app.py` 27 / 27。
+### Core Design Principles
 
-> 項數同舊版唔同係因為先後移除了 `check_trade_rules.py` 裡面的假測試並補上決定性 `RISK_CAP_TRIM` 構造測試與真實數據執行層衞生檢查，同時新增了 `check_app.py` 覆蓋全部 8 頁 `st.navigation` 渲染、合規硬閘、Qwen 機械人與圖表邊界保護。
+- **Strict Temporal Separation**: Training is locked to `2020-01-02 → 2024-12-31` (1,230 trading days); `2025-01-02 → 2025-12-31` (246 trading days / 1,707 hourly bars) is reserved strictly for out-of-sample evaluation.
+- **No Look-Ahead Bias**: Rolling historical backtests estimate μ and Σ solely from data available up to day `t`; technical trading signals execute with a strict 1-day lag (`t` close signal → `t+1` execution); ML return and volatility models use chronological splits with explicit purge/embargo gaps matching the 5-day forecast horizon.
+- **HKEX Execution Fidelity**: Enforces point-in-time board-lot schedules, `Decimal`-based HKEX tick-size rounding, single-action-per-stock-per-day deduplication, hard single-stock caps with drift trimming (`RISK_CAP_TRIM`), and dividend-adjusted prices.
+- **Compliance-First UX**: All portfolio, backtest, market data, signal, volatility, and AI chatbot features are gated behind both risk questionnaire completion and explicit regulatory acknowledgement.
 
-**頁面渲染**由 `check_app.py` 用 Streamlit `AppTest` 逐頁跑晒全部 8 頁（`assess` / `regulatory` / `portfolio` / `history` / `oos` / `market` / `signals` / `volatility`），並驗證未確認合規前硬閘生效、確認後機械人與研究頁面解鎖，確認 exception 數為 0。
-驗收通過只代表流程無漏洩、數字有限；2025 年賺定蝕要睇結果表，蝕錢唔等於程式錯。
+---
 
-## 目前進度
+## 2. Quick Start
 
-| 階段 | 內容 | 狀態 |
-| --- | --- | --- |
-| 1 | 數據下載／清洗／統計 + EDA | ✅ 完成 |
-| 2 | 風險問卷、Markowitz 優化、有效前沿、推薦組合頁 | ✅ 完成 |
-| 3 | ML（RandomForest 收益 + HAR-RV 波動率）增強 Markowitz | ✅ 完成 |
-| 4 | 投資記錄：滾動再平衡模擬持倉、交易明細、每日市值 | ✅ 完成 |
-| 5 | 2025 年樣本外驗證（固定權重 + 每日訊號 + 恆指對照 + K 線買賣點） | ✅ 完成 |
-| 6 | 技術訊號追蹤（BOLL／葛蘭碧／三層框架／舊評分表，按需驗證） | ✅ 完成 |
-| 7 | 監管與合規硬閘 + 浮動 Qwen AI 交易解釋機械人（中英雙語） | ✅ 完成 |
+### Option A — Windows One-Click Launch
 
-## 2025 年實測結果（由 `make_report.py` 自動生成）
+Double-click [`run.bat`](run.bat) in the repository root. It automatically bootstraps `uv`, prepares a Python 3.11–3.12 virtual environment, syncs `requirements.txt` (with automatic offline fallback if packages are already installed), and opens the dashboard at `http://127.0.0.1:8501`.
 
-以下**全部由程式即時計出**（`python make_report.py` 生成，`python backtest_2025.py` 與 app 的
-2025 頁用同一組函數），唔再手抄。條件：HK$1,000,000 本金、小時線（1,707 個 bar）、整手、
-港交所檔位價、STRONG_BUY 封頂在風險等級上限內、單日每隻股票最多執行一次動作（含 `RISK_CAP_TRIM`）。
+### Option B — Manual Installation (Windows / macOS / Linux)
 
-### 基準（2025 全年）
+```bash
+# 1. Create and activate a virtual environment (Python 3.11–3.12 recommended)
+python -m venv .venv
+# Windows:
+.venv\Scripts\activate
+# macOS / Linux:
+source .venv/bin/activate
 
-| 基準 | 回報 | 說明 |
-| --- | --- | --- |
-| ^HSI 恆生指數 | **+30.61%** | 價格指數，**唔計股息** |
-| 2800.HK 盈富基金（調整價） | **+34.58%** | 總回報代理，**含股息再投資**，同本專案價格可比 |
-| 等權重 1/N（固定權重再平衡） | **+50.79%** | 唔用訊號，每隻 10%，MDD −14.71% |
+# 2. Install dependencies
+pip install -r requirements.txt
 
-> 兩個恆指基準差 **4.0pp**，正好就係恆指成分股股息率。用 `^HSI` 去比含息組合，
-> 等於白送組合 4 個百分點——報告必須寫清楚用邊個。
+# 3. (Optional) Refresh locked JSON snapshots from Yahoo Finance
+#    Pre-downloaded locked datasets are already included under data/
+python download_data.py
 
-### 三個風險等級（手續費 $0）
-
-| 等級 | 固定權重 | 訊號版 | MDD（訊號版） | 交易數（訊號版） | 最大單一權重（收市 / 日內） | 超標日 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 保守型（上限 15%） | +43.60% | +38.06% | −9.94% | 204 | 15.47% / 16.30% | 88 / 246 |
-| 平穩型（上限 20%） | +48.80% | +33.40% | −13.37% | 143 | 20.50% / 21.06% | 85 / 246 |
-| 進取型（上限 25%） | +56.14% | +34.56% | −16.97% | 122 | 25.48% / 27.20% | 38 / 246 |
-
-> **手續費假設：$0。** 這是刻意的簡化（2026-11-16 組別決定移除成本模型），
-> 實測若加單邊 0.1405% 港股成本（印花稅 0.1% + 徵費 + 0.03% 佣金），
-> 訊號版會少 2.06–2.67pp。報告的「限制」一節必須寫明這一點。
-
-**要老實講嘅三件事：**
-
-1. **1/N 打敗所有訊號版與保守／平穩固定權重版**（+50.79% vs 訊號版 +38.06% / +33.40% / +34.56%）。2025 年是單邊升市，
-   小型股與落後股齊漲，等權重天然吃到最多 beta；優化器集中持倉反而吃虧。
-   「跑贏恆指」主要是資產池 beta，不是選股能力——呢個結論比「我們贏恆指」有價值。
-2. **訊號版全面輸給固定權重版**（保守 +38.06% vs +43.60%）。升市裡 SELL／減碼訊號
-   會過早出貨。訊號的價值是**減回撤與減交易次數**（進取型 MDD −23.13% → −16.97%），不是加回報。
-3. **手續費 $0 是有利於策略的假設，不是中性假設。** 換手越高影響越大；
-   本專案不計成本，屬已知簡化（見「已知限制」）。
-
-### 為何手續費係 $0，同埋呢個假設值幾多錢
-
-組別 2026-11-16 決定拎走成本模型（加過 `fees.py`，之後移除）。理由係想專注睇
-「權重規則本身有冇用」，唔想成本模型嘅假設（佣金最低消費、印花稅向上取整）蓋過策略差異。
-
-但呢個係**有利於策略**的假設，唔係中性。報告要主動講清楚三件事：
-
-| 項目 | 實測 |
-| --- | --- |
-| 單邊成本（印花稅 0.1% + 徵費 + 0.03% 佣金） | 約 0.1405% |
-| 加返成本後，訊號版 2025 回報少 | 2.06 – 2.67pp |
-| 受影響最大的是 | 換手最高的等級（訊號版交易 122–204 筆） |
-
-**點解換手高就傷得重：** 本專案每日檢查訊號，SELL 係減碼 50%、STRONG_BUY 係超配 1.15 倍，
-一年落成 122–204 筆交易。每筆都要付印花稅同佣金，成本係按成交金額抽，唔係按賺蝕抽。
-$0 假設等於假設「交易免費」，對高換手策略特別寬鬆。
-
-**如果要做真成本模型，要處理兩個香港特有的坑（呢兩點寫入報告係加分位）：**
-
-1. **印花稅向上取整**：0.1% 但不足 $1 按 $1 計。細額交易實際費率可以遠高過 0.1%
-   （一筆 $500 交易付 $1 印花稅 = 0.2%）。
-2. **最低佣金**：多數券商每筆最低 $50–$100。一手匯豐約值 $47,000，影響輕微；
-   但組合有 10 隻股票、每日再平衡，細額單一多，最低佣金就會主導成本。
-
-**結論（報告可以直接用）：** 本專案的回報數字係「零成本上界」，真實上線要打 2–2.7pp 折扣。
-呢個折扣唔會改變「1/N 打贏保守／平穩型」的結論（1/N 亦同樣受成本影響），
-但會令「跑贏恆指」的幅度收窄——因為恆指唔需要每日交易。
-
-### STRONG_BUY 超配與上限漂移
-
-舊版 STRONG_BUY 買到目標權重 × 1.15 但**唔封頂**，加上價格上升會令持倉自然漂移，
-進取型 25% 上限實際持倉曾去到 **33.81%**，保守型去到 **16.36%**。
-
-| 等級 | 版本 | 最大單一權重 | 超標 bar | 修剪交易 | 回報 |
-| --- | --- | --- | --- | --- | --- |
-| 保守型（15%） | 舊版（唔封頂） | 16.36% | 1,010 / 1,707 | 0 | +38.13% |
-| 保守型（15%） | 新版（封頂 + 漂移修剪） | **16.30%** | 654 / 1,707 | 6 | +38.06% |
-| 平穩型（20%） | 舊版（唔封頂） | 23.43% | 1,322 / 1,707 | 0 | +34.60% |
-| 平穩型（20%） | 新版（封頂 + 漂移修剪） | **21.06%** | 654 / 1,707 | 10 | +33.40% |
-| 進取型（25%） | 舊版（唔封頂） | 33.81% | 1,382 / 1,707 | 0 | +37.15% |
-| 進取型（25%） | 新版（封頂 + 漂移修剪） | **27.20%** | 377 / 1,707 | 22 | +34.56% |
-
-修法有兩層：① 買入時 `min(目標×1.15, cap×組合總值)`；
-② 每個檢查點先執行當日 50% `SELL` 訊號，再檢查若持倉超過 `cap + 0.5pp`（容差避免無謂碎單抖動）就以 `ceil` 整手賣回上限（`RISK_CAP_TRIM`），同樣受「同日每隻股票最多交易一次」約束。
-
-**要講清楚的一點：cap 係「檢查點」執行，唔係逐個 bar 鎖死。**
-修剪只在每個交易日收市做一次，所以兩次檢查之間價格一升，持倉就會短暫超標。
-實測三個等級的日內峰值：
-
-| 等級 | 收市最大 | 日內最大 | 超標日 |
-| --- | --- | --- | --- |
-| 保守型（15%） | 15.47% | 16.30% | 88 / 246 |
-| 平穩型（20%） | 20.50% | 21.06% | 85 / 246 |
-| 進取型（25%） | 25.48% | 27.20% | 38 / 246 |
-
-呢個係設計限制，唔係 bug——港股冇實時風控迴路，真 robo-advisor 用日終限額 + 容差帶（0.5pp）與次日調整，
-本專案用同一套做法。報告寫「cap 有效但屬日終級」，比寫「永不超標」誠實。
-
-### 手數 point-in-time（2026-11-16 修）
-
-舊版 `LOT_SIZES` 寫死 1211.HK = 100 股，但比亞迪 **2025-09-19** 才由 500 改 100
-（HKEXnews 2025082901562.pdf）。回溯用 100 會令 1–9 月買到當時唔存在的手數。
-新版 `LOT_SIZE_SCHEDULE` 記錄生效日期，`lot_size(ticker, on_date)` 按成交日取手數：
-
-| 股票 | 手數變更 |
-| --- | --- |
-| 1211.HK | 500 → **100**（2025-09-19） |
-| 0823.HK | 500 → **100**（2020-01-02） |
-| 1177.HK | 4,000 → **1,000**（2015-11-16） |
-
-實測 2025 年交易：手數違規 **0 筆**。
-
-**驗收腳本這裡原本有一個假測試，2026-11-20 修好。** 舊版寫：
-
-```python
-check("（對照）用最新手數回溯會出現違規 → 舊寫法確實有 look-ahead",
-      len(_old_bad) > 0 or True, f"舊寫法違規 {len(_old_bad)} 筆")
+# 4. Launch the dashboard
+python -m streamlit run app.py
 ```
 
-`or True` 令佢永遠 PASS。拆開睇有兩層問題：
+Open `http://localhost:8501` in your browser.
 
-1. `check()` 只在 FAIL 時印 detail，所以「違規幾多筆」呢個數字從來冇人見過。
-2. 更根本：被審對象同審查標準用咗同一組錯手數，所以恆等於 0。三個手數改動全部係**縮細**
-   （1211 500→100、0823 500→100、1177 4000→1000），舊手數一定係新手數的整數倍，
-   所以「用最新手數回溯」永遠搵唔到違規——呢個對照本身設計錯，唔止寫法懶。
+### Optional — Configuring the AI Trade Explainer ("Ask the bot")
 
-新版改成唔靠回測數據的構造測試：造一筆「2025-09-18 買 1211.HK 100 股」。
-當日一手 500 股，用 point-in-time 手數審一定捉到（100 % 500 ≠ 0），
-用最新手數審一定漏（100 % 100 = 0）。mock 同真數據結論一致，唔會時過時唔過。
-
-> 舊寫法實際上有冇出事？有，而且要分開講（兩個口徑唔可以撈埋）：
->
-> | 期間 | 舊寫法成交 | 用當日手數審出的違規 |
-> | --- | --- | --- |
-> | 訓練期 2020–2024 | 1,518 筆 | **127 筆** |
-> | 2025 年 | 193 筆 | **1 筆**（2025-09-04 買 1211.HK 100 股，當時一手 500 股） |
->
-> 例如 2020-02-04 買 1211.HK 7,100 股（當時一手 500 股，7,100 % 500 = 100）。
-> 所以呢個唔止係測試寫得差，係真係會買到當時唔存在的股數。
-
-## 浮動 AI 交易解釋機械人（Ask the bot）
-
-頁面右下角提供「問機械人 / Ask the bot」浮動按鈕（Powered by Qwen `qwen4-max`，經 Alibaba Cloud DashScope OpenAI-compatible API）：
-
-- **合規硬閘**：與六個內容頁一致，必須先完成 8 題風險問卷並於「監管與合規」頁確認系統限制後才會顯示；重做問卷會自動清空對話並重新上鎖。
-- **嚴格資料接地（Grounding）**：只根據當前風險等級的 2025 年完整交易記錄、Markowitz 推薦權重與 32 條交易規則回答，回覆跟隨介面語言（中文／English），不預測股價、不提供買賣建議，並提供情境跟進問題建議。
-- **設定方式**：在 `.streamlit/secrets.toml`（已由 `.gitignore` 排除，切勿提交到 GitHub）加入：
+The floating **Ask the bot** widget uses Qwen (`qwen4-max`) via Alibaba Cloud DashScope's OpenAI-compatible HTTPS endpoint. Create `.streamlit/secrets.toml` (excluded from Git via `.gitignore`):
 
 ```toml
-DASHSCOPE_API_KEY = "sk-your-singapore-dashscope-key"
+DASHSCOPE_API_KEY = "sk-your-dashscope-api-key"
 QWEN_MODEL = "qwen4-max"
 QWEN_BASE_URL = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 ```
 
-## 已修正的歷史問題
+---
 
-**2026-11-10（效能與數值穩健性）**
-1. ML 預測截尾：5 日預測截尾到 ±1.2%（年化 ±60%），避免 ±100% 的年化預測扭曲權重。
-2. 回測加風險調整指標：Sharpe / 年化波動。
-3. 效能：未填問卷前不訓練 RandomForest；有效前沿不重複求解 SLSQP。
-4. 修復 `cap_and_normalise` 最後一步 clip 再除法會令權重再次越界的問題。
+## 3. Application Overview (8 Pages + AI Explainer)
 
-**2026-11-16（對應 MILO a/b/c/d）**
-1. **費用**：曾加入 `fees.py` 真實港股成本模型（印花稅＋徵費＋最低佣金），實測影響 2.06–2.67pp；**組別決定移除，回歸 `fee_rate=0`**，成本影響只保留在文件記錄。
-2. **基準**：新增等權重 1/N 與 2800.HK 總回報代理（`^HSI` 是價格指數，不可直接比含息組合）。
-3. **上限**：STRONG_BUY 的 1.15 倍超配封頂，加 `RISK_CAP_TRIM` 漂移修剪。
-4. **手數**：`LOT_SIZE_SCHEDULE` 做 point-in-time，修 1211.HK / 0823.HK / 1177.HK 的 look-ahead。
-5. **ML**：新增 `volatility.py`（HAR-RV），並誠實報告收益 ML 的失敗與波動率 ML 的真實邊界。
-6. **文件**：README / app.py 內所有硬編碼回測數字改為即時計算或重新生成。
+The dashboard defaults to **English** and supports instant **English / 繁體中文** bilingual switching alongside **Dark / Light** themes in the sidebar.
 
-**2026-12-01（全面程式碼審計與加固）**
-1. **回測與規則引擎**：修復 `RISK_CAP_TRIM` 容差與同日去重、`SELL` 優先於修剪、現金透支保護、`round_to_tick` 改用 `Decimal` 精確進位、`trade_rules.py` 消除重複指標計算（速度提升 6 倍）。
-2. **量化與 ML**：`portfolio_optimizer.py` 加入解析梯度與 `max_return` 閉式解及負超額收益回退；`ml_enhance.py` 加入 `horizon` 隔離帶消除訓練/測試目標重疊；`volatility.py` 對齊 HAR/RF 評估日期並補回首個 walk-forward 區塊。
-3. **介面、安全與效能**：`app.py` 改用 session 隔離狀態避免多會話競爭；「技術訊號」頁快取計算並按需展開驗證回測（載入由 >90 秒降至 ~5 秒）；機械人改為懶載入 ML、分離 system/user 角色、快取 HTTPS client、淨化 Markdown 輸出、避免重複訊息與洩漏原始例外；新增 `check_app.py` 27 項端對端測試。
+| Navigation | Page | Purpose |
+| --- | --- | --- |
+| Step 1 | **Risk Assessment** | 8-question investor suitability form mapping to Conservative, Balanced, or Aggressive (internal score hidden). |
+| Gate | **Regulatory & Compliance** | SFC licensing, suitability mapping, KYC/AML gaps, PDPO notice, and kill-switch governance; mandatory acknowledgement gate. |
+| Step 2 | **Recommended Portfolio** | Markowitz optimal weights, weight allocation pie chart, 4,000-sample constrained efficient frontier, in-sample equity/drawdown curves, and optional ML Return / HAR-RV Volatility overlays. |
+| Step 3 | **Historical Backtest** | Walk-forward rolling daily rebalancing over 2020–2024 with simulated holdings, filterable trade ledger, and CSV exports. |
+| Step 4 | **2025 Live Backtest** | Fixed-weight + Bollinger/Granville signal backtest over 2025 hourly bars, benchmarked against `^HSI`, `2800.HK` total-return proxy, and Equal-Weight `1/N`, with interactive and animated candlesticks plus `B` / `S` execution markers. |
+| Research | **Market Data** | Cleaned prices, summary statistics, correlation heatmap, return distributions, and interactive multi-timeframe candlesticks (Daily / Weekly / Monthly / Quarterly / Yearly). |
+| Research | **Signals** | Three-layer analytics: Layer 1 active trading actions (`trade_rules.py`), Layer 2 experimental scoring (`signals.py`), and Layer 3 regime exit framework (`regime.py`), with on-demand dual-regime (2025 & 2022) validation tables. |
+| Research | **Volatility** | HAR-RV vs RandomForest vs Naive purged walk-forward comparison ($R^2$ and QLIKE), 5-day volatility forecasts, $\Sigma = D R D$ covariance impact, and inverse-volatility risk budgeting. |
 
-## 文件結構
+### Grounded AI Trade Explainer (`Ask the bot`)
 
-```
-Robo-Advisor/
-├── app.py                  # Streamlit 入口（8 頁 st.navigation + 合規硬閘 + 浮動 Qwen 機械人）
-├── data_utils.py           # 資產池、yfinance 下載、清洗、年化統計、point-in-time 手數、Decimal 檔位價、模擬 fallback
-├── download_data.py        # 唯一 call yfinance 嘅腳本：下載 train/test/小時線/恆指 JSON
-├── eda_charts.py           # EDA 圖表 + 互動 K 線圖（MA/MACD/BOLL、B/S 買賣標記、動畫）
-├── risk_profile.py         # 8 題風險問卷、評分、保守/平穩/進取三檔配置
-├── portfolio_optimizer.py  # 組合績效、SLSQP（含解析梯度）三目標優化、有效前沿、累計曲線
-├── portfolio_charts.py     # 權重餅圖、有效前沿、累計曲線、回撤、ML 對比、持倉圖、組合 vs 恆指
-├── ml_enhance.py           # 特徵工程、RandomForest（含 horizon 隔離帶）、fallback、對比表
-├── backtest_utils.py       # 滾動／固定權重／訊號回測：每日持倉、交易明細、整手、檔位價與漂移修剪
-├── backtest_2025.py        # 2025 年樣本外驗證腳本（固定權重 + 滾動 walk-forward + ML 樣本外 RMSE/R²）
-├── signals.py              # 技術訊號引擎：BOLL／MACD／MA 評分、趨勢過濾權重
-├── check_signals.py        # 技術訊號驗收腳本（14 項）
-├── regime.py               # 三層跟蹤框架：均線模式、BOLL 位置、MACD 動能、分層出場、動作轉權重
-├── check_regime.py         # 三層跟蹤框架驗收腳本（16 項）
-├── trade_rules.py          # 買賣訊號：BOLL／葛蘭碧八大法則／量能確認／regime 路由、訊號滯後
-├── check_trade_rules.py    # 買賣訊號驗收腳本（65 項 mock / 69 項真數據，含手數 point-in-time 與構造修剪測試）
-├── volatility.py           # HAR-RV 波動預測、purged walk-forward 評估（QLIKE）、Σ = D R D 重組
-├── check_volatility.py     # 波動率模型驗收腳本（32 項）
-├── check_data.py           # 階段 1 驗收腳本（11 項）
-├── check_portfolio.py      # 階段 2 驗收腳本（45 項）
-├── check_ml.py             # 階段 3 驗收腳本（42 項）
-├── check_backtest.py       # 投資記錄模組驗收腳本（52 項）
-├── check_app.py            # Streamlit 8 頁 AppTest、合規硬閘、機械人、i18n 與圖表邊界驗收腳本（27 項）
-├── make_report.py          # 重新生成 README 所有回測數字（印 commit hash，輸出 readme_numbers.md）
-├── i18n.py                 # 中英文對照表（預設英文）
-├── ui_theme.py             # 深／淺主題版面、CSS、KPI 卡、section 標題
-├── run.bat                 # Windows 一鍵啟動腳本（自動以 uv 準備 Python 3.11–3.12 與依賴，支援離線重啟）
-├── .streamlit/config.toml  # Streamlit 預設深色主題、跨平台字體與安全錯誤顯示設定
-├── data/                   # JSON 數據（train / test 日線、test 小時線、成交量、
-│                           #   hsi_2025.json 價格指數、hsi_total_2025.json 總回報代理、
-│                           #   ohlc_<ticker>.json 日K、ohlc_hourly_<ticker>.json 小時K）
-├── requirements.txt        # 依賴（streamlit>=1.65 因為用咗 st.navigation / st.Page）
-└── README.md
-```
+Available as a floating button in the bottom-right corner once the risk assessment and compliance acknowledgement are completed:
 
-## 安裝與運行
+- **Strict Data Grounding**: System prompts isolate the model context (2025 trade log, Markowitz recommended weights, and 32 trading rules) from user queries. The bot explains *why* a trade occurred or why a weight was chosen without fabricating trades or issuing personalised buy/sell recommendations.
+- **Profile & Mode Aware**: Adapts explanations to the active risk profile, ML mode, and interface language, and suggests contextual follow-up questions based on the active trade log.
+- **Security Hardening**: Enforces HTTPS endpoints, sanitises Markdown output against image injection and raw LaTeX formatting glitches, limits input length, and suppresses raw API error/credential details.
 
-### Windows 一鍵啟動（最簡單）
+---
 
-直接雙擊專案根目錄的 `run.bat`：會自動用 `uv` 準備 Python 3.11–3.12 虛擬環境、安裝缺少的依賴（已安裝時支援離線直接啟動），並開啟儀表板。
+## 4. Data Pipeline & HKEX Market Microstructure
 
-### 手動安裝（Windows / macOS / Linux）
+### Fixed 10-Stock HKEX Universe
 
-```powershell
-# 先開一個 venv（建議，唔好裝去全域 Python）
-python -m venv .venv
-.venv\Scripts\activate
-#如果顯示"execution of scripts is disabled on this system"
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass 
-python -m pip install -r requirements.txt
-#如果下載streamlit時顯示TimeoutError: The read operation timed out
-pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple 
-python download_data.py     # 第一次先下載數據做 JSON（之後唔使再下載）
-python -m streamlit run app.py
-```
+Ten large-cap Hong Kong equities — one per sector, all listed prior to 2020 — fixed across training and testing to avoid post-hoc stock selection:
 
-瀏覽器會打開 http://localhost:8501 。
+| Ticker | Company | Sector | Current Board Lot | Point-in-Time Lot Schedule |
+| --- | --- | --- | ---: | --- |
+| `0981.HK` | SMIC (中芯國際) | Semiconductors | 500 | 500 |
+| `0005.HK` | HSBC Holdings (匯豐控股) | Banking | 400 | 400 |
+| `1299.HK` | AIA Group (友邦保險) | Insurance | 200 | 200 |
+| `0883.HK` | CNOOC (中國海洋石油) | Energy | 1,000 | 1,000 |
+| `0823.HK` | Link REIT (領展房產基金) | Real Estate | 100 | 500 → 100 (2020-01-02) |
+| `1177.HK` | Sino Biopharmaceutical (中國生物製藥) | Healthcare | 1,000 | 4,000 → 1,000 (2015-11-16) |
+| `6055.HK` | China Tobacco International (中煙香港) | Consumer Staples | 1,000 | 1,000 |
+| `2638.HK` | HK Electric-SS (港燈-SS) | Utilities | 500 | 500 |
+| `0941.HK` | China Mobile (中國移動) | Telecom | 500 | 500 |
+| `1211.HK` | BYD Company (比亞迪股份) | EV / Automotive | 100 | 500 → 100 (2025-09-19) |
 
-**成套 `.py` 檔要一齊換。** `app.py`、`data_utils.py`、`backtest_utils.py`、
-`portfolio_optimizer.py`、`portfolio_charts.py`、`eda_charts.py` 係互相配合嘅版本，
-淨係換其中一個會出錯（例如 `frontier_markers() got an unexpected keyword argument`）。
-換完要 restart `streamlit run app.py`，問卷 session state 會清零，要重新填過。
+### Locked Simulation Parameters & Data Integrity
 
-## 資產池（代號固定為 4 位數字 + .HK）
-
-| 代碼 | 名稱 | 代碼 | 名稱 |
-| --- | --- | --- | --- |
-| 0981.HK | 中芯國際 (半導體) | 1177.HK | 中國生物製藥 (醫療保健) |
-| 0005.HK | 匯豐控股 (銀行) | 6055.HK | 中煙香港 (煙草消費) |
-| 1299.HK | 友邦保險 (保險) | 2638.HK | 港燈-SS (公用事業) |
-| 0883.HK | 中國海洋石油 (能源) | 0941.HK | 中國移動 (電訊) |
-| 0823.HK | 領展房產基金 (房地產) | 1211.HK | 比亞迪股份 (新能源車) |
-
-> 資產池定義在 `data_utils.ASSET_UNIVERSE`，每手股數在 `data_utils.LOT_SIZES`，模擬價格參數在
-> `data_utils.MOCK_SPECS`——三個 dict 的 key 必須一致。換池後要重跑
-> `python download_data.py --force` 重新生成 `data/*.json`，否則舊 JSON 的欄位對不上。
-
-## 投資記錄（階段 4）
-
-| 項目 | 設定 |
+| Parameter | Configuration |
 | --- | --- |
-| 初始資金 | 1,000,000 HKD（鎖死） |
-| 再平衡頻率 | 每日（鎖死），每個交易日收市 |
-| 再平衡權重 | 只用 `prices.loc[:t]` 估計 μ 與 Σ，再套用該風險等級的目標函數與上限 |
-| 成交假設 | 當日 Close、整手、檔位價、無滑價、手續費 $0 |
-| 暖機期 | 前 60 個交易日（`min_history`）為 100% 現金，累積足夠歷史後才建倉 |
-| 產出 | `daily_portfolio`（寬表）、`trade_records`、`daily_holdings`（長表）、`rebalance_log` |
+| Training Window | `2020-01-02 → 2024-12-31` (`1,230` daily bars, dividend-adjusted) |
+| Out-of-Sample Test Window | `2025-01-02 → 2025-12-31` (`246` daily bars / `1,707` dividend-adjusted hourly bars) |
+| Initial Capital | `HK$1,000,000` (100% equity allocation; leftover uninvestable board-lot cash earns 0% interest) |
+| Rebalancing Schedule | Daily at market close (with 60-day warm-up for rolling historical backtests) |
+| Transaction Cost Baseline | `HK$0` (with explicit HKEX cost sensitivity analysis in [Section 8](#8-2025-out-of-sample-backtest-results)) |
+| Price Adjustment | Hourly `yfinance` bars are raw prices and are adjusted day-by-day against daily dividend-adjusted closes (`adjust_hourly_with_daily`) |
+| Tick-Size Rounding | Exact `Decimal` rounding to the official HKEX spread table (`round_to_tick`) |
+| Point-in-Time Lots | `lot_size(ticker, on_date)` enforces historical board-lot rules (e.g., `1211.HK` traded in 500-share lots until 18 Sep 2025 and 100-share lots from 19 Sep 2025, yielding **0** lot violations across all 2025 trades) |
+| Mock Isolation | Enabling `Force simulated data (mock)` or `--mock` uses reproducible synthetic paths without overwriting locked JSON files |
 
-`daily_portfolio` 欄位：`cash`、`holdings_value`、`total_value`、各資產持倉市值、
-各資產權重（`{ticker}_weight`）。
+---
 
-`trade_records` 欄位：`date`、`ticker`、`name`、`side`（BUY/SELL）、`price`、`shares`、
-`amount`、`fee`、`reason`（REBALANCE）。
+## 5. Risk Profiling & Portfolio Optimisation Engine
 
-## 投資記錄驗收標準
+### Investor Risk Profiling (`risk_profile.py`)
 
-1. 提交問卷並確認合規風險後，側邊欄出現鎖定設定（初始資金 HK$1,000,000、每日再平衡）。
-2. 「歷史回測」頁顯示最新持倉表（Ticker／Name／Shares／Price／Market Value／Weight）。
-3. 顯示每日組合市值曲線（持倉市值 + 現金堆疊 + 總市值線）與資產配置堆疊面積圖。
-4. 交易記錄表可按日期、資產、買賣方向篩選，含股數、成交金額、手續費。
-5. 顯示累計手續費（$0）、換手率、交易次數、再平衡次數。
-6. 三個下載按鈕：`trade_records.csv`、`daily_portfolio.csv`、`daily_holdings.csv`。
-7. `python check_backtest.py` 全部 PASS（52 項）：含現金守恒、手續費 = 成交額 × 費率、
-   `total_value = cash + holdings_value` 逐日成立、成交價符合港交所檔位、
-   成交價 × 股數 = 成交金額（準確到仙）、以及「截斷數據重跑時先前交易完全一致」
-   的無未來函數驗證。
+Eight equal-weight questions (1–4 points each; internal score 8–32 hidden from the investor) cover investment objective, investment horizon, maximum holding horizon, income allocation ratio, emergency reserve coverage, investment experience, maximum acceptable drawdown, and behavioural reaction to a 15% drop:
 
-## 常見坑
+| Risk Profile | Internal Score | Markowitz Objective | Single-Stock Cap | In-Sample Return (2020–2024) | In-Sample Vol | In-Sample Sharpe (rf = 3%) | In-Sample MDD |
+| --- | :---: | --- | :---: | ---: | ---: | ---: | ---: |
+| **Conservative** | 8 – 16 | `min_variance` | 15% | 6.17% | 17.78% | 0.18 | −25.24% |
+| **Balanced** | 17 – 24 | `max_sharpe` | 20% | 27.00% | 25.51% | 0.94 | −31.84% |
+| **Aggressive** | 25 – 32 | `max_return` | 25% | 32.01% | 32.83% | 0.88 | −33.14% |
 
-### 數據層（階段 1）
+### Constrained Markowitz Optimisation (`portfolio_optimizer.py`)
 
-* **港股代碼必須 4 位**：`5.HK`、`0005.hk` 都可能失敗，統一 `0005.HK`。
-* **yfinance 回傳 MultiIndex 欄位**：多標的下載得到
-  `(Price, Ticker)` 兩層欄位，必須抽 `Close` 層；直接 `prices["0005.HK"]` 會 KeyError。
-  `data_utils._extract_close` 兩種欄位順序都兼容。
-* **上市日期不一致會令面板縮短**：若資產池混入晚上市的股票（例如 2021 年才上市），
-  前向填充補不到開頭，`dropna` 後整個面板會被推後；頁面會顯示實際對齊區間。
-  現時 10 隻全部在 2020 年前上市，面板由 2020-01-02 開始（1,230 個交易日）。
-* **`ffill()` 與 `dropna()` 順序**：先填充再刪除，否則停牌一日就丟掉整段歷史。
-* **小時線快取可能被 mock 覆寫（2026-11-12 踩過）**：`data/test_prices_2025_hourly.json` 一旦被
-  `download_data.py --mock` 寫成 `source="mock-hourly"`，價格會同真實日線脫節 **40–93%**
-  （mock 用模擬起始價，0981 小時線 11.8 vs 日線 29.0），2025 回測等於用假價交易，收益可以差 45 個百分點。
-  `load_test_hourly_prices()` 現在會讀 JSON 的 `source`，發現含 `mock` 就自動重新下載；
-  `download_data.py --mock` 亦已拒絕在未帶 `--allow-mock-overwrite` 時覆寫預設 `data/`；
-  `check_trade_rules.py` 亦加了「小時線最後 bar ≈ 日線收盤（< 1%）」斷言把關。
-* **yfinance 小時線係 raw 價**：就算 `auto_adjust=True`，
-  小時線都唔會調整股息，要用日線調整價逐日校正，否則 2025 年回報會被低估。
-* **下載 end 日期要包埋當日**：yfinance `end` 係排他的，程式用 end+1 日
-  再過濾，確保包埋當日（例如下載到 2025-12-31，HSI_END 設做 2025-12-31 並由下載函數加 1 日）。
+- **Constraints**: $\sum_i w_i = 1$, $0 \le w_i \le w_{\max}$ (long-only, single-stock cap 15% / 20% / 25%), risk-free rate `3%`.
+- **Numerical Solvers**:
+  - `min_variance` and `max_sharpe` use `scipy.optimize.minimize(method="SLSQP")` with analytical Jacobians (gradients) and automatic fallback to `min_variance` if all assets have non-positive excess return.
+  - `max_return` uses an exact linear closed-form greedy allocation up to `cap`.
+  - Post-solve projection (`cap_and_normalise`) guarantees strict feasibility ($0 \le w_i \le w_{\max}$ and $\sum w_i = 1$) without re-violating the cap.
+  - If `max_weight × n_assets < 1`, the cap automatically relaxes to `1/n` with a visible warning.
 
-### 優化層（階段 2）
+---
 
-* **上限不可行**：`max_weight × 資產數 < 1` 時約束無解，程式會自動放寬上限到 `1/n` 並警告。
-* **SLSQP 解會輕微越界**：求解後必須再做一次投影（`cap_and_normalise`）。
-* **`max_sharpe` 要取負號**：目標函數回傳 `-(ret - rf) / vol`（連解析梯度），若所有資產預期超額收益均 ≤ 0 則自動回退至 `min_variance`。
-* **隨機散點要滿足約束**：Dirichlet 樣本要先過濾上限；只用稠密抽樣會漏掉最優解。
-* **圖表中文會變豆腐格**：matplotlib 沒有中文字體，圖內標籤一律英文。
+## 6. Rule-Based Trading Engine & Signal Analytics
 
-### ML 層（階段 3）
+### Active Execution Layer (`trade_rules.py`)
 
-* **`shift` 方向是最容易出錯的未來函數**：特徵一律 `shift(正數)`，target 才用 `shift(-horizon)`。
-* **不要 `train_test_split(shuffle=True)`**：時間序列必須按時間切分，且訓練與測試集之間扣走 `horizon` 行隔離帶避免目標窗口重疊。
-* **`dropna` 會吃掉最後 5 行**：訓練要 `dropna(subset=FEATURES + ["target"])`，
-  但預測最新值只能用特徵行，不能連 target 的 NaN 一起 drop。
-* **R² 常常是負的**：代表模型不如猜平均值，報告應誠實呈現。
-* **ML 只替換 μ，不替換 Σ**：否則無法歸因差異來源。
+The 2025 live backtest pairs fixed training-period Markowitz weights with a deterministic, auditable rule engine:
 
-### 投資記錄（階段 4）
+1. **Bollinger Bands (20, 2σ) + Volume Confirmation**:
+   - Upper-band breakout + low-zone MACD golden cross + daily volume > 20-day average volume → **`STRONG_BUY`** (targets `1.15 × weight`, hard-capped at `max_weight`).
+   - Lower-band cross (oversold) → **`BUY`** (rebalance to target weight).
+   - Upward mid-band cross → **`ADD`** (top up to target weight).
+   - Downward mid-band cross → **`SELL`** (scale out **50%** of current shares, rounded to board lots).
+2. **Granville's Eight Moving Average Rules**: Six moving averages (`MA5 / 10 / 20 / 60 / 120 / 250`) vote independently; a ≥ 3-vote majority yields `BUY`, `ADD`, or `SELL`.
+3. **Regime Gate Routing**:
+   - **Bull trend**: suppresses `SELL` → `HOLD` to avoid premature exits in strong trends.
+   - **Range-bound market**: relies on Bollinger Bands only, ignoring noisy MA crossover whipsaws.
+   - **Bear trend**: merges Bollinger and Granville rules normally (conflicts resolve to `HOLD`; volume-confirmed `STRONG_BUY` takes priority).
+4. **Execution Discipline**:
+   - **1-Day Execution Lag**: signals computed at day `t` close execute on day `t+1`.
+   - **Single Action per Stock per Day**: deduplicates hourly bars so a `SELL` signal executes once rather than repeatedly intraday.
+   - **Sell-Before-Buy & Drift Trimming (`RISK_CAP_TRIM`)**: each checkpoint runs signal `SELL` orders first, then trims any holding drifting above `cap + 0.5pp` back within `cap` (using `ceil` board-lot sizing), and finally executes `BUY` / `ADD` / `STRONG_BUY` orders with strict non-negative cash guards.
+   - **Full Auditability**: every trade records its exact trigger reason in Chinese and English.
 
-* **再平衡日的權重只能用 t 及之前的數據**：`prices.iloc[: position + 1]`，不能用全樣本
-  μ 與 Σ，否則整條淨值曲線都會失真。`check_backtest.py` 用「截斷數據重跑、
-  先前交易必須完全相同」來驗證。
-* **收盤價成交是樂觀假設**：真實交易會有滑價與買賣差價，且 t 日收盤價同時用於
-  估計 μ/Σ 與成交，實務上會有極輕微的前視。報告要寫清楚。
-* **整手交易令權重偏離目標**：用 `floor` 取整後必然剩現金，權重只會低於目標（不會超）；
-  冇買賣訊號嗰日唔會交易，所以唔係每個再平衡日都有交易——交易少唔係程式漏交易。
-* **賣出必須先於買入**：先騰出現金再買，否則買入會因現金不足而買不到目標股數；
-  本專案固定先賣後買。
-* **換手率定義要寫清楚**：本專案用「買賣成交金額合計 ÷ 2 ÷ 平均組合市值」（單邊累計）。
-* **SLSQP 偶爾回報未收斂**（`Positive directional derivative for linesearch`）：
-  權重仍經可行性投影，結果可用；UI 會顯示次數，報告可作為「數值穩定性」的討論點。
+### Experimental Display-Only Layers (`signals.py` & `regime.py`)
 
-## 監管與風控（MILO c，20%）—— 報告寫作素材
+- **Layer 2 — Composite Technical Scoring (`signals.py`)**: Scores each stock from `−3` to `+3` across MA alignment, MACD (`12, 26, 9`), and Bollinger `%B`. Kept **display-only** after live dual-regime validation (2025 bull + 2022 bear) showed that active filtering degraded performance in most profile/year combinations while multiplying turnover.
+- **Layer 3 — Three-Layer Regime Exit Table (`regime.py`)**: Hierarchical MA direction (with weekly multi-timeframe confirmation), Bollinger position, and MACD momentum exits. Kept **display-only** by default to avoid cost-sensitive whipsaws in up markets, while remaining programmatically available for research comparison.
 
-本專案是 Robo-Advisor，在香港的監管座標如下。**以下不是法律意見，是報告需要的分析框架。**
+---
 
-### 1. SFC 牌照與 robo-advice 要求
+## 7. Machine Learning: Dual-Track Evaluation
 
-- 提供證券交易／就證券提供意見／資產管理，分別對應 **Type 1 / 4 / 9** 牌照。
-- SFC 2019 年就 robo-advice 發出的通函要求：客戶風險承受能力評估、適合性匹配、
-  演算法治理（algo governance）、人工覆核機制、完整紀錄保存。
-- **本專案已做到的**：8 題問卷 → 合規風險硬閘確認 → 3 檔風險等級 → 目標函數與單一資產上限 → 組合約束。
-  這條線本身就是「風險評估 → 適合性 → 產品建議」的合規敘事，報告應畫成流程圖。
-- **未做到的**：沒有客戶身份驗證、沒有產品盡職審查紀錄、沒有建議留痕。
+Machine learning modifies **only the Markowitz inputs** (μ or Σ), never the optimiser itself, ensuring clean attribution of any portfolio change.
 
-### 2. 適合性（suitability）對照表
+### Track 1 — Return Forecasting (`ml_enhance.py`): Negative Empirical Result
 
-問卷 8 條題目各佔 1–4 分（等權計分，總分 8–32 分），總分決定風險等級（保守 8–16 / 平穩 17–24 / 進取 25–32），從而決定目標函數與單一資產上限（15% / 20% / 25%）：
+| Specification | Detail |
+| --- | --- |
+| Features (9) | Lag returns (`1 / 2 / 3 / 5 / 10 / 20` days), `MA5 / MA20` ratio, 20-day rolling volatility, 14-day RSI |
+| Target | 5-day forward return (`shift(-5)`) |
+| Model | `RandomForestRegressor(n_estimators=120, max_depth=3, random_state=42)` |
+| Validation Split | Chronological 80% / 20% (no shuffling) with a **5-day purge gap** preventing target window overlap |
+| Annualisation & Guard | `pred_5d × 50`, clipped to ±1.2% per 5 days (±60% annualised); automatic fallback to historical mean if usable samples < 150 |
+| **2025 Out-of-Sample Result** | Mean 5-day RMSE = **`0.0494`**, Mean R² = **`−0.1001`** (positive R² on only **2 / 10** stocks) |
 
-| 問卷題目 | 對應 SFC 風險評估要素 | 影響 |
+**Analytical Finding**: Daily technical indicators exhibit no reliable predictive skill for 5-day forward equity returns, consistent with weak-form market efficiency. Rather than hiding or overfitting this result, the dashboard explicitly flags the negative out-of-sample R² when Return ML mode is enabled.
+
+### Track 2 — Volatility Forecasting (`volatility.py`): Modest, Persistent Skill
+
+While short-horizon returns are noisy, volatility exhibits strong clustering. We evaluate **HAR-RV** (Corsi, 2009: daily, weekly, and monthly realised-volatility components with Ridge α = 1.0) against RandomForest and a 22-day Naive baseline using **purged walk-forward validation** (50-day step, `embargo = 5` days, strict `shift(-5)` forward realised volatility target) on identical test dates:
+
+| Model | Mean Walk-Forward R² | Mean QLIKE Loss (lower is better) | QLIKE Beats Naive |
+| --- | ---: | ---: | :---: |
+| **HAR-RV (Ridge)** | **+0.022** | **−1.464** | **8 / 10 stocks** |
+| RandomForest (200 trees, depth 4) | −0.086 | −1.402 | — |
+| Naive (22-day realised volatility) | −0.095 | −1.396 | — |
+
+**Key Insights**:
+
+- **Parsimony Wins on Small Samples**: On 1,230 daily observations per stock, the 3-feature linear HAR-RV model consistently outperforms the more flexible RandomForest, which overfits noise.
+- **Look-Ahead Prevention**: Using a contemporaneous volatility target produces a spurious R² ≈ +0.64 due to window overlap; enforcing a strict forward `shift(-5)` target plus a 5-day embargo exposes the genuine out-of-sample skill (R² = +0.022).
+- **Covariance Integration ($\Sigma = D R D$)**: Replacing the diagonal volatility matrix $D$ with HAR-RV forecasts while keeping historical correlations $R$ and historical means μ yields lower realised portfolio volatility in 2025 (`Balanced`: `23.03% → 17.95%`, MDD `−17.80% → −13.96%`), at the cost of lower bull-market return (`+48.80% → +35.85%`) as defensive low-volatility stocks lagged in 2025. Consequently, HAR-RV is scoped to the **Recommended Portfolio** and **Volatility** pages while the 2025 live backtest preserves base fixed weights for clean benchmarking.
+
+| Profile (Fixed-Weight 2025) | Historical Σ | HAR-RV Σ | Forecast Portfolio Vol (Hist → HAR) |
+| --- | --- | --- | --- |
+| Conservative (15% cap) | +43.60% (MDD −11.16%, Vol 16.04%) | +37.96% (MDD −11.53%, Vol 15.88%) | 17.78% → 11.73% |
+| Balanced (20% cap) | +48.80% (MDD −17.80%, Vol 23.03%) | +35.85% (MDD −13.96%, Vol 17.95%) | 25.51% → 13.19% |
+| Aggressive (25% cap) | +56.14% (MDD −23.13%, Vol 31.66%) | +56.14% (MDD −23.13%, Vol 31.66%) | 32.83% → 24.31% |
+
+- **Inverse-Volatility Risk Budgeting Reference (Fixed-Weight 2025)**: 15% cap `+42.46%` (MDD `−12.12%`), 20% cap `+41.51%` (MDD `−11.51%`), 25% cap `+41.29%` (MDD `−10.82%`) — lower returns than Equal-Weight `1/N` (`+50.79%`, MDD `−14.71%`) in exchange for 2.6–3.9pp shallower drawdowns.
+
+---
+
+## 8. 2025 Out-of-Sample Backtest Results
+
+All figures below are generated programmatically via `python make_report.py` using locked 2025 hourly data (`1,707` bars), `HK$1,000,000` initial capital, point-in-time board lots, HKEX tick rounding, and `HK$0` baseline fees.
+
+### Benchmarks (Full-Year 2025)
+
+| Benchmark | 2025 Return | Notes |
+| --- | ---: | --- |
+| `^HSI` Hang Seng Index | **+30.61%** | Price index (`19,623.32 → 25,630.54`, excludes dividends) |
+| `2800.HK` Tracker Fund (Adjusted) | **+34.58%** | Total-return proxy (dividends reinvested; comparable to adjusted portfolio prices) |
+| Equal-Weight `1/N` (Fixed Rebalance) | **+50.79%** | 10% per stock, no signals, MDD `−14.71%` |
+
+> Comparing dividend-adjusted portfolios against the price-only `^HSI` overstates excess return by **~4.0pp** (the index dividend yield). Both `^HSI` and `2800.HK` are therefore reported side by side.
+
+### Risk Profiles (2025 Out-of-Sample)
+
+| Profile | Fixed-Weight Return | Signal-Driven Return | Signal MDD | Signal Trades | Max Single Weight (Close / Intraday) | Days Above Cap |
+| --- | ---: | ---: | ---: | ---: | :---: | :---: |
+| Conservative (15% cap) | +43.60% | **+38.06%** | **−9.94%** | 204 | 15.47% / 16.30% | 88 / 246 |
+| Balanced (20% cap) | +48.80% | **+33.40%** | **−13.37%** | 143 | 20.50% / 21.06% | 85 / 246 |
+| Aggressive (25% cap) | +56.14% | **+34.56%** | **−16.97%** | 122 | 25.48% / 27.20% | 38 / 246 |
+
+### Risk Cap Enforcement (`STRONG_BUY` Cap + `RISK_CAP_TRIM`)
+
+Enforcing hard caps on `1.15×` `STRONG_BUY` allocations plus end-of-day drift trimming (`cap + 0.5pp` trigger) substantially curbs concentration risk:
+
+| Profile | Variant | Peak Intraday Weight | Hourly Bars Over Cap | Drift-Trim Trades | 2025 Return |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Conservative (15%) | Uncapped `STRONG_BUY` | 16.36% | 1,010 / 1,707 | 0 | +38.13% |
+| Conservative (15%) | **Capped + Drift Trim** | **16.30%** | **654 / 1,707** | 6 | +38.06% |
+| Balanced (20%) | Uncapped `STRONG_BUY` | 23.43% | 1,322 / 1,707 | 0 | +34.60% |
+| Balanced (20%) | **Capped + Drift Trim** | **21.06%** | **654 / 1,707** | 10 | +33.40% |
+| Aggressive (25%) | Uncapped `STRONG_BUY` | 33.81% | 1,382 / 1,707 | 0 | +37.15% |
+| Aggressive (25%) | **Capped + Drift Trim** | **27.20%** | **377 / 1,707** | 22 | +34.56% |
+
+> Caps are enforced at each daily close checkpoint (with a 0.5pp tolerance band to avoid micro-churn), mirroring end-of-day portfolio compliance workflows; brief intraday breaches occur between checkpoints when a stock rallies sharply.
+
+### Critical Interpretation & Transaction Cost Sensitivity
+
+1. **Beta vs Alpha (`1/N` Benchmark)**: Equal-Weight `1/N` (`+50.79%`) outperformed all three signal-driven profiles and both Conservative/Balanced fixed-weight portfolios. Training-period return ranks had Spearman correlation **−0.19** with 2025 returns — demonstrating that outperforming `^HSI` reflects universe beta rather than stock-picking foresight.
+2. **Role of Signal Trading**: In a strong bull year, partial `SELL` signals reduce upside versus pure fixed weights, but materially reduce maximum drawdown (`Aggressive` MDD `−23.13% → −16.97%`, `Balanced` `−17.80% → −13.37%`) and trade frequency.
+3. **Zero-Fee Assumption & HKEX Cost Impact**: Reported backtest returns represent a **zero-cost upper bound**. Applying realistic Hong Kong equity trading friction (~`0.1405%` one-way: `0.10%` HKEX stamp duty rounded up to the nearest `HK$1`, SFC/AFRC/trading levies, and `0.03%` brokerage) reduces 2025 signal-driven returns by **2.06–2.67pp**. In production, minimum brokerage fees (`HK$50–$100`/order) and stamp duty rounding further penalise small frequent rebalances.
+
+---
+
+## 9. Regulatory & Algorithmic Governance Analysis (Hong Kong)
+
+Operating a live Robo-Advisor in Hong Kong falls under the Securities and Futures Commission (**SFC**) regime and Hong Kong's **PDPO**. The dashboard's **Regulatory & Compliance** page enforces user acknowledgement of these boundaries before unlocking recommendations.
+
+### 9.1 SFC Licensing & Online Advisory Guidelines
+
+- **Required Licences**: Providing automated portfolio advice, order execution, or discretionary rebalancing in Hong Kong generally requires SFC **Type 1** (Dealing in Securities), **Type 4** (Advising on Securities), and/or **Type 9** (Asset Management) regulated activity licences. This prototype holds no licence and executes no real orders.
+- **SFC *Guidelines on Online Distribution and Advisory Platforms* (July 2019)**: Require investor risk assessment, suitability matching, algorithm governance and testing, human oversight, and comprehensive audit-trail retention.
+  - *Implemented in Prototype*: Structured 8-question risk profiling → mandatory compliance acknowledgement gate → deterministic suitability mapping to objective & hard concentration caps → auditable per-trade rule logs.
+  - *Pre-Launch Requirements*: Client identity verification, product due diligence records, immutable advice audit logs, and licensed responsible-officer supervision.
+
+### 9.2 Suitability Mapping
+
+| Questionnaire Item | SFC Suitability Factor | Effect in Model |
 | --- | --- | --- |
-| 投資目標（Q1） | 投資目標 | 等權計分（1–4 分），計入總分分檔 |
-| 投資期限／最長年期（Q2–Q3） | 投資年期 | 各題等權計分（共 2 題，各 1–4 分），計入總分分檔 |
-| 收入分配百分比（Q4） | 財務狀況 | 等權計分（1–4 分），計入總分分檔 |
-| 緊急備用資金（Q5） | 財政能力 | 等權計分（1–4 分），計入總分分檔 |
-| 投資經驗（Q6） | 投資知識 | 等權計分（1–4 分），計入總分分檔 |
-| 可接受最大回撤（Q7） | 風險承受能力 | 等權計分（1–4 分），計入總分分檔 |
-| 下跌 15% 的反應（Q8） | 風險取向（行為面） | 等權計分（1–4 分），計入總分分檔 |
+| Q1 — Investment Objective | Investment objectives | Equal-weight score (1–4 pts) → profile band |
+| Q2–Q3 — Horizon & Max Holding Period | Investment horizon | Equal-weight score (2 items, 1–4 pts each) → profile band |
+| Q4 — Share of Income Invested | Financial situation | Equal-weight score (1–4 pts) → profile band |
+| Q5 — Emergency Cash Reserves | Financial capacity | Equal-weight score (1–4 pts) → profile band |
+| Q6 — Investment Experience | Investment knowledge | Equal-weight score (1–4 pts) → profile band |
+| Q7 — Max Acceptable Drawdown | Risk tolerance | Equal-weight score (1–4 pts) → profile band |
+| Q8 — Reaction to a 15% Decline | Risk attitude (behavioural) | Equal-weight score (1–4 pts) → profile band |
 
-### 3. KYC / AML
+### 9.3 KYC / AML & Personal Data (PDPO)
 
-客戶盡職審查（CDD）、實益擁有人識別、資金來源、制裁與 PEP 名單篩查、
-可疑交易報告（STR）到 JFIU。**本原型完全不含 KYC**，報告要明寫「上線前必須接入」。
+- **KYC / AML**: Production deployment requires full Customer Due Diligence (CDD), Ultimate Beneficial Owner (UBO) verification, source-of-funds checks, sanctions/PEP screening, and Suspicious Transaction Reporting (STR) to Hong Kong's Joint Financial Intelligence Unit (**JFIU**). None of these are implemented in the local prototype.
+- **PDPO Compliance**: Financial profile responses constitute personal data under the Personal Data (Privacy) Ordinance. In this prototype, questionnaire answers and portfolio states remain strictly in ephemeral local session memory and are never persisted to a database. If the optional **Ask the bot** widget is used, only the user's question, active risk-profile label, and simulated 2025 trade summary are transmitted over HTTPS to Alibaba Cloud DashScope (Singapore region); users are explicitly warned not to enter personally identifiable information.
 
-### 4. PDPO（個人資料私隱條例）
+### 9.4 Algorithmic Risk Controls & Kill-Switch Specification
 
-問卷收集財務狀況屬個人資料。需寫明：收集目的（風險評估）、保留期限、
-查閱與更正權利、跨境傳輸（問卷答案與組合計算留在本地 session 記憶體，不會寫入資料庫；
-如選用右下角「問機械人」解釋功能，提問、風險等級標籤與 2025 模擬交易摘要會經 HTTPS 傳送至
-Alibaba Cloud DashScope 新加坡節點處理，使用時不應輸入個人身份資料）。
+Drawing lessons from high-profile algorithmic failures such as Knight Capital (2012, `US$460M` loss in 45 minutes), algorithmic controls are structured across four layers:
 
-### 5. 演算法風控：kill switch 與硬性限額（Session 10 的重點）
-
-課程用 Knight Capital（2012，45 分鐘虧 US$460M）與 AP 假推文（2013）說明
-「沒有 kill switch 的代價」。本專案對應的設計：
-
-| 層級 | 控制 | 本專案實現 |
+| Control Layer | Mechanism | Prototype Status |
 | --- | --- | --- |
-| 組合層 | 單一資產上限（硬性） | ✅ `max_weight` + `RISK_CAP_TRIM` 漂移修剪 |
-| 委託層 | 單筆金額／單日換手上限 | ❌ 未實作（報告列為 future work） |
-| 模型層 | ML 預測漂移監控 | ⚠️ 有 walk-forward R² 指標，但沒有自動停用 |
-| 營運層 | 分階段部署、告警有人負責 | ❌ 課堂原型不適用，但要說明 |
+| Portfolio Layer | Hard single-asset concentration cap | Implemented (`max_weight` + `RISK_CAP_TRIM`) |
+| Order Layer | Single-order notional cap & daily turnover ceiling | Roadmap (pre-launch requirement) |
+| Model Layer | Out-of-sample drift monitoring & auto-disable | Partial (walk-forward R² / QLIKE monitored; manual toggle) |
+| Operational Layer | Staged rollout, real-time alerting, accountable operator | Roadmap (pre-launch requirement) |
 
-**建議在報告寫的 kill-switch 清單（4 項，可直接答題）：**
-1. 觸發條件：組合單日跌幅 > 3%，或最大回撤 > 該等級上限（保守 10% / 平穩 20% / 進取 30%）。
-2. 誰能停：`kill_switch()` 單一函數，任何持份者可執行，60 秒內生效（停止再平衡 + 取消未成交委託）。
-3. 停止後行為：不再下單，現有持倉保留，發告警。
-4. 測試：上線前演練一次（故意觸發限額，確認有人能在 60 秒內停）。
+**Target Production Kill-Switch Specification**:
+1. **Trigger Thresholds**: Daily portfolio drawdown > 3%, or cumulative drawdown breaching profile limits (Conservative 10% / Balanced 20% / Aggressive 30%).
+2. **Single-Action Shutoff**: One `kill_switch()` control executable by authorised risk staff, halting rebalancing and cancelling open orders within **60 seconds**.
+3. **Fail-Safe Post-Stop State**: No new orders generated; existing positions preserved intact; immediate operational alert dispatched.
+4. **Pre-Launch Rehearsal**: Mandatory live fire drill intentionally tripping a risk threshold to verify < 60-second containment before go-live.
 
-### 6. HKEX 交易規則（已實作，寫進報告是加分項）
+### 9.5 HKEX Microstructure & AI Governance (EU AI Act Perspective)
 
-- 整手交易（`LOT_SIZES` / `LOT_SIZE_SCHEDULE`，含生效日期）
-- 檔位價（`TICK_TABLE` / `round_to_tick`）
-- 印花稅 0.1%（不足 $1 按 $1）、交易費、SFC 徵費、FRC 徵費、CCASS 收費（本專案回測**不計**這些成本，$0 假設；但已在文件記錄實際費率供討論）
+- **HKEX Rules**: Point-in-time board-lot schedule (`LOT_SIZE_SCHEDULE`) and exact `Decimal` tick-size rounding (`TICK_TABLE`) are enforced throughout backtesting; stamp duty and statutory levies are quantified in sensitivity analysis.
+- **AI Transparency & Human Oversight**: Consistent with international AI governance principles (including EU AI Act transparency and human-oversight standards), the system exposes RandomForest feature importances, reports negative out-of-sample R² transparently, logs every rule trigger, and keeps humans in control of risk confirmation and execution.
 
-### 7. EU AI Act 對照（Session 9 提過）
+---
 
-信貸評分屬 Annex III 5(b) 高風險 AI。本專案的 ML 用於投資決策，可討論：
-透明度（特徵重要性已提供）、人類覆核（問卷 + 風險等級人為確認）、
-資料治理（只用公開市場數據，不涉個人資料）。
+## 10. Automated Verification Suite
 
-## 已知限制（報告必須寫）
+Every module is backed by deterministic verification scripts supporting both locked real data and offline synthetic (`--mock`) execution:
 
-1. **只有一年樣本外資料**（2025）。三個等級都跑贏 `^HSI`，但只有固定權重進取型跑贏 1/N；
-   單一年份不足以支撐「策略有效」的結論，2022 年驗證的訓練樣本只有約 490 日。
-2. **資產池只有 10 隻港股**，全部是大型股，且是 2020 年前上市（有倖存者偏差）。
-   「2020–2024 的贏家」本身是選出來的，Spearman 排名相關只有 −0.19（訓練期排名與 2025 年幾乎無關）。
-3. **成交假設樂觀**：以收市價／收市小時 bar 成交，無滑價、無買賣差價、無市場衝擊。
-   真實交易的 1 手匯豐已佔組合 4.7%，流動性衝擊不可忽略。
-   **手續費為 $0**：實測加單邊 0.1405% 港股成本（印花稅 0.1%＋徵費＋0.03% 佣金）後，
-   訊號版 2025 回報少 2.06–2.67pp。本專案依組別決定不計成本，屬已知簡化。
-4. **ML 收益預測失敗**（2025 樣本外 R² −0.1001）。波動率預測有微弱但穩定的優勢（walk-forward R² +0.022、QLIKE 勝 naive 8/10），
-   但接回組合後 2025 年反而拖低回報。兩者都要誠實報告。
-5. **沒有 KYC / 客戶身份驗證 / 建議留痕**，不符合 SFC 對 robo-advice 的營運要求。
-   本專案是技術原型，不是可上線的投資服務。
-6. **沒有 kill switch 實作**。單一資產上限有硬性執行（`RISK_CAP_TRIM`），但沒有組合層的自動停損、
-   沒有委託層限額、沒有 ML 漂移自動停用。Session 10 的四項 kill-switch 檢查表只寫在文件裡。
-7. **`^HSI` 是價格指數、2800.HK 是代理**：2800.HK 追蹤誤差、費用與實際股息率與恆指不完全相同，
-   但已比用價格指數比含息組合公平得多（差 4.0pp）。
-8. **頁面渲染測試只到 AppTest 層**：`check_app.py` 能抓到全部 8 頁的
-   `UnboundLocalError` / `KeyError` / 重複 key 與硬閘／機械人邏輯，但抓不到純 CSS 佈局問題、
-   或需要滑鼠互動才觸發的路徑（例如 hover tooltip、動畫播放）。
-## 免責聲明
+```bash
+python check_data.py             # 11 / 11  — Data cleaning, PSD covariance, mock isolation
+python check_portfolio.py        # 45 / 45  — Risk bands, SLSQP constraints, frontier, closed-form max_return
+python check_ml.py               # 42 / 42  — Feature shifts, 5-day purge gap, clipping, reproducibility
+python check_backtest.py         # 52 / 52  — Cash conservation, ticks, board lots, zero look-ahead
+python check_signals.py          # 14 / 14  — MA/BOLL/MACD identities, scoring, zero look-ahead
+python check_regime.py           # 16 / 16  — Multi-timeframe regime states, weight transitions
+python check_trade_rules.py      # 69 / 69  — 32 rules, 1-day lag, intraday dedup, point-in-time lots, cap trim
+python check_volatility.py       # 32 / 32  — HAR-RV vs RF vs Naive purged walk-forward & QLIKE
+python backtest_2025.py          #  9 /  9  — Train/test separation, OOS backtests & ML RMSE/R²
+python check_app.py              # 30 / 30  — All 8 pages (0 errors/warnings), compliance gate, bot, i18n, HSI KPIs
+python make_report.py            # Regenerates all 2025 benchmark, strategy, ML, and risk-budget tables
+```
 
-本專案為課程原型，僅用於技術示範與學術討論，不構成任何投資建議、投資要約或買賣推薦。
-歷史數據、樣本內回測、模擬持倉與機器學習預測均不代表未來表現。
+All scripts also pass with `--mock` (`check_trade_rules.py --mock`: 65/65; `check_app.py --mock`: 29/29), totalling **320 automated checks** on real data.
+
+---
+
+## 11. Project Structure
+
+```text
+Robo-Advisor/
+├── app.py                    # Streamlit entry point (8-page st.navigation, compliance gate, floating Qwen bot)
+├── data_utils.py             # 10-stock HKEX universe, JSON I/O, point-in-time lots, Decimal tick rounding, mock engine
+├── download_data.py          # Sole yfinance fetcher generating locked JSON snapshots under data/
+├── risk_profile.py           # 8-question suitability form and Conservative / Balanced / Aggressive profiles
+├── portfolio_optimizer.py    # Constrained Markowitz SLSQP (analytical gradients), closed-form max_return, frontier
+├── ml_enhance.py             # RandomForest 5-day return forecaster with chronological purge gap & fallback
+├── volatility.py             # HAR-RV volatility forecaster, purged walk-forward (QLIKE), Σ = D R D builder
+├── trade_rules.py            # Active Bollinger + Granville + volume + regime-gated execution rules
+├── signals.py                # Experimental MA / MACD / Bollinger composite scoring engine
+├── regime.py                 # Experimental 3-layer multi-timeframe regime tracking framework
+├── backtest_utils.py         # Walk-forward & signal-driven HKEX backtest simulator (lots, ticks, drift trim)
+├── backtest_2025.py          # Standalone 2025 out-of-sample evaluation script
+├── eda_charts.py             # EDA plots and interactive / animated Plotly candlestick charts with B/S markers
+├── portfolio_charts.py       # Allocation pies, efficient frontier, NAV/drawdown, and Portfolio vs HSI charts
+├── ui_theme.py               # Dark / Light theme tokens, CSS system, and reusable UI components
+├── i18n.py                   # Bilingual English / Traditional Chinese localisation (English default)
+├── make_report.py            # Programmatic report generator for reproducible 2025 performance tables
+├── check_*.py                # 10 automated test suites (data, portfolio, ML, backtest, rules, vol, app)
+├── run.bat                   # Windows one-click uv launcher with offline fallback
+├── requirements.txt          # Pinned dependency ranges (Python 3.11–3.12, Streamlit >= 1.65)
+├── .streamlit/config.toml    # Default dark theme, cross-platform fonts, and safe error display
+└── data/                     # Locked local JSON datasets (daily, hourly, volume, ^HSI, 2800.HK, OHLC caches)
+```
+
+---
+
+## 12. Limitations & Roadmap
+
+### Key Limitations
+
+1. **Single Out-of-Sample Year (2025)**: One bull market year is insufficient to establish long-term strategy superiority; supplementary 2022 bear-market checks rely on a shorter (~490-day) training window.
+2. **Universe Size & Survivorship Bias**: Ten pre-2020 Hong Kong large-cap stocks introduce inherent survivorship bias; historical return rankings showed weak negative persistence into 2025 (Spearman −0.19).
+3. **Optimistic Execution & Zero-Fee Baseline**: Trades fill at bar close with zero slippage, bid-ask spread, or market impact (note that 1 board lot of HSBC represents ~4.7% of a `HK$1,000,000` portfolio). Real HKEX transaction fees would reduce 2025 signal-driven returns by ~2.06–2.67pp.
+4. **ML Generalisation Boundaries**: Daily return forecasting failed out of sample (R² = −0.1001); HAR-RV volatility forecasting achieved statistically modest but consistent QLIKE gains (`8/10` stocks), yet reduced 2025 bull-market return when applied to static weights.
+5. **Prototype Regulatory Scope**: No live brokerage connectivity, KYC/AML onboarding, immutable advice audit trail, or automated production kill switch.
+
+### Future Roadmap
+
+- **Execution Cost Integration**: Optional toggleable HKEX fee model incorporating minimum brokerage and `HK$1`-rounded stamp duty.
+- **Multi-Regime Out-of-Sample Testing**: Expand universe and evaluate additional historical bear/sideways years alongside VR/ARBR sell-filter validation on 2023–2024.
+- **Compliance & Risk Infrastructure**: Integrate eKYC/AML verification, immutable advice logging, order-level notional limits, and a rehearsed 60-second kill switch prior to any live pilot.
+
+---
+
+## 13. References
+
+- Markowitz, H. (1952). *Portfolio Selection*. The Journal of Finance, 7(1), 77–91.
+- Granville, J. E. (1963). *Granville's New Key to Stock Market Profits*. Prentice-Hall.
+- Bollinger, J. (2002). *Bollinger on Bollinger Bands*. McGraw-Hill.
+- Corsi, F. (2009). *A Simple Approximate Long-Memory Model of Realized Volatility*. Journal of Financial Econometrics, 7(2), 174–196.
+- Securities and Futures Commission (SFC) (2019). *Guidelines on Online Distribution and Advisory Platforms*. Hong Kong.
+- HKEX (2025). *Change in Board Lot Size — BYD Company Limited (1211.HK)*, HKEXnews Filing `2025082901562.pdf`.
